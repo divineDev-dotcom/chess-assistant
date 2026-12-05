@@ -68,13 +68,13 @@ def _spoken_line(database, line):
 
 
 def _spoken_evaluation(value):
-    """Add words around signed engine values so screen readers do not mash notation."""
+    """Return only the signed numeric score for concise screen-reader output."""
     text = "unavailable" if value is None else str(value).strip()
     match = re.fullmatch(r"([+-]?)\s*(\d+(?:\.\d+)?)\s*(?:pawns?)?", text, flags=re.IGNORECASE)
     if not match:
         return text
     sign, amount = match.groups()
-    return f"{'minus' if sign == '-' else 'plus'} {amount} pawns"
+    return f"{'-' if sign == '-' else '+'}{amount}"
 
 
 def _markdown_to_plain_text(markdown):
@@ -863,13 +863,26 @@ class ChessFrame(wx.Frame):
         if (self._closing or not self._live_commentary_item.IsChecked()
                 or self.IsBeingDeleted()):
             return
+        announcement = f"AI commentary after move {payload['move_count']}: {text}"
+        snapshot = self._live_game_snapshot
+        if snapshot and snapshot.get("fen") == payload.get("fen"):
+            snapshot["last_ai_commentary"] = text
+        local_frame = self._stockfish_game_frame
+        if local_frame is not None and not local_frame._closing:
+            local_frame.commentary_output.ChangeValue(announcement)
+        self.status.SetLabel(announcement)
         self.announce_to_screen_reader(
-            f"AI commentary after move {payload['move_count']}: {text}", force=True
+            announcement, force=True
         )
 
     def _announce_live_commentary_error(self, message):
         if not self._closing and self._live_commentary_item.IsChecked():
             self.status.SetLabel(f"Live AI commentary paused: {message}")
+            local_frame = self._stockfish_game_frame
+            if local_frame is not None and not local_frame._closing:
+                local_frame.commentary_output.ChangeValue(f"Live AI commentary failed: {message}")
+            if self._live_game_snapshot is not None:
+                self._live_game_snapshot["last_ai_commentary"] = f"Commentary failed: {message}"
             self.announce_to_screen_reader(f"Live AI commentary failed: {message}", force=True)
             self._live_commentary_item.Check(False)
             self.database.set_setting("ai.live_commentary_enabled", "false")
@@ -877,6 +890,8 @@ class ChessFrame(wx.Frame):
     def _queue_ai_commentary(self, payload):
         if (self._live_commentary_item.IsChecked() and not self._live_commentary_stop.is_set()):
             self._live_commentary_queue.put_nowait(payload)
+            return True
+        return False
 
     def announce_to_screen_reader(self, text, *, force=False):
         """Send a non-blocking announcement through Windows accessibility output."""
@@ -1699,7 +1714,8 @@ class ChessFrame(wx.Frame):
         self._queue_spectator_analysis(snapshot)
         commentary = snapshot.get("_commentary_payload")
         if commentary:
-            self._queue_ai_commentary(commentary)
+            if self._queue_ai_commentary(commentary):
+                snapshot["last_ai_commentary"] = "Commentary is being generated for this move."
 
     def _set_live_game_id(self, game_id):
         if self._closing or self.IsBeingDeleted() or self._live_game_snapshot is None:
@@ -2446,6 +2462,27 @@ class ChessFrame(wx.Frame):
         return False
 
 
+class _ChessSquareAccessible(wx.Accessible):
+    """Expose each square's changing piece and legal moves through MSAA/UIA."""
+
+    def __init__(self, window, name_getter, description_getter):
+        super().__init__(window)
+        self._name_getter = name_getter
+        self._description_getter = description_getter
+
+    def GetName(self, child_id):
+        return wx.ACC_OK, self._name_getter()
+
+    def GetDescription(self, child_id):
+        return wx.ACC_OK, self._description_getter()
+
+    def GetRole(self, child_id):
+        return wx.ACC_OK, wx.ROLE_SYSTEM_PUSHBUTTON
+
+    def GetDefaultAction(self, child_id):
+        return wx.ACC_OK, "Select square"
+
+
 class ChessBoardPanel(wx.Panel):
     """Lichess-style chessboard with square names and arrow-key navigation."""
 
@@ -2474,6 +2511,7 @@ class ChessBoardPanel(wx.Panel):
         self._engine_hint_visible = False
         self._held_keys = set()
         self.squares = {}
+        self._square_accessibles = {}
         self.SetName("Chessboard")
         grid = wx.GridSizer(rows=8, cols=8, vgap=1, hgap=1)
         font = wx.Font(22, wx.FONTFAMILY_DEFAULT, wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_NORMAL)
@@ -2482,6 +2520,15 @@ class ChessBoardPanel(wx.Panel):
                 square = self._square_at(row, column)
                 button = wx.Button(self, label="", style=wx.BU_EXACTFIT)
                 button.SetName(self._square_name(square))
+                # Keep the custom object on the control: wx owns the native
+                # accessible interface, while the getters read live board state.
+                accessible = _ChessSquareAccessible(
+                    button,
+                    lambda sq=square: self._square_accessible_name(sq),
+                    lambda sq=square: self._square_accessible_description(sq),
+                )
+                button.SetAccessible(accessible)
+                self._square_accessibles[square] = accessible
                 button.SetFont(font)
                 button.SetMinSize((52, 52))
                 button.Bind(wx.EVT_BUTTON, lambda _event, sq=square: self._on_square_button(sq))
@@ -2600,6 +2647,26 @@ class ChessBoardPanel(wx.Panel):
             self._square_selected(square, description)
         elif self._announce:
             self._announce(description)
+
+    def _square_accessible_name(self, square):
+        piece = self._board.piece_at(square)
+        square_name = chess.square_name(square)
+        if piece is None:
+            return f"Square {square_name}, empty"
+        color = "White" if piece.color == chess.WHITE else "Black"
+        return f"Square {square_name}, {color} {chess.piece_name(piece.piece_type)}"
+
+    def _square_accessible_description(self, square):
+        piece = self._board.piece_at(square)
+        square_name = chess.square_name(square)
+        if piece is None:
+            side = "White" if self._board.turn == chess.WHITE else "Black"
+            return f"Empty square {square_name}. {side} to move."
+        destinations = [chess.square_name(move.to_square) for move in self._board.legal_moves
+                        if move.from_square == square]
+        if destinations:
+            return f"Legal destinations: {', '.join(destinations)}."
+        return "No legal moves from this square."
 
     def _on_square_button(self, square):
         self._cursor_square = square
@@ -3801,6 +3868,13 @@ class PlayStockfishFrame(AccessibleFrame):
         self.status = wx.StaticText(panel, label="Your move. Explore the board with arrows, then press Enter on a source and destination square.")
         self.status.SetName("Stockfish game status and spoken move list")
         root.Add(self.status, 0, wx.EXPAND | wx.ALL, 8)
+        self.commentary_output = wx.TextCtrl(
+            panel, value="AI commentary is off.",
+            style=wx.TE_MULTILINE | wx.TE_READONLY | wx.TE_WORDWRAP,
+        )
+        self.commentary_output.SetName("AI move commentary for this Stockfish game")
+        self.commentary_output.SetMinSize((-1, 54))
+        root.Add(self.commentary_output, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
         buttons = wx.BoxSizer(wx.HORIZONTAL)
         self.undo_button = wx.Button(panel, label="Undo last turn")
         self.undo_button.SetName("Undo the last Stockfish game turn")
@@ -4193,12 +4267,14 @@ class PlayStockfishFrame(AccessibleFrame):
             board.push(move)
         pgn = game.accept(chess.pgn.StringExporter(headers=True, variations=False, comments=False))
         mover_is_white = not board.turn
-        queue_commentary({
+        queued = queue_commentary({
             "fen": self.board_state.fen(), "pgn": pgn, "san": san,
             "mover": "White" if mover_is_white else "Black",
             "move_count": len(self.moves),
             "player_color": "white" if self.human_color == chess.WHITE else "black",
         })
+        if queued:
+            self.commentary_output.ChangeValue(f"AI commentary pending after move {len(self.moves)}.")
 
     def _request_play_analysis(self, action):
         if self._thinking:
@@ -5893,6 +5969,8 @@ class DashboardDialog(AccessibleDialog):
         ]
         if clocks:
             pieces.append("clocks " + ", ".join(clocks))
+        if snapshot.get("last_ai_commentary"):
+            pieces.append("AI commentary: " + snapshot["last_ai_commentary"])
         analysis = snapshot.get("spectator_analysis") or {}
         if analysis.get("fen") == fen:
             pieces.extend((

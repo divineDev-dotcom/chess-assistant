@@ -15,6 +15,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 STOCKFISH_SHA256 = "3c8bf1f9ea66a09350a40df4f632288285ac206d99f33ab5842c408fc30b48a7"
+NVDA_CONTROLLER_CLIENT_SHA256 = "41160c1a1b2cf753d9fa51075eef9da0ca48415d59b1d0015affe5fcea42285c"
 VOICE_ASSET_SHA256 = {
     "en_US-ljspeech-high.onnx": "5d4f08ba6a2a48c44592eed3ce56bf85e9de3dd4e20df90541ae68a8310c029a",
     "en_US-ljspeech-high.onnx.json": "7e1f4634af596d83cca997fb7a931ba80b70f8a316a2655ee69c55365e0ace14",
@@ -61,6 +62,24 @@ def _stage_stockfish(destination: Path) -> None:
         "Source: https://github.com/official-stockfish/Stockfish/tree/sf_19\n"
         "Release: https://github.com/official-stockfish/Stockfish/releases/tag/sf_19\n"
         f"SHA-256 of upstream archive: {STOCKFISH_SHA256}\n", encoding="utf-8")
+
+
+def _stage_nvda_controller_client(destination: Path) -> None:
+    """Bundle NV Access's x64 speech bridge so direct NVDA announcements work."""
+    source = ROOT / "vendor" / "nvda-controller-client" / "x64" / "nvdaControllerClient.dll"
+    license_file = ROOT / "vendor" / "nvda-controller-client" / "license.txt"
+    if not source.is_file() or hashlib.sha256(source.read_bytes()).hexdigest() != NVDA_CONTROLLER_CLIENT_SHA256:
+        raise SystemExit("The pinned NVDA Controller Client DLL is missing or failed its SHA-256 check.")
+    if not license_file.is_file():
+        raise SystemExit("The NVDA Controller Client LGPL license file is missing.")
+    destination.mkdir(parents=True)
+    shutil.copy2(source, destination / source.name)
+    shutil.copy2(license_file, destination / "NVDA_CONTROLLER_CLIENT_LICENSE.txt")
+    (destination / "NVDA_CONTROLLER_CLIENT_SOURCE.txt").write_text(
+        "NVDA Controller Client API 3.0, x64.\n"
+        "Source: https://github.com/nvaccess/nvda/tree/release-2026.3.2/extras/controllerClient\n"
+        "Official release asset: https://download.nvaccess.org/releases/2026.3.2/nvda_2026.3.2_controllerClient.zip\n"
+        f"SHA-256: {NVDA_CONTROLLER_CLIENT_SHA256}\n", encoding="utf-8")
 
 
 def _download(url: str, path: Path, expected_sha256: str = "") -> None:
@@ -120,6 +139,7 @@ def main() -> None:
         temp = Path(temporary)
         _stage_stockfish(temp / "Stockfish")
         _stage_voice_models(temp / "VoiceModels")
+        _stage_nvda_controller_client(temp / "Accessibility")
         command = [
             sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", "--onedir", "--windowed",
             "--name", "ChessAssistant", "--distpath", str(output_dir),
@@ -128,8 +148,11 @@ def main() -> None:
             "--collect-submodules", "openai", "--collect-all", "tzdata",
             "--collect-all", "piper", "--collect-all", "piper_tts",
             "--collect-all", "vosk", "--collect-all", "sounddevice",
-            "--collect-all", "_sounddevice_data", "--collect-all", "onnxruntime", "--add-data",
+            "--collect-all", "_sounddevice_data", "--add-data",
             f"{temp / 'Stockfish'};Stockfish", "--add-data", f"{temp / 'VoiceModels'};VoiceModels",
+            "--add-binary", f"{temp / 'Accessibility' / 'nvdaControllerClient.dll'};Accessibility",
+            "--add-data", f"{temp / 'Accessibility' / 'NVDA_CONTROLLER_CLIENT_LICENSE.txt'};Accessibility",
+            "--add-data", f"{temp / 'Accessibility' / 'NVDA_CONTROLLER_CLIENT_SOURCE.txt'};Accessibility",
             "--add-data", f"{ROOT / 'LICENSE'};.",
             str(ROOT / "tools" / "standalone_entry.py"),
         ]

@@ -54,3 +54,4 @@ Build the portable folder with `python tools/build_standalone.py`. See [installa
 - Lichess features use read endpoints and never submit moves.
 - Stockfish runs as a hidden child process. Bundled engine licensing and source notices are shipped with the package.
 - The English female Piper LJSpeech voice is public domain; its model card and attribution ship with the app. The Piper engine is GPL-3.0-or-later. Vosk model/license notices are included with the offline speech model.
+- NV Access's x64 NVDA Controller Client is bundled under LGPL-2.1, with its license and upstream source information in the app's `Accessibility` folder.

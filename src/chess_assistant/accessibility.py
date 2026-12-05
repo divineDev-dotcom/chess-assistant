@@ -52,6 +52,7 @@ class WindowsAccessibilityOutput:
         bundle_root = getattr(sys, "_MEIPASS", None)
         if bundle_root:
             roots.append(Path(bundle_root) / "Accessibility")
+        roots.append(Path(__file__).resolve().parents[2] / "vendor" / "nvda-controller-client" / "x64")
         roots.extend((Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "NVDA",
                       Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "NVDA",
                       Path(os.environ.get("LOCALAPPDATA", Path.home())) / "Programs" / "NVDA",
