@@ -9,8 +9,10 @@
 ## Board keys or speech do not work
 
 - Review assignments in **File → Board keyboard shortcuts**.
-- Standard wx controls expose names and roles through Windows accessibility APIs. App announcements use Windows speech; supported NVDA Controller Client output is optional.
+- Standard wx controls expose names and roles through Windows accessibility APIs. The app finds the controller library beside the running NVDA process, including portable installations.
 - If a global shortcut cannot be registered, another application may own it. Change or clear the binding under **File → Windows global shortcuts**.
+- If announcements are not routed to NVDA, confirm `nvdaControllerClient.dll` is beside `nvda.exe`. If NVDA is not running, the app uses Piper; inspect the log if Piper reports a model error.
+- Voice input needs a microphone and Windows microphone permission. Hold Ctrl+Alt+Shift+V while speaking a legal move such as “e two to e four”; release to process it.
 
 ## Stockfish is unavailable
 
@@ -28,6 +30,7 @@
 - Check that an API key, model ID, and OpenAI-compatible endpoint are configured. NVIDIA hosted endpoints are supported.
 - On Windows the key is stored in Credential Manager; re-enter it if that credential was removed.
 - Model capabilities and request parameters vary by provider. Use the provider's documented model ID and endpoint.
+- Live commentary is disabled by default. Enable **File → AI commentary for every live move**; each local or monitored move request sends its FEN and PGN history to the selected provider.
 
 ## Library issues
 

@@ -9,11 +9,19 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import urllib.request
 import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 STOCKFISH_SHA256 = "3c8bf1f9ea66a09350a40df4f632288285ac206d99f33ab5842c408fc30b48a7"
+VOICE_ASSET_SHA256 = {
+    "en_US-ljspeech-high.onnx": "5d4f08ba6a2a48c44592eed3ce56bf85e9de3dd4e20df90541ae68a8310c029a",
+    "en_US-ljspeech-high.onnx.json": "7e1f4634af596d83cca997fb7a931ba80b70f8a316a2655ee69c55365e0ace14",
+    "MODEL_CARD": "fbdb9c09bd33e73f6876ba48fc2eeea120b9984d07763bfa21b3c8192fd4ba86",
+    "vosk-model-small-en-us-0.15.zip": "30f26242c4eb449f948e42cb302dd7a686cb29a3423a8367f99ff41780942498",
+    "VOSK_COPYING.txt": "bb618af833c817ab01c1564bd3ec75ba4b4f9cf30910a4a2168e30a674ee8cc6",
+}
 
 
 def _version() -> str:
@@ -55,6 +63,44 @@ def _stage_stockfish(destination: Path) -> None:
         f"SHA-256 of upstream archive: {STOCKFISH_SHA256}\n", encoding="utf-8")
 
 
+def _download(url: str, path: Path, expected_sha256: str = "") -> None:
+    if path.is_file() and path.stat().st_size:
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        if not expected_sha256 or digest == expected_sha256:
+            return
+        path.unlink()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    request = urllib.request.Request(url, headers={"User-Agent": "ChessAssistant-build/0.3"})
+    with urllib.request.urlopen(request, timeout=90) as response, path.open("wb") as output:
+        shutil.copyfileobj(response, output)
+    if expected_sha256 and hashlib.sha256(path.read_bytes()).hexdigest() != expected_sha256:
+        path.unlink(missing_ok=True)
+        raise SystemExit(f"Voice asset checksum mismatch: {path.name}")
+
+
+def _stage_voice_models(destination: Path) -> None:
+    """Fetch pinned offline English female TTS and speech recognition assets."""
+    cache = ROOT / "build" / "voice-cache"
+    piper_dir = cache / "piper"
+    piper_url = "https://huggingface.co/rhasspy/piper-voices/resolve/v1.0.0/en/en_US/ljspeech/high/"
+    for filename in ("en_US-ljspeech-high.onnx", "en_US-ljspeech-high.onnx.json", "MODEL_CARD"):
+        _download(piper_url + filename, piper_dir / filename, VOICE_ASSET_SHA256[filename])
+    vosk_zip = cache / "vosk-model-small-en-us-0.15.zip"
+    _download("https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip", vosk_zip,
+              VOICE_ASSET_SHA256[vosk_zip.name])
+    vosk_license = cache / "VOSK_COPYING.txt"
+    _download("https://raw.githubusercontent.com/alphacep/vosk-api/3be6700ffe40f9af15c988f1dea247ad4d16ec76/COPYING", vosk_license,
+              VOICE_ASSET_SHA256[vosk_license.name])
+    with zipfile.ZipFile(vosk_zip) as archive:
+        if archive.testzip() is not None or not any(name.endswith("/am/final.mdl") for name in archive.namelist()):
+            raise SystemExit("The downloaded Vosk speech recognition model is corrupt or incomplete.")
+        archive.extractall(destination)
+    shutil.copy2(piper_dir / "en_US-ljspeech-high.onnx", destination / "en_US-ljspeech-high.onnx")
+    shutil.copy2(piper_dir / "en_US-ljspeech-high.onnx.json", destination / "en_US-ljspeech-high.onnx.json")
+    shutil.copy2(piper_dir / "MODEL_CARD", destination / "PIPER_LJSPEECH_MODEL_CARD.txt")
+    shutil.copy2(vosk_license, destination / "VOSK_COPYING.txt")
+
+
 def main() -> None:
     if sys.platform != "win32":
         raise SystemExit("Build the portable desktop package on Windows; wxPython binaries are platform-specific.")
@@ -73,15 +119,18 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix="chess-assistant-build-") as temporary:
         temp = Path(temporary)
         _stage_stockfish(temp / "Stockfish")
+        _stage_voice_models(temp / "VoiceModels")
         command = [
             sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", "--onedir", "--windowed",
             "--name", "ChessAssistant", "--distpath", str(output_dir),
             "--workpath", str(temp / "work"), "--specpath", str(temp),
             "--paths", str(ROOT / "src"), "--collect-data", "chess_assistant",
             "--collect-submodules", "openai", "--collect-all", "tzdata",
-            "--hidden-import", "pythoncom", "--hidden-import", "pywintypes",
-            "--hidden-import", "win32com.client", "--add-data",
-            f"{temp / 'Stockfish'};Stockfish", "--add-data", f"{ROOT / 'LICENSE'};.",
+            "--collect-all", "piper", "--collect-all", "piper_tts",
+            "--collect-all", "vosk", "--collect-all", "sounddevice",
+            "--collect-all", "_sounddevice_data", "--collect-all", "onnxruntime", "--add-data",
+            f"{temp / 'Stockfish'};Stockfish", "--add-data", f"{temp / 'VoiceModels'};VoiceModels",
+            "--add-data", f"{ROOT / 'LICENSE'};.",
             str(ROOT / "tools" / "standalone_entry.py"),
         ]
         subprocess.run(command, cwd=ROOT, check=True)

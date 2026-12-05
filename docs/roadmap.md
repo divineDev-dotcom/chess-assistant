@@ -11,7 +11,7 @@
 
 ## Migration decisions
 
-The standalone migration removes the NVDA add-on, browser extension, native messaging, browser-page imports, and background window monitoring. Screen readers work with standard Windows-accessible controls, app announcements use Windows speech, and Lichess data comes from direct official API calls.
+The standalone application uses standard Windows-accessible controls, native NVDA speech routing when NVDA is running, and the bundled Piper voice otherwise. Browser extension, native messaging, browser-page imports, and background window monitoring are outside the standalone architecture. Lichess data comes from direct official API calls.
 
 ## Follow-up work
 

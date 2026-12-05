@@ -1,6 +1,6 @@
 # Chess Assistant
 
-Chess Assistant is a keyboard-first Windows desktop app for accessible chess study, local Stockfish play, game recording, Lichess import/live feeds, and AI coaching. It runs independently of NVDA. Standard Windows controls expose the interface through MSAA/UI Automation, Windows global hotkeys provide direct actions, and Windows speech handles announcements.
+Chess Assistant is a keyboard-first Windows desktop app for accessible chess study, local Stockfish play, game recording, Lichess import/live feeds, and AI coaching. Standard Windows controls expose the interface through accessibility APIs. When NVDA is running, announcements go through NVDA and use its configured voice; otherwise the bundled Piper voice speaks offline.
 
 ## Features
 
@@ -11,12 +11,14 @@ Chess Assistant is a keyboard-first Windows desktop app for accessible chess stu
 - SQLite library with bulk PGN import, search, filters, backups, opening explorer, repertoire, and statistics.
 - OpenAI-compatible coaching, NVIDIA endpoints, and prompt presets.
 - Configurable Windows-wide shortcuts while the app is running.
+- Hold-to-talk legal move input on the local Stockfish board, using offline English speech recognition.
+- Bundled offline Piper English female speech, plus optional move-by-move AI commentary for monitored games.
 
 ## Install
 
-Download `ChessAssistant-<version>-windows-x64.zip` from Releases, extract the complete folder, then run `ChessAssistant.exe`. The portable build includes Python dependencies and Stockfish. Do not separate the executable from its `_internal` directory.
+Download `ChessAssistant-<version>-windows-x64.zip` from Releases, extract the complete folder, then run `ChessAssistant.exe`. The portable build includes Python dependencies, Stockfish, Piper speech, and Vosk speech recognition. Do not separate the executable from its `_internal` directory. Voice assets add roughly 150 MB to the ZIP and about 177 MB when extracted.
 
-Settings and the default game library remain in `%APPDATA%\NVDAChessAssistant` to preserve earlier add-on libraries and credentials. Use **File → Change game library location** to select another database.
+Settings and the default game library use the existing `%APPDATA%\NVDAChessAssistant` profile so current libraries and credentials remain available. Use **File → Change game library location** to select another database.
 
 ## First run
 
@@ -28,9 +30,9 @@ Lichess integration uses official API endpoints directly. There is no browser ex
 
 ## Keyboard use
 
-Use arrows to explore a board and Enter on a source square followed by Enter on a legal destination to move. Shift+A/Shift+D navigate positions, Ctrl+Home/Ctrl+End jump to the ends, A analyzes, B announces the best move, Shift+B plays Stockfish's move where allowed, E announces evaluation, C candidates, P position, Q AI coach, and R flips the board. **File → Board keyboard shortcuts** lists and changes board bindings.
+Use arrows to explore a board and Enter on a source square followed by Enter on a legal destination to move. Shift+A/Shift+D navigate positions, Ctrl+Home/Ctrl+End jump to the ends, Shift+L speaks the last move, A analyzes, B announces the best move, Shift+B plays Stockfish's move where allowed, E announces evaluation, C candidates, P position, Q AI coach, and R flips the board. **File → Board keyboard shortcuts** lists and changes board bindings.
 
-Set global shortcuts in **File → Windows global shortcuts**. Defaults use Ctrl+Alt+Shift with C (focus app), A (analyze), M (best move), E (evaluation), P (position), O (opening), G (status), Q (coach), and H (history). They work while the app is running and can be cleared individually. See [keyboard shortcuts](docs/keyboard_shortcuts.md).
+Set global shortcuts in **File → Windows global shortcuts**. Defaults use Ctrl+Alt+Shift with C (focus app), A (analyze), M (best move), E (evaluation), P (position), O (opening), G (status), Q (coach), H (history), V (hold-to-talk move), and J (toggle live AI commentary). Voice moves operate only in local Stockfish games. AI commentary is off by default and sends each enabled local or monitored move, current FEN, and PGN history to the configured AI provider. See [keyboard shortcuts](docs/keyboard_shortcuts.md).
 
 ## Development
 
@@ -47,7 +49,8 @@ Build the portable folder with `python tools/build_standalone.py`. See [installa
 
 ## Data and safety
 
-- Local games/settings are stored under `%APPDATA%\NVDAChessAssistant`.
+- Local games/settings are stored under `%APPDATA%\NVDAChessAssistant` for profile compatibility.
 - API credentials stay outside the database in Windows Credential Manager.
 - Lichess features use read endpoints and never submit moves.
 - Stockfish runs as a hidden child process. Bundled engine licensing and source notices are shipped with the package.
+- The English female Piper LJSpeech voice is public domain; its model card and attribution ship with the app. The Piper engine is GPL-3.0-or-later. Vosk model/license notices are included with the offline speech model.

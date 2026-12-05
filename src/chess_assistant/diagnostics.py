@@ -18,7 +18,7 @@ def collect_diagnostics(database: Any) -> str:
         f"Python: {platform.python_version()} ({platform.architecture()[0]})",
         "Windows accessibility: native control accessibility APIs",
     ]
-    for distribution in ("chess-assistant", "chess", "wxPython", "openai", "pywin32"):
+    for distribution in ("chess-assistant", "chess", "wxPython", "openai", "piper-tts", "vosk", "sounddevice"):
         try:
             version = importlib.metadata.version(distribution)
         except importlib.metadata.PackageNotFoundError:
@@ -26,6 +26,11 @@ def collect_diagnostics(database: Any) -> str:
         lines.append(f"{distribution}: {version}")
     lines.append(f"python-chess importable: {_module_available('chess')}")
     lines.append(f"wxPython importable: {_module_available('wx')}")
+    lines.append(f"Piper importable: {_module_available('piper')}")
+    lines.append(f"Vosk importable: {_module_available('vosk')}")
+    from .accessibility import bundled_voice_asset
+    lines.append(f"Piper model available: {bundled_voice_asset('en_US-ljspeech-high.onnx').is_file()}")
+    lines.append(f"Voice input model available: {bundled_voice_asset('vosk-model-small-en-us-0.15', directory=True).is_dir()}")
     db_path: Path = database.path
     lines.append(f"Database file exists: {db_path.is_file()}")
     try:

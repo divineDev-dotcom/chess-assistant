@@ -53,13 +53,14 @@ def format_move_announcement(san: str, style: str = "spoken") -> str:
                           else f" from rank {disambiguation}")
             elif len(disambiguation) >= 2:
                 source = f" from {disambiguation[:2]}"
-            verb = "captures" if capture else "to"
+            verb = "takes" if capture else "to"
             spoken = f"{piece}{source} {verb} {target}"
         else:
-            piece = "pawn"
-            source = f" from file {prefix[0]}" if capture and prefix else ""
-            verb = "captures" if capture else "to"
-            spoken = f"{piece}{source} {verb} {target}"
+            if capture:
+                source_file = prefix[0] if prefix else "pawn"
+                spoken = f"{source_file} takes {target}"
+            else:
+                spoken = f"pawn to {target}"
         if promotion:
             spoken += f", promotes to {_PIECE_NAMES[promotion]}"
 

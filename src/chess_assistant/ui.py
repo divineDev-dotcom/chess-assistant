@@ -51,6 +51,7 @@ from .lichess import (
 from .openings import recognize_position, search_openings
 from .time_management import summarize_clock_usage
 from .variations import PGNVariation, read_pgn_variations
+from .voice_moves import preload_model
 
 log = logging.getLogger(__name__)
 
@@ -64,6 +65,16 @@ def _spoken_line(database, line):
     if not line:
         return line
     return " ".join(_spoken_move(database, token) for token in line.split())
+
+
+def _spoken_evaluation(value):
+    """Add words around signed engine values so screen readers do not mash notation."""
+    text = "unavailable" if value is None else str(value).strip()
+    match = re.fullmatch(r"([+-]?)\s*(\d+(?:\.\d+)?)\s*(?:pawns?)?", text, flags=re.IGNORECASE)
+    if not match:
+        return text
+    sign, amount = match.groups()
+    return f"{'minus' if sign == '-' else 'plus'} {amount} pawns"
 
 
 def _markdown_to_plain_text(markdown):
@@ -159,7 +170,7 @@ BOARD_SHORTCUT_DEFAULTS = {
     "analyze": "a", "best": "b", "evaluation": "e", "candidates": "c", "legal": "l",
     "position": "p", "opening": "o", "status": "g", "coach": "q", "flip": "r",
     "variations": "v", "previous_branch": "shift+left", "next_branch": "shift+right",
-    "play_best": "shift+b", "undo": "u", "new_game": "n", "save_game": "s",
+    "play_best": "shift+b", "last_move": "shift+l", "undo": "u", "new_game": "n", "save_game": "s",
 }
 
 WINDOWS_SHORTCUT_DEFAULTS = {
@@ -167,14 +178,16 @@ WINDOWS_SHORTCUT_DEFAULTS = {
     "best": "ctrl+alt+shift+m", "position": "ctrl+alt+shift+p",
     "evaluation": "ctrl+alt+shift+e", "opening": "ctrl+alt+shift+o",
     "status": "ctrl+alt+shift+g", "coach": "ctrl+alt+shift+q",
-    "history": "ctrl+alt+shift+h",
+    "history": "ctrl+alt+shift+h", "voice_move": "ctrl+alt+shift+v",
+    "commentary_toggle": "ctrl+alt+shift+j",
 }
 WINDOWS_SHORTCUT_LABELS = {
     "open": "Show Chess Assistant", "analyze": "Analyze selected position",
     "best": "Announce best move", "position": "Describe position",
     "evaluation": "Read evaluation", "opening": "Announce opening",
     "status": "Announce game status", "coach": "Ask AI coach",
-    "history": "Open historical statistics",
+    "history": "Open historical statistics", "voice_move": "Push to talk for a local move",
+    "commentary_toggle": "Toggle live AI commentary",
 }
 
 
@@ -362,6 +375,10 @@ class ChessFrame(wx.Frame):
         self._spectator_analysis_stop = threading.Event()
         self._spectator_analysis_worker_started = False
         self._spectator_analysis_active = None
+        threading.Thread(target=preload_model, name="voice-model-preload", daemon=True).start()
+        self._live_commentary_queue = queue.Queue()
+        self._live_commentary_stop = threading.Event()
+        threading.Thread(target=self._live_commentary_worker, name="live-ai-commentary", daemon=True).start()
         self._game_filters = {}
         panel = wx.Panel(self)
         root = wx.BoxSizer(wx.VERTICAL)
@@ -424,6 +441,8 @@ class ChessFrame(wx.Frame):
         )
         self._own_game_analysis_item.Check(_own_game_analysis_enabled(self.database))
         self._own_game_analysis_item.Enable(bool(self.database.get_setting("engine.path", "")))
+        self._live_commentary_item = file_menu.AppendCheckItem(wx.ID_ANY, "AI commentary for every live move")
+        self._live_commentary_item.Check(self.database.get_setting("ai.live_commentary_enabled", "false").casefold() == "true")
         self._live_announcements_item = file_menu.AppendCheckItem(wx.ID_ANY, "Announce live game updates")
         self._live_announcements_item.Check(_live_announcements_enabled(self.database))
         self._postgame_review_stop_item = file_menu.Append(wx.ID_ANY, "Cancel automatic post-game review")
@@ -467,6 +486,7 @@ class ChessFrame(wx.Frame):
         self.Bind(wx.EVT_MENU, self._stop_lichess_monitor, self._lichess_monitor_stop_item)
         self.Bind(wx.EVT_MENU, self._toggle_spectator_analysis, self._spectator_analysis_item)
         self.Bind(wx.EVT_MENU, self._toggle_own_game_analysis, self._own_game_analysis_item)
+        self.Bind(wx.EVT_MENU, self._toggle_live_commentary, self._live_commentary_item)
         self.Bind(wx.EVT_MENU, self._toggle_live_announcements, self._live_announcements_item)
         self.Bind(wx.EVT_MENU, self._cancel_postgame_review, self._postgame_review_stop_item)
         self.Bind(wx.EVT_MENU, self._configure_ai, ai_item)
@@ -529,6 +549,11 @@ class ChessFrame(wx.Frame):
             self._lichess_monitor_stop.set()
             self._lichess_monitor_client.close_stream()
         self._spectator_analysis_stop.set()
+        self._live_commentary_stop.set()
+        try:
+            self._live_commentary_queue.put_nowait(None)
+        except queue.Full:
+            pass
         if self._spectator_analysis_active is not None:
             self._spectator_analysis_active[1].set()
         self.database.close()
@@ -634,7 +659,7 @@ class ChessFrame(wx.Frame):
             if candidates:
                 first = candidates[0]
                 score = f"mate in {first['mate_plies']}" if first["mate_plies"] is not None else (
-                    f"{(first['score_cp'] or 0) / 100:+.2f} pawns" if first["score_cp"] is not None else "score unavailable")
+                    _spoken_evaluation(f"{(first['score_cp'] or 0) / 100:+.2f}") if first["score_cp"] is not None else "score unavailable")
                 lines.append(f"Selected saved game's latest Stockfish result at final position: best candidate {first['san']}, {score}; depth {first['depth']}; {len(candidates)} candidate(s).")
             else:
                 lines.append("Selected saved-game Stockfish evaluation, best move, and candidates: no analysis saved for the final position.")
@@ -779,11 +804,84 @@ class ChessFrame(wx.Frame):
         elif action in action_map:
             if not self.dispatch_game_action(action_map[action]):
                 self.announce_to_screen_reader("Open a saved game or live dashboard to use this shortcut.")
+        elif action == "commentary_toggle":
+            self._live_commentary_item.Check(not self._live_commentary_item.IsChecked())
+            self._toggle_live_commentary(None)
+        elif action == "voice_move":
+            frame = self._stockfish_game_frame
+            if frame is None or frame._closing:
+                self.announce_to_screen_reader("Start a local Stockfish game before using voice move input.")
+            else:
+                frame.start_voice_move()
 
-    def announce_to_screen_reader(self, text):
+    def _toggle_live_commentary(self, _event):
+        enabled = self._live_commentary_item.IsChecked()
+        self.database.set_setting("ai.live_commentary_enabled", str(enabled).lower())
+        self.announce_to_screen_reader(
+            "Live AI commentary enabled for monitored and local game moves." if enabled
+            else "Live AI commentary disabled."
+        )
+
+    def _live_commentary_worker(self):
+        while not self._live_commentary_stop.is_set():
+            payload = self._live_commentary_queue.get()
+            if payload is None:
+                return
+            try:
+                from .ai_coach import AICoach, CoachContext
+                model = (self.database.get_setting("ai.model", "") or "").strip()
+                api_key = CredentialStore().get("openai_api_key")
+                if not model or not api_key:
+                    raise RuntimeError("Configure the AI model and API key in File → Configure AI coach.")
+                temperature = (self.database.get_setting("ai.temperature", "") or "").strip()
+                coach = AICoach(
+                    api_key=api_key, model=model,
+                    base_url=self.database.get_setting("ai.endpoint", "") or None,
+                    timeout=int(self.database.get_setting("ai.timeout", "30")),
+                    temperature=float(temperature) if temperature else None,
+                    max_output_tokens=min(220, int(self.database.get_setting("ai.max_output_tokens", "600"))),
+                    prompt_preset="commentator",
+                )
+                context = CoachContext(
+                    fen=payload["fen"], pgn=payload["pgn"],
+                    player_color=payload.get("player_color"),
+                    opening=payload.get("opening"),
+                    engine_summary=payload.get("engine_summary"),
+                )
+                answer = coach.ask(
+                    f"Comment on move {payload['move_count']}, {payload['mover']} played {payload['san']}. "
+                    "Explain the move's likely idea, the position's key tension, and both sides' plans. "
+                    "Speak in one or two concise sentences. Do not claim certainty beyond the supplied position.",
+                    context,
+                )
+                wx.CallAfter(self._announce_live_commentary, payload, answer)
+            except Exception as exc:
+                log.warning("Live AI commentary failed (%s)", type(exc).__name__)
+                wx.CallAfter(self._announce_live_commentary_error, str(exc))
+
+    def _announce_live_commentary(self, payload, text):
+        if (self._closing or not self._live_commentary_item.IsChecked()
+                or self.IsBeingDeleted()):
+            return
+        self.announce_to_screen_reader(
+            f"AI commentary after move {payload['move_count']}: {text}", force=True
+        )
+
+    def _announce_live_commentary_error(self, message):
+        if not self._closing and self._live_commentary_item.IsChecked():
+            self.status.SetLabel(f"Live AI commentary paused: {message}")
+            self.announce_to_screen_reader(f"Live AI commentary failed: {message}", force=True)
+            self._live_commentary_item.Check(False)
+            self.database.set_setting("ai.live_commentary_enabled", "false")
+
+    def _queue_ai_commentary(self, payload):
+        if (self._live_commentary_item.IsChecked() and not self._live_commentary_stop.is_set()):
+            self._live_commentary_queue.put_nowait(payload)
+
+    def announce_to_screen_reader(self, text, *, force=False):
         """Send a non-blocking announcement through Windows accessibility output."""
         live_monitoring = self._lichess_monitor_stop is not None
-        if live_monitoring and not _live_announcements_enabled(self.database):
+        if live_monitoring and not _live_announcements_enabled(self.database) and not force:
             return False
         mode = self.database.get_setting("accessibility.output_mode")
         if mode not in {"both", "speech", "none"}:
@@ -794,7 +892,17 @@ class ChessFrame(wx.Frame):
         priority = self.database.get_setting("accessibility.announcement_priority", "normal")
         if priority not in {"normal", "next", "now"}:
             priority = "normal"
-        return self._accessibility_output.announce(text, mode=mode, priority=priority)
+        external_announce = getattr(self, "nvda_announce", None)
+        if callable(external_announce):
+            external_announce(text, priority=priority)
+            return True
+        from .accessibility import bundled_voice_asset
+        model_path = bundled_voice_asset("en_US-ljspeech-high.onnx")
+        tts_engine = "piper"
+        return self._accessibility_output.announce(
+            text, mode=mode, priority=priority, engine=tts_engine,
+            voice_model=str(model_path) if model_path.is_file() else None,
+        )
 
     def _refresh_games(self, _event=None):
         self.games.DeleteAllItems()
@@ -1207,12 +1315,12 @@ class ChessFrame(wx.Frame):
             white_eval = f"mate in {abs(best.mate)} for {'White' if best.mate > 0 else 'Black'}"
             black_eval = f"mate in {abs(best.mate)} for {'Black' if best.mate > 0 else 'White'}"
         elif best.score_cp is not None:
-            white_eval = f"{best.score_cp / 100:+.2f}"
-            black_eval = f"{-best.score_cp / 100:+.2f}"
+            white_eval = _spoken_evaluation(f"{best.score_cp / 100:+.2f}")
+            black_eval = _spoken_evaluation(f"{-best.score_cp / 100:+.2f}")
         else:
             white_eval = black_eval = "unavailable"
         alternatives = "; ".join(
-            f"{_spoken_move(self.database, candidate.san)} ({candidate.score}): "
+                f"{_spoken_move(self.database, candidate.san)} ({_spoken_evaluation(candidate.score)}): "
             f"{_spoken_line(self.database, candidate.pv)}" for candidate in candidates[:3]
         )
         snapshot["spectator_analysis"] = {
@@ -1363,6 +1471,8 @@ class ChessFrame(wx.Frame):
             saved_id = None
             previous_fen = None
             move_count = 0
+            pgn_initial_fen = chess.STARTING_FEN
+            pgn_moves = []
             active_game_id = game_id
             identity_announcement_sent = False
             player_context = {"white": None, "black": None, "player_color": None, "is_account_player": None}
@@ -1420,7 +1530,14 @@ class ChessFrame(wx.Frame):
                             initial_fen = chess.STARTING_FEN
                         initial = validate_game_stream_event({"fen": initial_fen, "variant": variant})
                         previous_fen = initial["fen"]
+                        pgn_initial_fen = initial["fen"]
                     update = validate_game_stream_event(event, previous_fen)
+                    if update["san"] and previous_fen:
+                        try:
+                            history_board = chess.Board(previous_fen)
+                            pgn_moves.append(history_board.parse_san(update["san"]))
+                        except (ValueError, chess.InvalidMoveError, chess.IllegalMoveError, chess.AmbiguousMoveError):
+                            log.debug("Could not extend live PGN history for commentary")
                     last_move_uci = None
                     if update["san"] and previous_fen:
                         try:
@@ -1470,6 +1587,26 @@ class ChessFrame(wx.Frame):
                         "white_clock_ms": event.get("white_clock_ms"),
                         "black_clock_ms": event.get("black_clock_ms"),
                     }
+                    if update["san"]:
+                        try:
+                            game = chess.pgn.Game()
+                            if pgn_initial_fen != chess.STARTING_FEN:
+                                game.setup(chess.Board(pgn_initial_fen))
+                            node = game
+                            for history_move in pgn_moves:
+                                node = node.add_variation(history_move)
+                            live_snapshot["pgn"] = game.accept(
+                                chess.pgn.StringExporter(headers=True, variations=False, comments=False)
+                            )
+                            live_snapshot["_commentary_payload"] = {
+                                "fen": live_snapshot["fen"], "pgn": live_snapshot["pgn"],
+                                "san": update["san"], "mover": update["mover"],
+                                "move_count": live_snapshot["move_count"],
+                                "player_color": ("white" if player_context["player_color"] is True
+                                                 else "black" if player_context["player_color"] is False else None),
+                            }
+                        except Exception:
+                            log.debug("Could not build live commentary PGN", exc_info=True)
                     wx.CallAfter(self._update_live_game_snapshot, live_snapshot)
                     if (status_message := game_status_announcement(update["status"])):
                         wx.CallAfter(self._on_lichess_stream_announcement, status_message)
@@ -1560,6 +1697,9 @@ class ChessFrame(wx.Frame):
                 }
         self._live_game_snapshot = snapshot
         self._queue_spectator_analysis(snapshot)
+        commentary = snapshot.get("_commentary_payload")
+        if commentary:
+            self._queue_ai_commentary(commentary)
 
     def _set_live_game_id(self, game_id):
         if self._closing or self.IsBeingDeleted() or self._live_game_snapshot is None:
@@ -1686,44 +1826,54 @@ class ChessFrame(wx.Frame):
             )
             return
         own_reviews = [review for review in reviews if review["mover"] == own_color]
+        opponent_reviews = [review for review in reviews if review["mover"] != own_color]
         self._on_lichess_stream_announcement("Post-game Stockfish review is complete. The accessible report is open.")
         body = (
             f"Completed Lichess game. The game had ended before this review started. "
             f"Verified account color: {own_color}. Opening: {opening or 'not recorded'}. "
             f"Fixed-depth engine estimates; threshold labels do not prove objective errors. "
-            f"The following review covers your {len(own_reviews)} moves only.\n\n"
+            f"The review covers all {len(reviews)} moves. Your {len(own_reviews)} moves and the opponent's "
+            f"{len(opponent_reviews)} moves are assessed independently. AI is not required for these Stockfish findings.\n\n"
         )
-        counts = {
-            label: sum(review["classification"] == label for review in own_reviews)
-            for label in (
-                "Blunder threshold", "Mistake threshold", "Inaccuracy threshold", "Below threshold",
-                "Excellent move", "Good move", "Missed winning opportunity",
-                "Mate evaluation worsened", "Mate evaluation held or improved",
-            )
-        }
         username = self.database.get_setting("lichess.username", "") or ""
         try:
             history_comparison = build_postgame_history_comparison(self.database, game_id, username)
         except (KeyError, ValueError, sqlite3.Error) as exc:
             log.exception("Could not compare the completed game with saved history")
             history_comparison = f"Historical comparison unavailable ({type(exc).__name__})."
+        def side_summary(side_reviews):
+            return (f"{sum(r['classification'] == 'Blunder threshold' for r in side_reviews)} blunder threshold, "
+                    f"{sum(r['classification'] == 'Mistake threshold' for r in side_reviews)} mistake threshold, "
+                    f"{sum(r['classification'] == 'Inaccuracy threshold' for r in side_reviews)} inaccuracy threshold, "
+                    f"{sum(r['classification'] == 'Excellent move' for r in side_reviews)} excellent, "
+                    f"{sum(r['classification'] == 'Good move' for r in side_reviews)} good")
+
         lines = [body, history_comparison, "",
-                 (f"Your move classifications: {counts['Blunder threshold']} blunder threshold, "
-                  f"{counts['Mistake threshold']} mistake threshold, "
-                  f"{counts['Inaccuracy threshold']} inaccuracy threshold, "
-                  f"{counts['Excellent move']} excellent, {counts['Good move']} good, "
-                  f"{counts['Missed winning opportunity']} missed winning opportunity; "
-                  f"{counts['Mate evaluation worsened']} mate evaluation worsened; "
-                  f"{counts['Mate evaluation held or improved']} mate evaluation held or improved."), ""]
-        for review in own_reviews:
+                 (f"Your move classifications: {side_summary(own_reviews)}. "
+                  f"Opponent move classifications: {side_summary(opponent_reviews)}.\n"
+                  f"Your missed winning opportunities: {sum(r['classification'] == 'Missed winning opportunity' for r in own_reviews)}."),
+                 "Key moments (mistakes, inaccuracies, missed wins, and mate changes):"]
+        key_moments = [review for review in reviews if review["classification"] in {
+            "Blunder threshold", "Mistake threshold", "Inaccuracy threshold", "Missed winning opportunity",
+            "Mate evaluation worsened",
+        }]
+        if key_moments:
+            for review in key_moments:
+                lines.append(f"Ply {review['ply']}: {review['mover']} {_spoken_move(self.database, review['san'])} — "
+                             f"{review['classification']}; engine preferred {_spoken_move(self.database, review['best_move'])}.")
+        else:
+            lines.append("No threshold-level turning point was identified at this search depth.")
+        lines.extend(["", "Complete move-by-move review:"])
+        for review in reviews:
             loss = (f"{review['loss_cp']} centipawns estimated loss" if review["loss_cp"] is not None
                     else "mate score changed")
             lines.append(
-                f"Ply {review['ply']}: you played {review['san']}. {review['classification']}; {loss}. "
-                f"Engine choice: {review['best_move']}. Before: {review['score_before']}; "
-                f"after: {review['score_after']}. Line: {review['principal_variation'] or 'No continuation supplied.'}"
+                f"Ply {review['ply']}: {review['mover']} played {_spoken_move(self.database, review['san'])}. "
+                f"{review['classification']}; {loss}. "
+                f"Engine choice: {review['best_move']}. Before: {review['score_before']}; after: {review['score_after']}. "
+                f"Line: {review['principal_variation'] or 'No continuation supplied.'}"
             )
-        dialog = TextDisplayDialog(self, "Your post-game Stockfish summary", "\n".join(lines))
+        dialog = TextDisplayDialog(self, "Post-game Stockfish review", "\n".join(lines))
         dialog.ShowModal()
         dialog.Destroy()
 
@@ -2916,7 +3066,7 @@ class GameViewerDialog(AccessibleDialog):
             lines.append("Your color is not confirmed; scores use White's perspective.")
         for rank, candidate in enumerate(candidates, 1):
             lines.append(
-                f"Candidate {rank}: {_spoken_move(self.database, candidate.san)}. {candidate.score}. "
+                f"Candidate {rank}: {_spoken_move(self.database, candidate.san)}. {_spoken_evaluation(candidate.score)}. "
                 f"Line: {_spoken_line(self.database, candidate.pv) or 'No continuation supplied.'}"
             )
         self.live_analysis_output.ChangeValue("\n".join(lines))
@@ -3074,7 +3224,7 @@ class GameViewerDialog(AccessibleDialog):
         if not candidates:
             lines.append("The engine returned no legal candidate moves.")
         for index, candidate in enumerate(candidates, 1):
-            lines.append(f"Candidate {index}: {_spoken_move(self.database, candidate.san)}. {candidate.score}. "
+            lines.append(f"Candidate {index}: {_spoken_move(self.database, candidate.san)}. {_spoken_evaluation(candidate.score)}. "
                          f"Depth {candidate.depth or 'unknown'}. Line: "
                          f"{_spoken_line(self.database, candidate.pv) or 'No continuation supplied.'}")
         self._last_analysis = (fen, "\n".join(lines))
@@ -3357,7 +3507,7 @@ class GameViewerDialog(AccessibleDialog):
             return
         lines = []
         for row in rows:
-            score = f"mate in {row['mate_plies']}" if row["mate_plies"] is not None else f"{(row['score_cp'] or 0) / 100:+.2f} pawns"
+            score = f"mate in {row['mate_plies']}" if row["mate_plies"] is not None else _spoken_evaluation(f"{(row['score_cp'] or 0) / 100:+.2f}")
             lines.append(f"Depth {row['depth']}, candidate {row['rank']}: {row['san']}; {score}; line {row['principal_variation']}")
         body = "\n".join(lines)
         dialog = TextDisplayDialog(self, "Saved Stockfish analysis", body)
@@ -3403,9 +3553,6 @@ class GameViewerDialog(AccessibleDialog):
         if callable(announce):
             announce(text)
             return
-        speak = getattr(parent, "nvda_announce", None)
-        if callable(speak):
-            speak(text)
 
     def _gesture_announce_position(self, _event=None):
         index = max(0, self.move_list.GetSelection())
@@ -3424,7 +3571,7 @@ class GameViewerDialog(AccessibleDialog):
         rows = self.database.get_analysis_candidates(self._game["id"], index)
         if rows:
             text = ". ".join(
-                f"Candidate {rank}: {_spoken_move(self.database, row['san'])}, {row['score_cp'] / 100:+.2f} pawns"
+                f"Candidate {rank}: {_spoken_move(self.database, row['san'])}, {_spoken_evaluation(row['score_cp'] / 100)}"
                 if row["score_cp"] is not None else f"Candidate {rank}: {_spoken_move(self.database, row['san'])}, mate in {row['mate_plies']}"
                 for rank, row in enumerate(rows, 1)
             )
@@ -3551,6 +3698,7 @@ class GameViewerDialog(AccessibleDialog):
             "variations": lambda: self._browse_pgn_variations(None),
             "previous_branch": lambda: self._switch_variation_branch(-1),
             "next_branch": lambda: self._switch_variation_branch(1),
+            "last_move": self._announce_last_move,
         }
         for action, callback in bindings.items():
             saved = self.database.get_setting(f"keyboard.board.{action}", BOARD_SHORTCUT_DEFAULTS[action])
@@ -3563,6 +3711,14 @@ class GameViewerDialog(AccessibleDialog):
                 callback()
                 return True
         return False
+
+    def _announce_last_move(self):
+        index = max(0, self.move_list.GetSelection())
+        if index <= 0 or index > len(self._moves):
+            text = "Starting position; there is no last move."
+        else:
+            text = "Last move: " + _spoken_move(self.database, self._moves[index - 1]["san"]) + "."
+        self._speak_gesture_text(text)
 
     def _flip_board(self):
         self.board.flip()
@@ -3630,6 +3786,7 @@ class PlayStockfishFrame(AccessibleFrame):
         self._engine_cancel = None
         self._analysis_cancel = None
         self._closing = False
+        self._voice_listening = False
         panel = wx.Panel(self)
         root = wx.BoxSizer(wx.VERTICAL)
         self.config_summary = wx.StaticText(panel, label="")
@@ -3692,6 +3849,81 @@ class PlayStockfishFrame(AccessibleFrame):
         announce = getattr(parent, "announce_to_screen_reader", None)
         if callable(announce):
             announce(text)
+
+    def start_voice_move(self):
+        """Begin a hold-to-talk capture; process only against this local board."""
+        if (self._voice_listening or self._thinking or self.board_state.turn != self.human_color
+                or self.board_state.is_game_over(claim_draw=True)):
+            self._announce("Voice move input is unavailable while Stockfish is moving or the game has ended.")
+            return
+        try:
+            from .accessibility import bundled_voice_asset
+            if not bundled_voice_asset("vosk-model-small-en-us-0.15", directory=True).is_dir():
+                raise RuntimeError("Offline voice recognition is not installed in the app package.")
+        except Exception as exc:
+            self._announce(str(exc))
+            return
+        self._voice_listening = True
+        starting_fen = self.board_state.fen()
+        released = threading.Event()
+        self._voice_release_event = released
+        self._announce("Listening for a move. Release Ctrl Alt Shift V when you finish speaking.")
+        try:
+            import ctypes
+            key_code = self.GetParent()._windows_hotkey_parts(
+                self.database.get_setting("keyboard.global.voice_move", WINDOWS_SHORTCUT_DEFAULTS["voice_move"])
+            )[1]
+        except Exception:
+            key_code = ord("V")
+
+        def work():
+            try:
+                from .voice_moves import recognize_move, resolve_spoken_move
+                board = chess.Board(starting_fen)
+                spoken = recognize_move(board, released)
+                move = resolve_spoken_move(board, spoken)
+                result = (spoken, move, None)
+            except Exception as exc:
+                result = ("", None, str(exc))
+            wx.CallAfter(self._finish_voice_move, starting_fen, result)
+
+        def wait_for_release():
+            import ctypes
+            user32 = ctypes.windll.user32
+            virtual_key = key_code & 0xFF
+            while not released.is_set():
+                if not (user32.GetAsyncKeyState(virtual_key) & 0x8000):
+                    released.set()
+                    break
+                released.wait(0.025)
+
+        threading.Thread(target=work, name="voice-move-recognition", daemon=True).start()
+        threading.Thread(target=wait_for_release, name="voice-move-key-release", daemon=True).start()
+
+    def _finish_voice_move(self, starting_fen, result):
+        self._voice_listening = False
+        if self._closing or self.IsBeingDeleted() or self.board_state.fen() != starting_fen:
+            return
+        spoken, move, error = result
+        if error:
+            self._announce(f"Voice move failed: {error}")
+            return
+        if move is None:
+            self._announce(f"I heard {spoken or 'no move'}, but could not match it to a legal move. Try saying e two to e four.")
+            return
+        source = chess.square_name(move.from_square)
+        destination = chess.square_name(move.to_square)
+        self._selected_square = None
+        san = self.board_state.san(move)
+        self.board_state.push(move)
+        self.moves.append(move)
+        self.board._cursor_square = move.to_square
+        self._refresh(f"Voice move confirmed: {_spoken_move(self.database, san)}.")
+        self.board.squares[move.to_square].SetFocus()
+        if self.board_state.is_game_over(claim_draw=True):
+            self._announce("Game over. " + self.board_state.result(claim_draw=True))
+        else:
+            self._request_engine_move()
 
     def _refresh(self, message):
         self._selected_square = None
@@ -3761,6 +3993,7 @@ class PlayStockfishFrame(AccessibleFrame):
         self.board._cursor_square = move.to_square
         self._refresh(f"You played {spoken_move}.")
         self.board.squares[move.to_square].SetFocus()
+        self._queue_ai_commentary_for_local_move(san)
         if self.board_state.is_game_over(claim_draw=True):
             self._announce("Game over. " + self.board_state.result(claim_draw=True))
         else:
@@ -3865,6 +4098,7 @@ class PlayStockfishFrame(AccessibleFrame):
         self.board._cursor_square = move.to_square
         self._refresh(f"Stockfish played {spoken_move}.")
         self.board.squares[move.to_square].SetFocus()
+        self._queue_ai_commentary_for_local_move(san)
         if self.board_state.is_game_over(claim_draw=True):
             self._announce("Game over. " + self.board_state.result(claim_draw=True))
 
@@ -3923,6 +4157,7 @@ class PlayStockfishFrame(AccessibleFrame):
             "play_best": lambda _event: self._request_play_analysis("best_play"),
             "evaluation": lambda _event: self._request_play_analysis("evaluation"),
             "candidates": lambda _event: self._request_play_analysis("candidates"),
+            "last_move": lambda _event: self._announce_last_move(),
         }
         for action, callback in actions.items():
             saved = self.database.get_setting(f"keyboard.board.{action}", BOARD_SHORTCUT_DEFAULTS[action])
@@ -3934,6 +4169,36 @@ class PlayStockfishFrame(AccessibleFrame):
                 callback(None)
                 return True
         return False
+
+    def _announce_last_move(self):
+        if not self.moves:
+            self._announce("Starting position; there is no last move.")
+            return
+        board = chess.Board()
+        for move in self.moves:
+            san = board.san(move)
+            board.push(move)
+        self._announce("Last move: " + _spoken_move(self.database, san) + ".")
+
+    def _queue_ai_commentary_for_local_move(self, san):
+        parent = self.GetParent()
+        queue_commentary = getattr(parent, "_queue_ai_commentary", None)
+        if not callable(queue_commentary) or not self.moves:
+            return
+        game = chess.pgn.Game()
+        node = game
+        board = game.board()
+        for move in self.moves:
+            node = node.add_variation(move)
+            board.push(move)
+        pgn = game.accept(chess.pgn.StringExporter(headers=True, variations=False, comments=False))
+        mover_is_white = not board.turn
+        queue_commentary({
+            "fen": self.board_state.fen(), "pgn": pgn, "san": san,
+            "mover": "White" if mover_is_white else "Black",
+            "move_count": len(self.moves),
+            "player_color": "white" if self.human_color == chess.WHITE else "black",
+        })
 
     def _request_play_analysis(self, action):
         if self._thinking:
@@ -3998,20 +4263,20 @@ class PlayStockfishFrame(AccessibleFrame):
                 self._request_engine_move()
             return
         if action == "best":
-            message = f"Best move: {_spoken_move(self.database, best.san)}. {best.score}."
+            message = f"Best move: {_spoken_move(self.database, best.san)}. {_spoken_evaluation(best.score)}."
         elif action == "evaluation":
             if best.score_cp is None:
-                message = f"Evaluation: {best.score}."
+                message = f"Evaluation: {_spoken_evaluation(best.score)}."
             else:
-                message = (f"Evaluation: White {best.score_cp / 100:+.2f}; "
-                           f"Black {-best.score_cp / 100:+.2f}.")
+                message = (f"Evaluation: White {_spoken_evaluation(best.score_cp / 100)}; "
+                           f"Black {_spoken_evaluation(-best.score_cp / 100)}.")
         elif action == "candidates":
             message = "Candidate moves: " + "; ".join(
-                f"{_spoken_move(self.database, candidate.san)}, {candidate.score}, "
+                f"{_spoken_move(self.database, candidate.san)}, {_spoken_evaluation(candidate.score)}, "
                 f"{_spoken_line(self.database, candidate.pv)}" for candidate in candidates
             )
         else:
-            message = (f"Position analysis. Best move {_spoken_move(self.database, best.san)}; evaluation {best.score}. "
+            message = (f"Position analysis. Best move {_spoken_move(self.database, best.san)}; evaluation {_spoken_evaluation(best.score)}. "
                        + "; ".join(f"{_spoken_move(self.database, candidate.san)}: "
                                     f"{_spoken_line(self.database, candidate.pv)}" for candidate in candidates))
         self._announce(message)
@@ -4772,6 +5037,7 @@ class ManualRecordingDialog(AccessibleDialog):
             "legal": lambda: self._show_legal_moves(None),
             "status": lambda: self._announce(self.status.GetLabel()),
             "flip": self._flip_board,
+            "last_move": self._announce_last_move,
         }
         for action, callback in actions.items():
             saved = self.database.get_setting(f"keyboard.board.{action}", BOARD_SHORTCUT_DEFAULTS[action])
@@ -4784,6 +5050,13 @@ class ManualRecordingDialog(AccessibleDialog):
                 callback()
                 return True
         return False
+
+    def _announce_last_move(self):
+        if self._view_ply <= 0:
+            self._announce("Starting position; there is no last move.")
+            return
+        san = self._session["moves"][self._view_ply - 1]["san"]
+        self._announce("Last move: " + _spoken_move(self.database, san) + ".")
 
     def _select_board_square(self, square, description):
         if self._view_ply != len(self._session["moves"]):
@@ -5019,7 +5292,7 @@ class BoardShortcutsDialog(AccessibleDialog):
         "previous_branch": "Switch to previous PGN branch", "next_branch": "Switch to next PGN branch",
         "play_best": "Play Stockfish best move (local/review boards only)",
         "undo": "Undo local Stockfish turn", "new_game": "Start local Stockfish game",
-        "save_game": "Save local Stockfish game",
+        "save_game": "Save local Stockfish game", "last_move": "Speak last move",
     }
 
     def __init__(self, parent, database):
@@ -5110,7 +5383,7 @@ class GeneralSettingsDialog(AccessibleDialog):
         self.announcement_priority = wx.Choice(panel, choices=[
             "Normal", "Next (after the current utterance)", "Now (interrupt low-priority speech)",
         ])
-        self.announcement_priority.SetName("Windows speech priority for Chess Assistant announcements")
+        self.announcement_priority.SetName("Speech priority for Chess Assistant announcements")
         priorities = ("normal", "next", "now")
         saved_priority = database.get_setting("accessibility.announcement_priority", "normal")
         self.announcement_priority.SetSelection(priorities.index(saved_priority) if saved_priority in priorities else 0)
@@ -5146,7 +5419,7 @@ class SpeechSettingsDialog(AccessibleDialog):
     """Choose whether Chess Assistant messages use speech, Braille, both, or neither."""
 
     def __init__(self, parent, database):
-        super().__init__(parent, title="Speech and accessibility settings", size=(520, 240))
+        super().__init__(parent, title="Speech and accessibility settings", size=(560, 300))
         panel = wx.Panel(self)
         root = wx.BoxSizer(wx.VERTICAL)
         self.output_mode = wx.Choice(panel, choices=[
@@ -5160,9 +5433,14 @@ class SpeechSettingsDialog(AccessibleDialog):
             current_mode = "both" if (legacy_enabled or "true").casefold() == "true" else "none"
         self.output_mode.SetSelection(mode_values.index(current_mode))
         root.Add(self.output_mode, 0, wx.ALL | wx.EXPAND, 12)
+        root.Add(wx.StaticText(panel, label="Speech voice"), 0, wx.LEFT | wx.RIGHT | wx.TOP, 12)
+        self.tts_engine = wx.Choice(panel, choices=["Piper English female (offline)"])
+        self.tts_engine.SetName("Speech voice engine")
+        self.tts_engine.SetSelection(0)
+        root.Add(self.tts_engine, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 12)
         root.Add(wx.StaticText(
             panel,
-            label="Choose spoken announcements or use the app's accessible controls without additional speech. Windows accessibility APIs expose control names and roles to compatible screen readers.",
+            label="Piper runs locally with the bundled English female voice. When NVDA is running, announcements go directly to NVDA and use its configured voice. Standard controls expose names and roles through Windows accessibility APIs.",
         ), 0, wx.ALL | wx.EXPAND, 12)
         buttons = wx.StdDialogButtonSizer()
         save = wx.Button(panel, wx.ID_OK, "Save")
@@ -5177,6 +5455,7 @@ class SpeechSettingsDialog(AccessibleDialog):
         mode = ("both", "speech", "none")[self.output_mode.GetSelection()]
         database.set_setting("accessibility.output_mode", mode)
         database.set_setting("accessibility.speech_enabled", str(mode in {"both", "speech"}).lower())
+        database.set_setting("accessibility.tts_engine", "piper")
 
 
 class LichessAccountSettingsDialog(AccessibleDialog):
@@ -5654,6 +5933,18 @@ class DashboardDialog(AccessibleDialog):
                 held.add(key_code)
                 self._live_frame.dispatch_game_action(action)
                 return True
+        saved_last_move = database.get_setting("keyboard.board.last_move", BOARD_SHORTCUT_DEFAULTS["last_move"])
+        try:
+            saved_last_move = _normalize_shortcut(saved_last_move)
+        except ValueError:
+            saved_last_move = BOARD_SHORTCUT_DEFAULTS["last_move"]
+        if shortcut == saved_last_move:
+            held.add(key_code)
+            snapshot = self._live_frame._live_game_snapshot or {}
+            san = snapshot.get("last_move_san")
+            message = "Last move: " + (_spoken_move(database, san) if san else "none yet") + "."
+            self._live_frame.announce_to_screen_reader(message)
+            return True
         saved_flip = database.get_setting("keyboard.board.flip", BOARD_SHORTCUT_DEFAULTS["flip"])
         try:
             saved_flip = _normalize_shortcut(saved_flip)

@@ -8,94 +8,181 @@ import os
 import queue
 import sys
 import threading
+import tempfile
+import time
+import wave
 from pathlib import Path
 
 log = logging.getLogger(__name__)
 
 
+def bundled_voice_asset(name: str, *, directory: bool = False) -> Path:
+    """Find a voice/model staged beside or inside the frozen app."""
+    roots = []
+    bundle_root = getattr(sys, "_MEIPASS", None)
+    if bundle_root:
+        roots.append(Path(bundle_root) / "VoiceModels")
+    roots.append(Path(sys.executable).resolve().parent / "VoiceModels")
+    roots.append(Path(__file__).resolve().parent / "assets" / "voices")
+    for root in roots:
+        candidate = root / name
+        if candidate.is_dir() if directory else candidate.is_file():
+            return candidate
+    return roots[0] / name
+
+
 class WindowsAccessibilityOutput:
-    """Use NVDA's optional Controller Client API and Windows SAPI fallback."""
+    """Send speech to running NVDA, otherwise speak with the bundled Piper voice."""
 
     def __init__(self) -> None:
-        self._client = self._load_controller_client()
-        self._speech_queue: queue.Queue[tuple[str, str] | None] = queue.Queue()
+        self._nvda_process_root = self._running_nvda_directory()
+        self._nvda_running = self._nvda_process_root is not None
+        self._nvda_probe_at = 0.0
+        self._client = self._load_controller_client(self._nvda_process_root)
+        self._speech_queue: queue.Queue[tuple[str, str, str, str | None] | None] = queue.Queue()
         self._speech_thread: threading.Thread | None = None
 
     @staticmethod
-    def _load_controller_client():
+    def _load_controller_client(process_root: Path | None = None):
         if os.name != "nt":
             return None
         roots = []
+        if process_root is not None:
+            roots.append(process_root)
         bundle_root = getattr(sys, "_MEIPASS", None)
         if bundle_root:
             roots.append(Path(bundle_root) / "Accessibility")
-        roots.append(Path(__file__).resolve().parents[2] / "Accessibility")
+        roots.extend((Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "NVDA",
+                      Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "NVDA",
+                      Path(os.environ.get("LOCALAPPDATA", Path.home())) / "Programs" / "NVDA",
+                      Path(sys.executable).resolve().parent))
         for root in roots:
             path = root / "nvdaControllerClient.dll"
-            if path.is_file():
-                try:
-                    client = ctypes.WinDLL(str(path))
-                    return WindowsAccessibilityOutput._configure_client(client)
-                except (OSError, AttributeError):
-                    log.debug("Could not load NVDA Controller Client from %s", path, exc_info=True)
+            if not path.is_file():
+                continue
+            try:
+                client = ctypes.WinDLL(str(path))
+                for name in ("nvdaController_testIfRunning", "nvdaController_speakText",
+                             "nvdaController_brailleMessage", "nvdaController_cancelSpeech"):
+                    if not hasattr(client, name):
+                        raise AttributeError(f"NVDA Controller Client is missing {name}")
+                client.nvdaController_testIfRunning.restype = ctypes.c_int
+                client.nvdaController_speakText.argtypes = [ctypes.c_wchar_p]
+                client.nvdaController_speakText.restype = ctypes.c_int
+                client.nvdaController_brailleMessage.argtypes = [ctypes.c_wchar_p]
+                client.nvdaController_brailleMessage.restype = ctypes.c_int
+                client.nvdaController_cancelSpeech.restype = ctypes.c_int
+                return client
+            except (OSError, AttributeError):
+                log.debug("Could not load NVDA Controller Client from %s", path, exc_info=True)
         return None
 
     @staticmethod
-    def _configure_client(client):
-        for name in ("nvdaController_testIfRunning", "nvdaController_speakText",
-                     "nvdaController_brailleMessage", "nvdaController_cancelSpeech"):
-            if not hasattr(client, name):
-                raise AttributeError(f"Controller Client is missing {name}")
-        client.nvdaController_testIfRunning.restype = ctypes.c_int
-        client.nvdaController_speakText.argtypes = [ctypes.c_wchar_p]
-        client.nvdaController_speakText.restype = ctypes.c_int
-        client.nvdaController_brailleMessage.argtypes = [ctypes.c_wchar_p]
-        client.nvdaController_brailleMessage.restype = ctypes.c_int
-        client.nvdaController_cancelSpeech.restype = ctypes.c_int
-        return client
+    def _running_nvda_directory() -> Path | None:
+        """Find portable/custom NVDA installs from the running NVDA process path."""
+        try:
+            from ctypes import wintypes
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            psapi = ctypes.WinDLL("psapi", use_last_error=True)
+            psapi.EnumProcesses.argtypes = [ctypes.POINTER(wintypes.DWORD), wintypes.DWORD,
+                                            ctypes.POINTER(wintypes.DWORD)]
+            psapi.EnumProcesses.restype = wintypes.BOOL
+            process_ids = (wintypes.DWORD * 4096)()
+            bytes_needed = wintypes.DWORD()
+            if not psapi.EnumProcesses(process_ids, ctypes.sizeof(process_ids), ctypes.byref(bytes_needed)):
+                return None
+            process_count = min(bytes_needed.value // ctypes.sizeof(wintypes.DWORD), len(process_ids))
+            kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            kernel32.OpenProcess.restype = ctypes.c_void_p
+            kernel32.QueryFullProcessImageNameW.argtypes = [ctypes.c_void_p, wintypes.DWORD,
+                                                              wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
+            kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+            kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+            for pid in process_ids[:process_count]:
+                handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+                if not handle:
+                    continue
+                try:
+                    image_path = ctypes.create_unicode_buffer(32768)
+                    length = wintypes.DWORD(len(image_path))
+                    if kernel32.QueryFullProcessImageNameW(handle, 0, image_path, ctypes.byref(length)):
+                        executable = Path(image_path.value)
+                        if executable.name.casefold() == "nvda.exe":
+                            return executable.parent
+                finally:
+                    kernel32.CloseHandle(handle)
+        except (AttributeError, OSError, TypeError, ValueError):
+            log.debug("Could not locate a running NVDA process", exc_info=True)
+        return None
 
-    def announce(self, text: str, *, mode: str = "both", priority: str = "normal") -> bool:
+    def announce(self, text: str, *, mode: str = "both", priority: str = "normal",
+                 engine: str = "piper", voice_model: str | None = None) -> bool:
         """Send one short announcement without blocking the UI thread."""
         text = str(text or "").strip()
         if not text or mode == "none":
             return False
-        delivered = False
         if self._client is not None and self._client.nvdaController_testIfRunning() == 0:
             if priority == "now":
                 self._client.nvdaController_cancelSpeech()
+            delivered = False
             if mode in {"speech", "both"}:
                 delivered = self._client.nvdaController_speakText(text) == 0 or delivered
             if mode in {"braille", "both"}:
                 delivered = self._client.nvdaController_brailleMessage(text) == 0 or delivered
             return delivered
+        if self._client is None and time.monotonic() >= self._nvda_probe_at:
+            self._nvda_process_root = self._running_nvda_directory()
+            self._nvda_probe_at = time.monotonic() + 2.0
+            self._nvda_running = self._nvda_process_root is not None
+            if self._nvda_running:
+                self._client = self._load_controller_client(self._nvda_process_root)
+                if self._client is not None and self._client.nvdaController_testIfRunning() == 0:
+                    return self.announce(text, mode=mode, priority=priority, engine=engine,
+                                         voice_model=voice_model)
+        elif self._client is not None:
+            self._nvda_running = self._client.nvdaController_testIfRunning() == 0
+        if getattr(self, "_nvda_running", False):
+            # Avoid Piper speaking over NVDA if its controller DLL is unavailable.
+            return False
         if mode in {"speech", "both"} and os.name == "nt":
-            self._enqueue_sapi(text, priority)
+            self._enqueue_speech(text, priority, engine, voice_model)
             return True
         return False
 
-    def _enqueue_sapi(self, text: str, priority: str) -> None:
+    def _enqueue_speech(self, text: str, priority: str, engine: str, voice_model: str | None) -> None:
         if self._speech_thread is None or not self._speech_thread.is_alive():
             self._speech_thread = threading.Thread(
-                target=self._sapi_worker, name="windows-speech-output", daemon=True
+                target=self._speech_worker, name="chess-assistant-speech-output", daemon=True
             )
             self._speech_thread.start()
-        self._speech_queue.put((text, priority))
+        self._speech_queue.put((text, priority, engine, voice_model))
 
-    def _sapi_worker(self) -> None:
+    def _speech_worker(self) -> None:
         try:
-            import pythoncom
-            import win32com.client
-
-            pythoncom.CoInitialize()
-            voice = win32com.client.Dispatch("SAPI.SpVoice")
+            piper_voice = None
             while True:
                 item = self._speech_queue.get()
                 if item is None:
                     return
-                text, priority = item
-                flags = 1  # SVSFlagsAsync: return without blocking this worker.
-                if priority == "now":
-                    flags |= 2  # SVSFPurgeBeforeSpeak.
-                voice.Speak(text, flags)
+                text, priority, engine, voice_model = item
+                if engine == "piper" and voice_model and Path(voice_model).is_file():
+                    try:
+                        if piper_voice is None:
+                            from piper.voice import PiperVoice
+                            piper_voice = PiperVoice.load(voice_model)
+                        import winsound
+                        with tempfile.NamedTemporaryFile(prefix="chess-voice-", suffix=".wav", delete=False) as temp:
+                            wav_path = temp.name
+                        try:
+                            with wave.open(wav_path, "wb") as wav_file:
+                                piper_voice.synthesize_wav(text, wav_file)
+                            if priority == "now":
+                                winsound.PlaySound(None, winsound.SND_PURGE)
+                            winsound.PlaySound(wav_path, winsound.SND_FILENAME | winsound.SND_SYNC)
+                        finally:
+                            Path(wav_path).unlink(missing_ok=True)
+                        continue
+                    except Exception:
+                        log.warning("Piper speech synthesis failed", exc_info=True)
         except Exception:
-            log.debug("Windows SAPI speech output is unavailable", exc_info=True)
+            log.debug("Piper speech output is unavailable", exc_info=True)

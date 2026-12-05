@@ -1,6 +1,6 @@
 # User manual
 
-Chess Assistant is a standalone Windows desktop app for keyboard-first chess play and analysis. Standard wxPython controls expose names and roles through Windows accessibility APIs, allowing NVDA and other screen readers to read and operate the interface without an add-on.
+Chess Assistant is a standalone Windows desktop app for keyboard-first chess play and analysis. Standard wxPython controls expose names and roles through Windows accessibility APIs. When NVDA is running, spoken announcements go directly to NVDA and use its configured voice.
 
 ## Chessboards
 
@@ -22,7 +22,11 @@ Live monitoring can announce moves and status. Settings independently control li
 
 The portable build includes Stockfish and runs it invisibly as a child process. Configure search depth/time, threads, hash, candidate count, and live update interval in **File → Stockfish analysis settings**. Press F5 to start a local game.
 
-Configure an OpenAI-compatible provider, model, and key under **File → Configure AI coach**. NVIDIA endpoints are supported. Windows Credential Manager stores API keys. Prompt presets include Coach, Super GM, move-by-move review, and commentator. Engine claims are included only when verified engine output is available.
+Configure an OpenAI-compatible provider, model, and key under **File → Configure AI coach**. NVIDIA endpoints are supported. Windows Credential Manager stores API keys. Prompt presets include Coach, Super GM, move-by-move review, and commentator. Engine claims are included only when verified engine output is available. Enable live commentary with Ctrl+Alt+Shift+J or the File menu; it is off by default and sends local Stockfish or monitored Lichess moves with their FEN and PGN history to the configured provider. Network access and provider costs may apply.
+
+## Voice input and speech
+
+Choose Piper English female (offline) under **File → Speech and accessibility settings**. It is bundled and runs locally when NVDA is not available. While NVDA is running, the app sends announcements to NVDA so its chosen voice is used. On a local Stockfish board, hold Ctrl+Alt+Shift+V, say a move by squares (for example, “e two to e four”), then release. The app validates the move against the current legal position, confirms it aloud, and plays it. Voice input does not operate online boards.
 
 ## Settings
 
