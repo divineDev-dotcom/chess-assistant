@@ -5,11 +5,11 @@ Chess Assistant is a keyboard-first Windows desktop app for accessible chess stu
 ## Features
 
 - Accessible chessboards with arrow-key navigation, Enter-to-move, spoken squares/pieces/moves, and configurable shortcuts.
-- Local Stockfish play, background analysis, candidate lines, game review, and live position evaluation.
+- Local Stockfish play, automatic position analysis while reviewing games and progressing through local games, candidate lines, and move evaluations.
 - Direct Lichess API imports for games, studies, broadcasts, and authorized game history/live feeds.
 - Optional live analysis for spectator games and a separate opt-in for your own games.
 - SQLite library with bulk PGN import, search, filters, backups, opening explorer, repertoire, and statistics.
-- OpenAI-compatible coaching, NVIDIA endpoints, and prompt presets.
+- OpenAI-compatible coaching, NVIDIA endpoints, selectable Coach/Super GM/Move-by-move/Commentator presets, and custom instructions.
 - Configurable Windows-wide shortcuts while the app is running.
 - Push-to-talk legal move input on the local Stockfish board, using offline English speech recognition. Hold Ctrl+Alt+Shift+V or use the accessible Start/Stop voice move button.
 - Optional Stockfish game clocks with configurable starting time and increment; toggle the clock during a game.
@@ -33,7 +33,7 @@ Lichess integration uses official API endpoints directly. There is no browser ex
 
 Use arrows to explore a board and Enter on a source square followed by Enter on a legal destination to move. Shift+A/Shift+D navigate positions, Ctrl+Home/Ctrl+End jump to the ends, Shift+L speaks the last move, A analyzes, B announces the best move, Shift+B plays Stockfish's move where allowed, E announces evaluation, C candidates, P position, Q AI coach, and R flips the board. **File → Board keyboard shortcuts** lists and changes board bindings.
 
-Set global shortcuts in **File → Windows global shortcuts**. Defaults use Ctrl+Alt+Shift with C (focus app), A (analyze), M (best move), E (evaluation), P (position), O (opening), G (status), Q (coach), H (history), V (hold-to-talk move), and J (toggle live AI commentary). Voice moves operate only in local Stockfish games. AI commentary is off by default and sends each enabled local or monitored move, current FEN, and PGN history to the configured AI provider. See [keyboard shortcuts](docs/keyboard_shortcuts.md).
+Set global shortcuts in **File → Windows global shortcuts**. Defaults use Ctrl+Alt+Shift with C (focus app), A (analyze), M (best move), E (evaluation), P (position), O (opening), G (status), Q (coach), H (history), V (hold-to-talk move), and J (toggle live AI commentary). Voice moves operate only in local Stockfish games. AI commentary is off by default and sends each enabled move's exact FEN, PGN history, selected response style, custom instructions, and matching Stockfish analysis when available. See [keyboard shortcuts](docs/keyboard_shortcuts.md).
 
 ## Development
 
