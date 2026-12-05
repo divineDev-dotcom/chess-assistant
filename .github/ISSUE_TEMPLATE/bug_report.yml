@@ -1,27 +1,27 @@
 name: Bug report
-description: Report a reproducible defect in NVDA Chess Assistant.
+description: Report a reproducible defect in Chess Assistant.
 title: "[Bug]: "
 labels: [bug]
 body:
   - type: input
     id: version
     attributes:
-      label: Add-on version
+      label: App version
       placeholder: 0.2.0
     validations:
       required: true
   - type: input
-    id: nvda
+    id: windows
     attributes:
-      label: NVDA version and architecture
-      placeholder: NVDA 2025.3.2, 32-bit
+      label: Windows version and architecture
+      placeholder: Windows 11, x64
     validations:
       required: true
   - type: textarea
     id: steps
     attributes:
       label: Steps to reproduce
-      description: Include the page/game type and keyboard steps. Remove tokens and personal data.
+      description: Include the game type and keyboard steps. Remove API tokens and personal data.
     validations:
       required: true
   - type: textarea

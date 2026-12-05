@@ -4,10 +4,7 @@ from __future__ import annotations
 
 import json
 import importlib
-import importlib.util
-import sys
 from dataclasses import dataclass
-from pathlib import Path
 from urllib.parse import urlparse
 
 from .chess_data import validate_fen
@@ -24,38 +21,11 @@ PROMPT_PRESETS = {
 
 
 def _load_openai_class():
-    """Load the add-on's SDK and its dependencies ahead of NVDA's stripped modules."""
+    """Load the OpenAI-compatible SDK from the standalone Python environment."""
     global _OPENAI_CLASS
     if _OPENAI_CLASS is not None:
         return _OPENAI_CLASS
 
-    addon_root = Path(__file__).resolve().parent.parent
-    root_text = str(addon_root)
-    sys.path[:] = [root_text, *(entry for entry in sys.path if entry != root_text)]
-
-    # NVDA and other add-ons may have already imported older or partial copies.
-    # Clear only the SDK dependency trees so this import resolves consistently
-    # from this add-on's own bundled files.
-    for package in (
-        "openai", "pydantic", "pydantic_core", "annotated_types", "typing_inspection",
-        "httpx", "httpcore", "h11", "anyio", "distro", "jiter", "sniffio",
-        "certifi", "idna", "typing_extensions",
-    ):
-        for name in tuple(sys.modules):
-            if name == package or name.startswith(package + "."):
-                sys.modules.pop(name, None)
-
-    bundled_typing = addon_root / "typing_extensions.py"
-    if bundled_typing.is_file():
-        sys.modules.pop("typing_extensions", None)
-        spec = importlib.util.spec_from_file_location("typing_extensions", bundled_typing)
-        if spec is None or spec.loader is None:
-            raise ImportError(f"Cannot create an import loader for {bundled_typing}")
-        module = importlib.util.module_from_spec(spec)
-        sys.modules["typing_extensions"] = module
-        spec.loader.exec_module(module)
-
-    importlib.invalidate_caches()
     _OPENAI_CLASS = importlib.import_module("openai").OpenAI
     return _OPENAI_CLASS
 
@@ -78,10 +48,9 @@ class AICoach:
             OpenAI = _load_openai_class()
         except ImportError as exc:
             missing = getattr(exc, "name", None) or "an unknown module"
-            addon_root = Path(__file__).resolve().parent.parent
             raise RuntimeError(
-                f"The bundled AI SDK could not import {missing}: {exc}. "
-                f"Add-on dependency path: {addon_root}."
+                f"The AI SDK could not import {missing}: {exc}. "
+                "Repair the standalone installation with the AI components included."
             ) from exc
         if not api_key.strip() or not model.strip():
             raise ValueError("An API key and model name are required.")

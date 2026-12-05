@@ -7,7 +7,7 @@ import pytest
 from chess_assistant.engine import Stockfish, bundled_stockfish_path
 
 
-def test_bundled_stockfish_path_is_detected_in_addon_layout(tmp_path):
+def test_bundled_stockfish_path_is_detected_in_application_layout(tmp_path):
     engine_dir = tmp_path / "Stockfish"
     engine_dir.mkdir()
     engine = engine_dir / "stockfish.exe"

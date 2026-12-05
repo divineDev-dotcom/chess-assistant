@@ -6,6 +6,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 import subprocess
+import sys
 from threading import Event
 from time import monotonic
 
@@ -23,9 +24,14 @@ class Candidate:
     depth: int | None = None
 
 
-def bundled_stockfish_path(addon_root: str | Path | None = None) -> Path | None:
-    """Locate the optional portable Stockfish executable packed into an add-on."""
-    root = Path(addon_root) if addon_root is not None else Path(__file__).resolve().parent.parent
+def bundled_stockfish_path(app_root: str | Path | None = None) -> Path | None:
+    """Locate the portable Stockfish executable in a source or frozen app build."""
+    if app_root is not None:
+        root = Path(app_root)
+    elif getattr(sys, "frozen", False) and getattr(sys, "_MEIPASS", None):
+        root = Path(sys._MEIPASS)
+    else:
+        root = Path(__file__).resolve().parent.parent
     candidate = root / "Stockfish" / "stockfish.exe"
     return candidate.resolve() if candidate.is_file() else None
 
@@ -41,7 +47,7 @@ class Stockfish:
         if not self.executable.is_file():
             raise FileNotFoundError(f"Stockfish executable not found: {self.executable}")
         # Stockfish is a console executable. Suppress its console window when
-        # the assistant is running inside a GUI (including NVDA).
+        # the assistant is running in its standalone Windows GUI.
         popen_args = {}
         if hasattr(subprocess, "CREATE_NO_WINDOW"):
             popen_args["creationflags"] = subprocess.CREATE_NO_WINDOW

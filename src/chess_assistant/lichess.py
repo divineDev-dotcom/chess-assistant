@@ -24,6 +24,7 @@ class LichessError(RuntimeError):
 
 # Lichess has legacy 8-character IDs and newer 12-character IDs.
 _GAME_ID = re.compile(r"^[A-Za-z0-9]{8}(?:[A-Za-z0-9]{4})?$")
+_STUDY_PATH = re.compile(r"^/study/([A-Za-z0-9]{8})(?:/([A-Za-z0-9]{8}))?/?$")
 _PGN_RESULT = re.compile(r"(?:1-0|0-1|1/2-1/2|\*)\s*$")
 _REQUEST_LOCK = Lock()
 
@@ -77,6 +78,19 @@ def broadcast_reference_from_url(url: str) -> tuple[str, str | None]:
     if not _GAME_ID.fullmatch(round_id) or (game_id is not None and not _GAME_ID.fullmatch(game_id)):
         raise LichessError("The broadcast URL does not contain valid round and game IDs.")
     return round_id, game_id
+
+
+def study_reference_from_url(url: str) -> tuple[str, str | None]:
+    """Extract a study ID and optional chapter ID from a Lichess study URL."""
+    parsed = urlparse(url)
+    if parsed.scheme != "https" or parsed.hostname not in {"lichess.org", "www.lichess.org"}:
+        raise LichessError("Enter an HTTPS Lichess study URL.")
+    if parsed.username or parsed.password or parsed.port:
+        raise LichessError("Enter a clean HTTPS Lichess study URL.")
+    match = _STUDY_PATH.fullmatch(parsed.path)
+    if not match:
+        raise LichessError("Paste a Lichess study URL, optionally ending in a chapter ID.")
+    return match.group(1), match.group(2)
 
 
 def validate_game_stream_event(event: dict, previous_fen: str | None = None) -> dict:
@@ -548,15 +562,19 @@ class LichessClient:
         self._opener = build_opener(_NoRedirect())
         self._stream_guard = threading.RLock()
         self._stream_response = None
-        self._headers = {"User-Agent": "NVDA-Chess-Assistant/0.1 (read-only game import)"}
+        self._headers = {"User-Agent": "Chess-Assistant/0.2.0 (read-only game import)"}
         if token:
             self._headers["Authorization"] = f"Bearer {token}"
 
     def export_game(self, game_id_or_url: str) -> str:
-        if "://" in game_id_or_url and "/broadcast/" in urlparse(game_id_or_url).path:
-            round_id, game_id = broadcast_reference_from_url(game_id_or_url)
-            pgn = self.export_broadcast_round(round_id)
-            return self._select_broadcast_game(pgn, game_id) if game_id else pgn
+        if "://" in game_id_or_url:
+            parsed = urlparse(game_id_or_url)
+            if "/broadcast/" in parsed.path:
+                round_id, game_id = broadcast_reference_from_url(game_id_or_url)
+                pgn = self.export_broadcast_round(round_id)
+                return self._select_broadcast_game(pgn, game_id) if game_id else pgn
+            if parsed.path.startswith("/study/"):
+                return self.export_study(game_id_or_url)
         game_id = game_id_from_url(game_id_or_url) if "://" in game_id_or_url else game_id_or_url
         if not _GAME_ID.fullmatch(game_id):
             raise LichessError("Invalid Lichess game ID.")
@@ -582,19 +600,10 @@ class LichessClient:
 
     def export_study(self, study_url: str) -> str:
         """Export one Lichess study chapter or every chapter from a study URL."""
-        from .browser_bridge import BrowserBridgeError, validate_browser_chess_url
-
-        try:
-            kind, canonical = validate_browser_chess_url(study_url)
-        except BrowserBridgeError as exc:
-            raise LichessError(str(exc)) from exc
-        if kind not in {"study", "study_chapter"}:
-            raise LichessError("Open a Lichess study page to export study PGN.")
-        parts = [part for part in urlparse(canonical).path.split("/") if part]
-        study_id = parts[1]
+        study_id, chapter_id = study_reference_from_url(study_url)
         path = f"/api/study/{study_id}.pgn"
-        if kind == "study_chapter":
-            path = f"/api/study/{study_id}/{parts[2]}.pgn"
+        if chapter_id:
+            path = f"/api/study/{study_id}/{chapter_id}.pgn"
         return self._export_pgn(f"https://lichess.org{path}", "study")
 
     def _export_pgn(self, url: str, label: str) -> str:

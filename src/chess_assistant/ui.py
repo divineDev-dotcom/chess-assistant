@@ -18,8 +18,7 @@ import chess.pgn
 import wx
 
 from .application import save_database_path
-from .browser_bridge import list_pending_references, remove_pending_reference
-from .browser_setup import install_browser_bridge, launch_browser_extensions_page
+from .accessibility import WindowsAccessibilityOutput
 from .chess_data import (
     ChessDataError,
     describe_position,
@@ -52,18 +51,6 @@ from .lichess import (
 from .openings import recognize_position, search_openings
 from .time_management import summarize_clock_usage
 from .variations import PGNVariation, read_pgn_variations
-from .windows_automation import (
-    AccessibleNode,
-    UIAutomationError,
-    WindowSnapshot,
-    accessible_fen,
-    accessible_game_payload,
-    accessible_move_list_pgn,
-    inspect_lichess_context,
-    list_top_level_windows,
-    monitor_window_changes,
-    snapshot_window,
-)
 
 log = logging.getLogger(__name__)
 
@@ -141,7 +128,7 @@ def _bind_key_releases(window):
 
 
 class AccessibleDialog(wx.Dialog):
-    """Dialog base that names custom controls before NVDA can focus them."""
+    """Dialog base that exposes descriptive names to Windows screen readers."""
 
     def ShowModal(self):
         _ensure_accessible_names(self)
@@ -173,6 +160,21 @@ BOARD_SHORTCUT_DEFAULTS = {
     "position": "p", "opening": "o", "status": "g", "coach": "q", "flip": "r",
     "variations": "v", "previous_branch": "shift+left", "next_branch": "shift+right",
     "play_best": "shift+b", "undo": "u", "new_game": "n", "save_game": "s",
+}
+
+WINDOWS_SHORTCUT_DEFAULTS = {
+    "open": "ctrl+alt+shift+c", "analyze": "ctrl+alt+shift+a",
+    "best": "ctrl+alt+shift+m", "position": "ctrl+alt+shift+p",
+    "evaluation": "ctrl+alt+shift+e", "opening": "ctrl+alt+shift+o",
+    "status": "ctrl+alt+shift+g", "coach": "ctrl+alt+shift+q",
+    "history": "ctrl+alt+shift+h",
+}
+WINDOWS_SHORTCUT_LABELS = {
+    "open": "Show Chess Assistant", "analyze": "Analyze selected position",
+    "best": "Announce best move", "position": "Describe position",
+    "evaluation": "Read evaluation", "opening": "Announce opening",
+    "status": "Announce game status", "coach": "Ask AI coach",
+    "history": "Open historical statistics",
 }
 
 
@@ -328,30 +330,6 @@ def _dashboard_spectator_analysis(snapshot: dict, label: str) -> list[str]:
     ]
 
 
-def parse_browser_page_chess_content(title: str, page_text: str):
-    """Parse chess data from text explicitly sent from the selected browser tab."""
-    if not page_text or not page_text.strip():
-        raise ChessDataError("The queued browser page does not contain readable text.")
-    snapshot = WindowSnapshot(
-        title, None,
-        (AccessibleNode(title, "Document", "browser-page-content", 0, page_text),),
-        False,
-    )
-    payload = accessible_game_payload(snapshot)
-    pgn_text = payload["pgn"] or accessible_move_list_pgn(snapshot)
-    if pgn_text:
-        return parse_pgns(pgn_text)
-    fen = accessible_fen(snapshot)
-    if not fen:
-        raise ChessDataError(
-            "The selected page did not expose a legal PGN, contiguous numbered move list, or unique full FEN."
-        )
-    game = chess.pgn.Game.from_board(chess.Board(fen))
-    game.headers["Event"] = "Browser page position"
-    pgn_text = game.accept(chess.pgn.StringExporter(headers=True, variations=False, comments=False))
-    return parse_pgns(pgn_text)
-
-
 def schedule_startup_view(frame: ChessFrame) -> None:
     """Open the requested initial view after either launcher shows the frame."""
     if frame.database.get_setting("general.startup_view", "library") == "dashboard":
@@ -360,8 +338,10 @@ def schedule_startup_view(frame: ChessFrame) -> None:
 
 class ChessFrame(wx.Frame):
     def __init__(self, database: GameDatabase):
-        super().__init__(None, title="NVDA Chess Assistant", size=(760, 520))
+        super().__init__(None, title="Chess Assistant", size=(760, 520))
         self.database = database
+        self._accessibility_output = WindowsAccessibilityOutput()
+        self._registered_windows_hotkeys = []
         if not database.get_setting("engine.path", ""):
             bundled_engine = bundled_stockfish_path()
             if bundled_engine is not None:
@@ -371,19 +351,12 @@ class ChessFrame(wx.Frame):
         self._history_import_in_progress = False
         self._history_stats_in_progress = False
         self._database_maintenance_in_progress = False
-        self._browser_import_in_progress = False
-        self._browser_install_in_progress = False
         self._stockfish_setup_in_progress = False
         self._stockfish_game_frame = None
         self._pgn_import_in_progress = False
         self._active_game_viewer = None
         self._lichess_monitor_stop = None
         self._lichess_monitor_client = None
-        self._uia_monitor_stop = None
-        self._uia_monitor_window_title = None
-        self._uia_live_snapshot = None
-        self._uia_spectator_mode = False
-        self._uia_record_complete_games = False
         self._live_game_snapshot = None
         self._spectator_analysis_queue = queue.Queue(maxsize=1)
         self._spectator_analysis_stop = threading.Event()
@@ -431,9 +404,6 @@ class ChessFrame(wx.Frame):
         start_recording_item = file_menu.Append(wx.ID_ANY, "Start manual game recording…")
         resume_recording_item = file_menu.Append(wx.ID_ANY, "Resume manual game recording…")
         lichess_item = file_menu.Append(wx.ID_ANY, "Import Lichess game by URL…")
-        browser_install_item = file_menu.Append(wx.ID_ANY, "Install browser extension…")
-        self._browser_install_item = browser_install_item
-        self._browser_import_item = file_menu.Append(wx.ID_ANY, "Import browser chess page…")
         engine_item = file_menu.Append(wx.ID_ANY, "Set Stockfish executable…")
         self._play_stockfish_item = file_menu.Append(wx.ID_ANY, "Play a game against Stockfish…\tF5")
         engine_settings_item = file_menu.Append(wx.ID_ANY, "Stockfish analysis settings…")
@@ -478,9 +448,7 @@ class ChessFrame(wx.Frame):
         speech_settings_item = file_menu.Append(wx.ID_ANY, "Speech and accessibility settings…")
         general_settings_item = file_menu.Append(wx.ID_ANY, "General settings…")
         board_shortcuts_item = file_menu.Append(wx.ID_ANY, "Board keyboard shortcuts…")
-        inspect_item = file_menu.Append(wx.ID_ANY, "Inspect accessible window…")
-        accessible_import_item = file_menu.Append(wx.ID_ANY, "Import game from accessible window…")
-        self._accessible_import_item = accessible_import_item
+        windows_shortcuts_item = file_menu.Append(wx.ID_ANY, "Windows global shortcuts…")
         diagnostics_item = file_menu.Append(wx.ID_ANY, "Run diagnostics…")
         dashboard_item = file_menu.Append(wx.ID_ANY, "Dashboard…")
         file_menu.AppendSeparator()
@@ -490,8 +458,6 @@ class ChessFrame(wx.Frame):
         self.Bind(wx.EVT_MENU, self._start_manual_recording, start_recording_item)
         self.Bind(wx.EVT_MENU, self._resume_manual_recording, resume_recording_item)
         self.Bind(wx.EVT_MENU, self._import_lichess, lichess_item)
-        self.Bind(wx.EVT_MENU, self._install_browser_extension, browser_install_item)
-        self.Bind(wx.EVT_MENU, self._import_browser_analysis, self._browser_import_item)
         self.Bind(wx.EVT_MENU, self._set_engine_path, engine_item)
         self.Bind(wx.EVT_MENU, self._play_stockfish_game, self._play_stockfish_item)
         self.Bind(wx.EVT_MENU, self._configure_engine_settings, engine_settings_item)
@@ -524,29 +490,26 @@ class ChessFrame(wx.Frame):
         self.Bind(wx.EVT_MENU, self._set_speech_settings, speech_settings_item)
         self.Bind(wx.EVT_MENU, self._set_general_settings, general_settings_item)
         self.Bind(wx.EVT_MENU, self._set_board_shortcuts, board_shortcuts_item)
-        self.Bind(wx.EVT_MENU, self._inspect_accessible_window, inspect_item)
-        self.Bind(wx.EVT_MENU, self._import_accessible_game, accessible_import_item)
+        self.Bind(wx.EVT_MENU, self._set_windows_shortcuts, windows_shortcuts_item)
         self.Bind(wx.EVT_MENU, self._show_diagnostics, diagnostics_item)
         self.Bind(wx.EVT_MENU, self._show_dashboard, dashboard_item)
         self.Bind(wx.EVT_MENU, lambda _event: self.Close(), id=wx.ID_EXIT)
         menu_bar.Append(file_menu, "&File")
         self.SetMenuBar(menu_bar)
         self.Bind(wx.EVT_CLOSE, self._close_database)
+        self.Bind(wx.EVT_HOTKEY, self._on_windows_hotkey)
         self._refresh_games()
         _ensure_accessible_names(self)
         _bind_key_releases(self)
+        self._register_windows_hotkeys()
         self.search.SetFocus()
 
     def _close_database(self, event):
         if (self._restore_in_progress or self._history_import_in_progress or self._history_stats_in_progress
                 or self._database_maintenance_in_progress
-                or self._browser_import_in_progress
-                or self._browser_install_in_progress
                 or self._pgn_import_in_progress
                 or getattr(self, "_postgame_review_in_progress", False)) and event.CanVeto():
             task = ("post-game review" if getattr(self, "_postgame_review_in_progress", False) else
-                    "browser extension setup" if self._browser_install_in_progress else
-                    "browser analysis import" if self._browser_import_in_progress else
                     "PGN import" if self._pgn_import_in_progress else
                     "historical statistics" if self._history_stats_in_progress else
                     "database maintenance" if self._database_maintenance_in_progress else
@@ -556,14 +519,18 @@ class ChessFrame(wx.Frame):
             event.Veto()
             return
         self._closing = True
+        for hotkey_id in self._registered_windows_hotkeys:
+            try:
+                self.UnregisterHotKey(hotkey_id)
+            except RuntimeError:
+                log.debug("Could not unregister Windows shortcut %s", hotkey_id, exc_info=True)
+        self._registered_windows_hotkeys = []
         if self._lichess_monitor_stop is not None:
             self._lichess_monitor_stop.set()
             self._lichess_monitor_client.close_stream()
         self._spectator_analysis_stop.set()
         if self._spectator_analysis_active is not None:
             self._spectator_analysis_active[1].set()
-        if self._uia_monitor_stop is not None:
-            self._uia_monitor_stop.set()
         self.database.close()
         event.Skip()
 
@@ -591,14 +558,11 @@ class ChessFrame(wx.Frame):
         """Show an accessible, evidence-based snapshot of current assistant state."""
         lines = []
         monitor_active = self._lichess_monitor_stop is not None
-        uia_active = self._uia_monitor_stop is not None
         connections = []
         if monitor_active:
             feed_mode = (self._live_game_snapshot or {}).get("feed_mode")
             connections.append("Lichess real-time position stream" if feed_mode == "realtime"
                                else "Lichess public game stream")
-        if uia_active:
-            connections.append(f"UI Automation window monitor ({self._uia_monitor_window_title or 'selected window'})")
         lines.append(f"Connection status: {'Connected to ' + ' and '.join(connections) if connections else 'Not connected to a live game'}.")
         lines.append(f"Current chess application: {' and '.join(connections) if connections else 'No chess application is connected'}.")
         live_game = self._live_game_snapshot if monitor_active else None
@@ -640,58 +604,6 @@ class ChessFrame(wx.Frame):
                     lines.extend(_dashboard_spectator_analysis(live_game, "Live game"))
             else:
                 lines.append("Player identity is not verified. Engine evaluations and move advice remain disabled.")
-        if uia_active:
-            uia_snapshot = self._uia_live_snapshot
-            if uia_snapshot:
-                white = uia_snapshot.get("white") or "Unknown"
-                black = uia_snapshot.get("black") or "Unknown"
-                color = uia_snapshot.get("player_color") or "unknown"
-                board = chess.Board(uia_snapshot["fen"])
-                side_to_move = "White" if board.turn == chess.WHITE else "Black"
-                if uia_snapshot.get("source") == "pgn_match":
-                    lines.append(
-                        f"Accessible board matched the selected PGN: {white} as White versus {black} as Black; "
-                        f"result {uia_snapshot.get('result') or 'unknown'}; your color {color}; "
-                        f"ply {uia_snapshot['ply']}; {side_to_move} to move."
-                    )
-                elif uia_snapshot.get("source") == "fen_tracking":
-                    last_move = f" Last verified move: {uia_snapshot['move_san']}." if uia_snapshot.get("move_san") else ""
-                    lines.append(
-                        f"Accessible board is tracked from its validated exposed FEN; "
-                        f"players and result are unknown; ply {uia_snapshot['ply']}; {side_to_move} to move."
-                        f"{last_move}"
-                    )
-                else:
-                    last_move = f" Last verified move: {uia_snapshot['move_san']}." if uia_snapshot.get("move_san") else ""
-                    lines.append(
-                        f"Accessible board is tracked from the verified standard starting position; "
-                        f"players and result are unknown; ply {uia_snapshot['ply']}; {side_to_move} to move."
-                        f"{last_move}"
-                    )
-                lines.append(f"Current accessible position: {describe_position(board)}")
-                if uia_snapshot.get("is_account_player") is True:
-                    own_enabled = _own_game_analysis_enabled(self.database)
-                    lines.append("The selected PGN identifies your account as a player. Own-game Stockfish advice is "
-                                 + ("enabled." if own_enabled else "disabled in File settings."))
-                    if own_enabled:
-                        lines.extend(_dashboard_spectator_analysis(uia_snapshot, "Your game"))
-                elif self._uia_spectator_mode:
-                    enabled = _spectator_analysis_enabled(self.database)
-                    lines.append("This window is explicitly confirmed as a spectator view. Stockfish is "
-                                 + ("enabled." if enabled else "disabled in Settings."))
-                    if enabled:
-                        lines.extend(_dashboard_spectator_analysis(uia_snapshot, "Accessible spectator"))
-                    else:
-                        lines.append("Accessible spectator position has engine analysis disabled in Settings.")
-                else:
-                    lines.append("This window is not confirmed as a spectator view; live engine advice is disabled.")
-                opening = recognize_position(board.fen())
-                lines.append(
-                    f"Accessible position opening: database match {opening.name}, ECO {opening.eco}."
-                    if opening else "Accessible position opening: no bundled database match."
-                )
-            else:
-                lines.append("No one-time UI Automation position snapshot is available.")
         selection = self.games.GetFirstSelected()
         game = None
         if selection != -1:
@@ -731,11 +643,6 @@ class ChessFrame(wx.Frame):
         active_recording_sources = []
         if monitor_active:
             active_recording_sources.append("Lichess game monitor active")
-        if uia_active:
-            active_recording_sources.append(
-                "completed accessible PGNs are being recorded after validation"
-                if self._uia_record_complete_games else "accessible-window game recording is off"
-            )
         recording_suffix = "; " + "; ".join(active_recording_sources) if active_recording_sources else ""
         lines.append(f"Recording status: {record_state}{recording_suffix}.")
         try:
@@ -750,8 +657,7 @@ class ChessFrame(wx.Frame):
             lines.append(f"Database status: integrity {health['integrity']}; schema {health['schema_version']}; {health['game_count']} saved games.")
         except sqlite3.Error as exc:
             lines.append(f"Database status: unable to read health information ({type(exc).__name__}).")
-        current_snapshot = ((self._live_game_snapshot if monitor_active else None)
-                            or (self._uia_live_snapshot if uia_active else None))
+        current_snapshot = self._live_game_snapshot if monitor_active else None
         dialog = DashboardDialog(self, "Chess assistant dashboard", "\n\n".join(lines),
                                  fen=(current_snapshot or {}).get("fen"), live_frame=self)
         dialog.ShowModal()
@@ -799,28 +705,96 @@ class ChessFrame(wx.Frame):
                 wx.MessageBox(str(exc), "Invalid board shortcuts", wx.OK | wx.ICON_ERROR, self)
         dialog.Destroy()
 
+    def _set_windows_shortcuts(self, _event):
+        dialog = WindowsShortcutsDialog(self, self.database)
+        if dialog.ShowModal() == wx.ID_OK:
+            try:
+                dialog.save(self.database)
+                self._register_windows_hotkeys()
+                self.status.SetLabel("Windows global shortcuts saved.")
+                if self._registered_windows_hotkeys:
+                    self.announce_to_screen_reader(self.status.GetLabel())
+            except ValueError as exc:
+                wx.MessageBox(str(exc), "Invalid Windows shortcuts", wx.OK | wx.ICON_ERROR, self)
+        dialog.Destroy()
+
+    @staticmethod
+    def _windows_hotkey_parts(shortcut):
+        normalized = _normalize_shortcut(shortcut)
+        parts = normalized.split("+")
+        key = parts[-1]
+        modifiers = 0
+        if "ctrl" in parts:
+            modifiers |= wx.MOD_CONTROL
+        if "alt" in parts:
+            modifiers |= wx.MOD_ALT
+        if "shift" in parts:
+            modifiers |= wx.MOD_SHIFT
+        repeat_flag = getattr(wx, "MOD_NOREPEAT", 0)
+        return modifiers | repeat_flag, ord(key.upper())
+
+    def _register_windows_hotkeys(self):
+        for hotkey_id in self._registered_windows_hotkeys:
+            try:
+                self.UnregisterHotKey(hotkey_id)
+            except RuntimeError:
+                pass
+        self._registered_windows_hotkeys = []
+        self._windows_hotkey_actions = {}
+        if not hasattr(self, "RegisterHotKey"):
+            return
+        conflicts = []
+        base_id = wx.ID_HIGHEST + 500
+        for offset, (action, default) in enumerate(WINDOWS_SHORTCUT_DEFAULTS.items()):
+            shortcut = self.database.get_setting(f"keyboard.global.{action}", default)
+            hotkey_id = base_id + offset
+            try:
+                modifiers, key = self._windows_hotkey_parts(shortcut)
+            except ValueError:
+                shortcut = default
+                modifiers, key = self._windows_hotkey_parts(shortcut)
+            if self.RegisterHotKey(hotkey_id, modifiers, key):
+                self._registered_windows_hotkeys.append(hotkey_id)
+                self._windows_hotkey_actions[hotkey_id] = action
+            else:
+                conflicts.append(f"{WINDOWS_SHORTCUT_LABELS[action]} ({shortcut})")
+        if conflicts and hasattr(self, "status"):
+            self.status.SetLabel("Windows could not register: " + "; ".join(conflicts))
+
+    def _on_windows_hotkey(self, event):
+        action = getattr(self, "_windows_hotkey_actions", {}).get(event.GetId())
+        if action == "open":
+            self.Show()
+            self.Iconize(False)
+            self.Raise()
+            return
+        action_map = {
+            "analyze": "_analyze_position", "best": "_gesture_announce_best_move",
+            "position": "_gesture_announce_position", "evaluation": "_gesture_announce_evaluation",
+            "opening": "_gesture_announce_opening", "status": "_gesture_announce_game_status",
+            "coach": "_ask_coach",
+        }
+        if action == "history":
+            self._show_historical_stats(None)
+        elif action in action_map:
+            if not self.dispatch_game_action(action_map[action]):
+                self.announce_to_screen_reader("Open a saved game or live dashboard to use this shortcut.")
+
     def announce_to_screen_reader(self, text):
-        """Send a Chess Assistant announcement through the configured NVDA output bridge."""
-        live_monitoring = (
-            self._lichess_monitor_stop is not None
-            or self._uia_monitor_stop is not None
-        )
+        """Send a non-blocking announcement through Windows accessibility output."""
+        live_monitoring = self._lichess_monitor_stop is not None
         if live_monitoring and not _live_announcements_enabled(self.database):
             return False
         mode = self.database.get_setting("accessibility.output_mode")
-        if mode not in {"both", "speech", "braille", "none"}:
+        if mode not in {"both", "speech", "none"}:
             legacy_enabled = self.database.get_setting("accessibility.speech_enabled", "true")
             mode = "both" if (legacy_enabled or "true").casefold() == "true" else "none"
         if mode == "none":
             return False
-        speak = getattr(self, "nvda_announce", None)
-        if callable(speak):
-            priority = self.database.get_setting("accessibility.announcement_priority", "normal")
-            if priority not in {"normal", "next", "now"}:
-                priority = "normal"
-            speak(text, priority=priority)
-            return True
-        return False
+        priority = self.database.get_setting("accessibility.announcement_priority", "normal")
+        if priority not in {"normal", "next", "now"}:
+            priority = "normal"
+        return self._accessibility_output.announce(text, mode=mode, priority=priority)
 
     def _refresh_games(self, _event=None):
         self.games.DeleteAllItems()
@@ -957,148 +931,19 @@ class ChessFrame(wx.Frame):
             return
         self._download_lichess_game(url)
 
-    def _install_browser_extension(self, _event):
-        browser_dialog = wx.SingleChoiceDialog(
-            self, "Choose the browser where you want to use the Chess Assistant extension.",
-            "Install browser extension", ["Chrome", "Edge"],
-        )
-        if browser_dialog.ShowModal() != wx.ID_OK:
-            browser_dialog.Destroy()
-            return
-        browser = "chrome" if browser_dialog.GetSelection() == 0 else "edge"
-        browser_dialog.Destroy()
-        addon_root = Path(__file__).resolve().parent.parent
-        bundled_extension = addon_root / "BrowserExtension" / "extension"
-        if not bundled_extension.is_dir():
-            bundled_extension = Path(__file__).resolve().parents[2] / "browser" / "extension"
-        with wx.DirDialog(
-            self, "Select the browser extension folder (the folder containing manifest.json).",
-            defaultPath=str(bundled_extension), style=wx.DD_DIR_MUST_EXIST,
-        ) as folder_dialog:
-            if folder_dialog.ShowModal() != wx.ID_OK:
-                return
-            extension_folder = Path(folder_dialog.GetPath())
-        host_path = addon_root / "BrowserBridge" / "NVDAChessBrowserHost.exe"
-        self._browser_install_in_progress = True
-        self._browser_install_item.Enable(False)
-        self.status.SetLabel(f"Installing the {browser.title()} browser bridge…")
-
-        def work():
-            try:
-                installed_folder, extension_id = install_browser_bridge(extension_folder, host_path, browser)
-                opened = launch_browser_extensions_page(browser)
-                result = (installed_folder, extension_id, opened, None)
-            except (OSError, ValueError) as exc:
-                result = (None, None, False, str(exc))
-            wx.CallAfter(self._finish_browser_install, browser, result)
-
-        threading.Thread(target=work, name="browser-extension-install", daemon=True).start()
-
-    def _finish_browser_install(self, browser, result):
-        self._browser_install_in_progress = False
-        self._browser_install_item.Enable(True)
-        installed_folder, extension_id, opened, error = result
-        if error:
-            _play_ui_sound("Error")
-            message = f"Browser extension setup failed: {error}"
-            self.status.SetLabel(message)
-            self.announce_to_screen_reader(message)
-            return
-        page = "The browser's extensions page is open." if opened else f"Open {browser}://extensions."
-        message = (
-            f"{browser.title()} native host registered. {page} Enable Developer mode and choose Load unpacked. "
-            f"Select {installed_folder}. Browser security requires that one confirmation; then restart {browser.title()}."
-        )
-        self.status.SetLabel(message)
-        self.announce_to_screen_reader(message)
-
-    def _import_browser_analysis(self, _event):
-        try:
-            entries = list_pending_references()
-        except OSError as exc:
-            wx.MessageBox(f"The browser import inbox could not be read: {exc}", "Browser import", wx.OK | wx.ICON_ERROR, self)
-            return
-        if not entries:
-            wx.MessageBox(
-                "No browser pages are waiting. In Chrome or Edge, open a Lichess analysis/study or another chess page and use the Chess Assistant extension action first.",
-                "Browser import inbox is empty", wx.OK | wx.ICON_INFORMATION, self,
-            )
-            return
-        labels = [f"{entry.title} — {entry.url}" for entry in entries]
-        dialog = wx.SingleChoiceDialog(self, "Choose a queued Lichess link to fetch or selected page text to import.",
-                                       "Import browser chess page", labels)
-        if dialog.ShowModal() != wx.ID_OK:
-            dialog.Destroy()
-            return
-        entry = entries[dialog.GetSelection()]
-        dialog.Destroy()
-        if entry.kind == "page_content":
-            self._import_browser_page_content(entry)
-            return
-        self._download_lichess_game(
-            entry.url,
-            browser_reference_id=entry.reference_id,
-            browser_reference_kind=entry.kind,
-        )
-
-    def _import_browser_page_content(self, entry):
-        if self._browser_import_in_progress:
-            return
-        self._browser_import_in_progress = True
-        self._browser_import_item.Enable(False)
-        self.status.SetLabel("Validating text from the selected chess page…")
-
-        def parse_page_content():
-            try:
-                result = (parse_browser_page_chess_content(entry.title, entry.page_text), None)
-            except (ChessDataError, ValueError) as exc:
-                result = (None, str(exc))
-            wx.CallAfter(self._finish_browser_page_content_import, entry, result)
-
-        threading.Thread(target=parse_page_content, name="browser-page-content-import", daemon=True).start()
-
-    def _finish_browser_page_content_import(self, entry, result):
-        self._browser_import_in_progress = False
-        if self._closing or self.IsBeingDeleted():
-            return
-        self._browser_import_item.Enable(True)
-        games, error = result
-        if error:
-            self.status.SetLabel("Selected browser page did not contain importable chess data.")
-            wx.MessageBox(error, "Browser page import", wx.OK | wx.ICON_INFORMATION, self)
-            return
-        try:
-            for game in games:
-                self.database.import_game(game, source="browser_extension_page_content", game_url=entry.url)
-        except (ValueError, sqlite3.Error) as exc:
-            self.status.SetLabel(f"Browser page import failed: {type(exc).__name__}.")
-            wx.MessageBox(str(exc), "Browser page import", wx.OK | wx.ICON_ERROR, self)
-            return
-        try:
-            remove_pending_reference(entry.reference_id)
-        except OSError:
-            log.exception("Imported browser page content could not be removed from the inbox")
-        self._refresh_games()
-        self.status.SetLabel(f"Imported {len(games)} game or position(s) from the selected browser page.")
-
-    def _download_lichess_game(self, url, *, browser_reference_id=None, browser_reference_kind="analysis"):
-        if browser_reference_id is not None:
-            if self._browser_import_in_progress:
-                return
-            self._browser_import_in_progress = True
-            self._browser_import_item.Enable(False)
-        self.status.SetLabel("Downloading the public game export…")
+    def _download_lichess_game(self, url):
+        self.status.SetLabel("Downloading the public Lichess PGN export…")
 
         def download():
             try:
                 token = CredentialStore().get("lichess_api_token")
                 with LichessClient(token=token) as client:
-                    pgn = client.export_study(url) if browser_reference_kind.startswith("study") else client.export_game(url)
+                    pgn = client.export_game(url)
                     result = (pgn, None)
             except Exception as exc:
                 log.exception("Lichess import failed")
                 result = (None, str(exc))
-            wx.CallAfter(self._finish_lichess_import, url, result, browser_reference_id, browser_reference_kind)
+            wx.CallAfter(self._finish_lichess_import, url, result)
 
         threading.Thread(target=download, name="lichess-game-import", daemon=True).start()
 
@@ -1226,11 +1071,8 @@ class ChessFrame(wx.Frame):
             self._spectator_analysis_active[1].set()
         if not enabled and self._live_game_snapshot is not None:
             self._live_game_snapshot.pop("spectator_analysis", None)
-        if not enabled and self._uia_live_snapshot is not None:
-            self._uia_live_snapshot.pop("spectator_analysis", None)
         live_player = (self._live_game_snapshot or {}).get("is_account_player")
-        uia_player = (self._uia_live_snapshot or {}).get("is_account_player")
-        if enabled and (live_player is True or uia_player is True):
+        if enabled and live_player is True:
             message = "Spectator Stockfish is enabled for spectator views; analysis stays off in your current game."
         elif enabled:
             message = "Spectator Stockfish analysis enabled. Lichess game identities or your explicit spectator confirmation control where it runs."
@@ -1239,8 +1081,6 @@ class ChessFrame(wx.Frame):
         self._on_lichess_stream_announcement(message)
         if enabled and self._live_game_snapshot:
             self._queue_spectator_analysis(self._live_game_snapshot)
-        if enabled and self._uia_spectator_mode and self._uia_live_snapshot:
-            self._queue_spectator_analysis(self._uia_live_snapshot, source="uia")
 
     def _toggle_live_announcements(self, event):
         enabled = bool(event.IsChecked())
@@ -1263,30 +1103,22 @@ class ChessFrame(wx.Frame):
         if not enabled:
             if self._spectator_analysis_active is not None:
                 self._spectator_analysis_active[1].set()
-            for snapshot in (self._live_game_snapshot, self._uia_live_snapshot):
-                if snapshot is not None and snapshot.get("is_account_player") is True:
-                    snapshot.pop("spectator_analysis", None)
+            if self._live_game_snapshot is not None and self._live_game_snapshot.get("is_account_player") is True:
+                self._live_game_snapshot.pop("spectator_analysis", None)
         message = ("Own-game Stockfish advice enabled for verified live positions. Turn it off in File whenever you like."
                    if enabled else "Own-game Stockfish advice disabled.")
         self._on_lichess_stream_announcement(message)
-        for source, snapshot in (("lichess", self._live_game_snapshot), ("uia", self._uia_live_snapshot)):
-            if snapshot and snapshot.get("is_account_player") is True:
-                self._queue_spectator_analysis(snapshot, source=source, force=True)
+        snapshot = self._live_game_snapshot
+        if snapshot and snapshot.get("is_account_player") is True:
+            self._queue_spectator_analysis(snapshot, force=True)
 
     def _queue_spectator_analysis(self, snapshot, *, source="lichess", force=False):
         own_game = snapshot.get("is_account_player") is True
         enabled = _own_game_analysis_enabled(self.database) if own_game else _spectator_analysis_enabled(self.database)
-        if source == "uia":
-            monitor = self._uia_monitor_stop
-            allowed = (monitor is not None and not monitor.is_set() and (
-                (own_game and snapshot.get("source") == "pgn_match")
-                or (not own_game and self._uia_spectator_mode and snapshot.get("is_account_player") is False)
-            ))
-        else:
-            allowed = (self._lichess_monitor_stop is not None and not self._lichess_monitor_stop.is_set()
-                       and ((own_game and snapshot.get("feed_mode") == "realtime")
-                            or (not own_game and snapshot.get("is_account_player") is False
-                                and snapshot.get("feed_mode") in {"public_delayed", "broadcast"})))
+        allowed = (self._lichess_monitor_stop is not None and not self._lichess_monitor_stop.is_set()
+                   and ((own_game and snapshot.get("feed_mode") == "realtime")
+                        or (not own_game and snapshot.get("is_account_player") is False
+                            and snapshot.get("feed_mode") in {"public_delayed", "broadcast"})))
         if not enabled or not allowed or not snapshot.get("fen") or self._spectator_analysis_stop.is_set():
             return
         if not force:
@@ -1325,7 +1157,7 @@ class ChessFrame(wx.Frame):
                         source, fen, game_id = self._spectator_analysis_queue.get(timeout=0.25)
                     except queue.Empty:
                         continue
-                    snapshot = (self._uia_live_snapshot or {}) if source == "uia" else (self._live_game_snapshot or {})
+                    snapshot = self._live_game_snapshot or {}
                     enabled = (_own_game_analysis_enabled(self.database)
                                if snapshot.get("is_account_player") is True
                                else _spectator_analysis_enabled(self.database))
@@ -1358,17 +1190,13 @@ class ChessFrame(wx.Frame):
             self._spectator_analysis_worker_started = False
 
     def _finish_spectator_analysis(self, source, fen, game_id, candidates):
-        snapshot = (self._uia_live_snapshot or {}) if source == "uia" else (self._live_game_snapshot or {})
+        snapshot = self._live_game_snapshot or {}
         own_game = snapshot.get("is_account_player") is True
         enabled = _own_game_analysis_enabled(self.database) if own_game else _spectator_analysis_enabled(self.database)
-        allowed = (self._uia_monitor_stop is not None and not self._uia_monitor_stop.is_set()
-                   and ((own_game and snapshot.get("source") == "pgn_match")
-                        or (not own_game and self._uia_spectator_mode and snapshot.get("is_account_player") is False))) if source == "uia" else (
-                       self._lichess_monitor_stop is not None and not self._lichess_monitor_stop.is_set()
-                       and ((own_game and snapshot.get("feed_mode") == "realtime")
-                            or (not own_game and snapshot.get("is_account_player") is False
-                                and snapshot.get("feed_mode") in {"public_delayed", "broadcast"}))
-                   )
+        allowed = (self._lichess_monitor_stop is not None and not self._lichess_monitor_stop.is_set()
+                   and ((own_game and snapshot.get("feed_mode") == "realtime")
+                        or (not own_game and snapshot.get("is_account_player") is False
+                            and snapshot.get("feed_mode") in {"public_delayed", "broadcast"})))
         if (self._closing or self.IsBeingDeleted() or not enabled
                 or not allowed or snapshot.get("fen") != fen or snapshot.get("game_id") != game_id or not candidates):
             return
@@ -2042,8 +1870,8 @@ class ChessFrame(wx.Frame):
     def _change_database_location(self, _event):
         if (self._restore_in_progress or self._history_import_in_progress or self._history_stats_in_progress
                 or self._database_maintenance_in_progress
-                or self._browser_import_in_progress or self._pgn_import_in_progress
-                or self._lichess_monitor_stop is not None or self._uia_monitor_stop is not None
+                or self._pgn_import_in_progress
+                or self._lichess_monitor_stop is not None
                 or getattr(self, "_postgame_review_in_progress", False)):
             wx.MessageBox("Stop active imports and monitoring before changing the game library location.",
                           "Library is busy", wx.OK | wx.ICON_INFORMATION, self)
@@ -2214,189 +2042,28 @@ class ChessFrame(wx.Frame):
             self.status.SetLabel("Game analysis thresholds saved.")
         dialog.Destroy()
 
-    def _inspect_accessible_window(self, _event):
-        self.status.SetLabel("Finding open application windows…")
-
-        def list_windows():
-            try:
-                result = (list_top_level_windows(), None)
-            except UIAutomationError as exc:
-                result = (None, str(exc))
-            wx.CallAfter(self._choose_accessible_window, result)
-
-        threading.Thread(target=list_windows, name="uia-window-list", daemon=True).start()
-
-    def _import_accessible_game(self, _event):
-        self.status.SetLabel("Finding open application windows for game import…")
-
-        def list_windows():
-            try:
-                result = (list_top_level_windows(), None)
-            except UIAutomationError as exc:
-                result = (None, str(exc))
-            wx.CallAfter(self._choose_accessible_game_window, result)
-
-        threading.Thread(target=list_windows, name="uia-game-import-window-list", daemon=True).start()
-
-    def _choose_accessible_game_window(self, result):
-        if self._closing:
-            return
-        windows, error = result
-        if error:
-            wx.MessageBox(error, "Windows accessibility inspection unavailable", wx.OK | wx.ICON_ERROR, self)
-            return
-        if not windows:
-            wx.MessageBox("Windows did not report any visible application windows.", "No windows", wx.OK | wx.ICON_INFORMATION, self)
-            return
-        dialog = wx.SingleChoiceDialog(
-            self,
-            "Choose a browser or chess application. The import reads its exposed accessible text.",
-            "Import game from accessible window",
-            [window.label for window in windows],
-        )
-        if dialog.ShowModal() != wx.ID_OK:
-            dialog.Destroy()
-            return
-        selected = windows[dialog.GetSelection()]
-        dialog.Destroy()
-        self.status.SetLabel(f"Reading accessible game context from {selected.title or 'selected window'}…")
-
-        def import_game():
-            try:
-                snapshot = snapshot_window(selected.handle, include_text=True)
-                payload = accessible_game_payload(snapshot)
-                if payload["game_id"]:
-                    with LichessClient() as client:
-                        pgn_text = client.export_game(payload["game_id"])
-                    game_url = f"https://lichess.org/{payload['game_id']}"
-                    source = "lichess_accessible_window"
-                elif payload["pgn"]:
-                    pgn_text = payload["pgn"]
-                    game_url = None
-                    source = "accessible_window"
-                else:
-                    pgn_text = accessible_move_list_pgn(snapshot)
-                    if not pgn_text:
-                        raise ChessDataError(
-                            "No Lichess game URL, PGN, or contiguous legal numbered move list was exposed by this window."
-                        )
-                    game_url = None
-                    source = "accessible_move_list"
-                games = parse_pgns(pgn_text)
-                imported_ids = [self.database.import_game(game, source=source, game_url=game_url) for game in games]
-                result = (imported_ids, None)
-            except (UIAutomationError, LichessError, ChessDataError, OSError) as exc:
-                result = (None, str(exc))
-            except Exception as exc:
-                log.exception("Accessible-window game import failed")
-                result = (None, f"Game import failed ({type(exc).__name__}).")
-            wx.CallAfter(self._finish_accessible_game_import, selected.title, result)
-
-        threading.Thread(target=import_game, name="uia-game-import", daemon=True).start()
-
-    def _finish_accessible_game_import(self, title, result):
-        if self._closing:
-            return
-        imported_ids, error = result
-        if error:
-            self.status.SetLabel("Accessible-window game import failed.")
-            wx.MessageBox(error, "Could not import accessible game", wx.OK | wx.ICON_ERROR, self)
-            return
-        self._refresh_games()
-        _play_ui_sound("GenericNotify")
-        self.status.SetLabel(f"Imported {len(imported_ids)} game(s) from accessible content in {title or 'selected window'}.")
-
-    def _choose_accessible_window(self, result):
-        if self._closing:
-            return
-        windows, error = result
-        if error:
-            _play_ui_sound("Error")
-            wx.MessageBox(error, "Windows accessibility inspection unavailable", wx.OK | wx.ICON_ERROR, self)
-            return
-        if not windows:
-            wx.MessageBox("Windows did not report any visible application windows.", "No windows", wx.OK | wx.ICON_INFORMATION, self)
-            return
-        dialog = wx.SingleChoiceDialog(
-            self,
-            "Choose an open window. The snapshot reads accessible names and control types.",
-            "Inspect accessible window",
-            [window.label for window in windows],
-        )
-        if dialog.ShowModal() != wx.ID_OK:
-            dialog.Destroy()
-            return
-        selected = windows[dialog.GetSelection()]
-        dialog.Destroy()
-        include_text = wx.MessageBox(
-            "Read text exposed by document and edit controls too? This may include the page text currently open in the selected application.",
-            "Include exposed document text?",
-            wx.YES_NO | wx.NO_DEFAULT | wx.ICON_QUESTION,
-            self,
-        ) == wx.YES
-        self.status.SetLabel(f"Reading accessible controls in {selected.title or 'the selected window'}…")
-
-        def inspect():
-            try:
-                snapshot = snapshot_window(selected.handle, include_text=include_text)
-                username = self.database.get_setting("lichess.username", "divine-9552") or ""
-                context = inspect_lichess_context(snapshot, username)
-                report = snapshot.text + "\n\n" + context.report
-                result = (report, None)
-            except UIAutomationError as exc:
-                result = (None, str(exc))
-            wx.CallAfter(self._finish_accessibility_inspection, selected.title, result)
-
-        threading.Thread(target=inspect, name="uia-window-inspection", daemon=True).start()
-
-    def _finish_accessibility_inspection(self, title, result):
-        if self._closing:
-            return
-        report, error = result
-        if error:
-            self.status.SetLabel("Accessibility inspection failed.")
-            wx.MessageBox(error, "Could not inspect window", wx.OK | wx.ICON_ERROR, self)
-            return
-        self.status.SetLabel(f"Accessibility snapshot ready for {title or 'selected window'}.")
-        dialog = TextDisplayDialog(self, "Accessible window snapshot", report)
-        dialog.ShowModal()
-        dialog.Destroy()
-
-    def _finish_lichess_import(self, url, result, browser_reference_id=None, browser_reference_kind="analysis"):
-        if browser_reference_id is not None:
-            self._browser_import_in_progress = False
-            self._browser_import_item.Enable(True)
+    def _finish_lichess_import(self, url, result):
         if self._closing or self.IsBeingDeleted():
             return
         pgn_text, error = result
         if error:
             self.status.SetLabel(f"Lichess import failed: {error}")
-            wx.MessageBox(error, "Lichess import failed", wx.OK | wx.ICON_ERROR, self)
+            _play_ui_sound("Error")
+            self.announce_to_screen_reader(f"Lichess import failed: {error}")
             return
         try:
             games = parse_pgns(pgn_text)
-            if browser_reference_id is not None and browser_reference_kind == "analysis" and any(
-                game.headers.get("Result") not in {"1-0", "0-1", "1/2-1/2"} for game in games
-            ):
-                raise ChessDataError("The browser bridge imports completed games only; the PGN has no final result.")
             for game in games:
-                self.database.import_game(
-                    game,
-                    source=(f"browser_extension_{browser_reference_kind}" if browser_reference_id is not None else "lichess"),
-                    game_url=url,
-                )
+                self.database.import_game(game, source="lichess", game_url=url)
         except (ChessDataError, ValueError, sqlite3.Error) as exc:
             self.status.SetLabel(f"Lichess PGN was invalid: {exc}")
-            wx.MessageBox(str(exc), "Lichess import failed", wx.OK | wx.ICON_ERROR, self)
+            _play_ui_sound("Error")
+            self.announce_to_screen_reader(f"Lichess import failed: {exc}")
             return
-        if browser_reference_id is not None:
-            try:
-                remove_pending_reference(browser_reference_id)
-            except OSError:
-                log.exception("Imported browser reference could not be removed from the inbox")
         self._refresh_games()
         _play_ui_sound("GenericNotify")
         self.status.SetLabel(f"Imported {len(games)} Lichess game(s).")
+        self.announce_to_screen_reader(self.status.GetLabel())
 
     def _open_game(self, event):
         game_id = self.games.GetItemData(event.GetIndex())
@@ -2535,10 +2202,9 @@ class ChessFrame(wx.Frame):
         if callable(callback) and not viewer.IsBeingDeleted():
             callback(None)
             return True
-        if self._lichess_monitor_stop is None and self._uia_monitor_stop is None:
+        if self._lichess_monitor_stop is None:
             return False
-        use_uia = self._lichess_monitor_stop is None and self._uia_monitor_stop is not None
-        live = (self._uia_live_snapshot or {}) if use_uia else (self._live_game_snapshot or {})
+        live = self._live_game_snapshot or {}
         board = chess.Board(live["fen"]) if live.get("fen") else None
         if action == "_ask_coach":
             if board is not None:
@@ -2567,10 +2233,7 @@ class ChessFrame(wx.Frame):
                     f"{live.get('move_count', live.get('ply', 0))} verified ply updates received."
                 )
             return True
-        spectator_source = (
-            self._uia_spectator_mode if use_uia else live.get("feed_mode") in {"public_delayed", "broadcast"}
-        )
-        source = "uia" if use_uia else "lichess"
+        spectator_source = live.get("feed_mode") in {"public_delayed", "broadcast"}
         own_analysis_allowed = (live.get("is_account_player") is True
                                 and _own_game_analysis_enabled(self.database))
         spectator_analysis_allowed = (live.get("is_account_player") is False and spectator_source
@@ -2579,7 +2242,7 @@ class ChessFrame(wx.Frame):
             analysis = live.get("spectator_analysis", {})
             if action == "_analyze_position":
                 if board is not None:
-                    self._queue_spectator_analysis(live, source=source, force=True)
+                    self._queue_spectator_analysis(live, force=True)
                     label = "Own-game" if own_analysis_allowed else "Spectator"
                     self.announce_to_screen_reader(f"{label} Stockfish analysis queued for the current verified position.")
                 else:
@@ -2592,7 +2255,7 @@ class ChessFrame(wx.Frame):
                     )
                 else:
                     self.announce_to_screen_reader("Spectator Stockfish analysis is pending for this position.")
-                    self._queue_spectator_analysis(live, source=source, force=True)
+                    self._queue_spectator_analysis(live, force=True)
                 return True
             if action == "_gesture_announce_evaluation":
                 if analysis.get("fen") == live.get("fen"):
@@ -2601,7 +2264,7 @@ class ChessFrame(wx.Frame):
                     )
                 else:
                     self.announce_to_screen_reader("Spectator Stockfish evaluation is pending for this position.")
-                    self._queue_spectator_analysis(live, source=source, force=True)
+                    self._queue_spectator_analysis(live, force=True)
                 return True
             if action == "_gesture_announce_candidates":
                 if analysis.get("fen") == live.get("fen"):
@@ -2610,7 +2273,7 @@ class ChessFrame(wx.Frame):
                     )
                 else:
                     self.announce_to_screen_reader("Stockfish candidate lines are pending for this position.")
-                    self._queue_spectator_analysis(live, source=source, force=True)
+                    self._queue_spectator_analysis(live, force=True)
                 return True
             if action == "_gesture_announce_opening" and board is not None:
                 match = recognize_position(board.fen())
@@ -2818,7 +2481,7 @@ class ChessBoardPanel(wx.Panel):
         self.squares[self._cursor_square].SetFocus()
         # Some wx/MSAA combinations announce a button's accessible name only
         # inconsistently on focus changes. Speak the square contents directly
-        # so board navigation is reliable with NVDA.
+        # so board navigation remains reliable with Windows screen readers.
         self._announce_square(self._cursor_square)
 
     def _on_key_down(self, event):
@@ -3418,7 +3081,7 @@ class GameViewerDialog(AccessibleDialog):
         # Keep analysis in the replay window's read-only text area. A modal
         # message box interrupts board navigation and is awkward to review
         # with a screen reader. Focus the output for immediate keyboard access
-        # and send a concise completion message through NVDA.
+        # and send a concise completion message through the accessibility API.
         self.live_analysis_output.SetValue("\n".join(lines))
         self.live_analysis_output.SetInsertionPoint(0)
         self.live_analysis_output.SetFocus()
@@ -4220,7 +3883,7 @@ class PlayStockfishFrame(AccessibleFrame):
 
     def _save_game(self, _event):
         game = chess.pgn.Game()
-        game.headers["Event"] = "NVDA Chess Assistant Stockfish game"
+        game.headers["Event"] = "Chess Assistant Stockfish game"
         game.headers["White"] = "You" if self.human_color else "Stockfish"
         game.headers["Black"] = "Stockfish" if self.human_color else "You"
         for move in self.moves:
@@ -5299,6 +4962,51 @@ class PositionAnnouncementStyleDialog(AccessibleDialog):
         return self._style_values[selection] if 0 <= selection < len(self._style_values) else "full"
 
 
+class WindowsShortcutsDialog(AccessibleDialog):
+    """Configure Win32 RegisterHotKey commands while the app is running."""
+
+    def __init__(self, parent, database):
+        super().__init__(parent, title="Windows global shortcuts", size=(620, 540))
+        panel = wx.Panel(self)
+        root = wx.BoxSizer(wx.VERTICAL)
+        root.Add(wx.StaticText(
+            panel,
+            label="These Windows shortcuts work while Chess Assistant is running, including when another app is active. "
+                  "If Windows cannot register a shortcut because another app owns it, the assistant reports the conflict.",
+        ), 0, wx.ALL | wx.EXPAND, 12)
+        grid = wx.FlexGridSizer(cols=2, vgap=8, hgap=12)
+        grid.AddGrowableCol(1, 1)
+        self.controls = {}
+        for action, default in WINDOWS_SHORTCUT_DEFAULTS.items():
+            label = wx.StaticText(panel, label=WINDOWS_SHORTCUT_LABELS[action])
+            control = wx.TextCtrl(
+                panel, value=database.get_setting(f"keyboard.global.{action}", default)
+            )
+            control.SetName(f"Windows global shortcut: {WINDOWS_SHORTCUT_LABELS[action]}")
+            self.controls[action] = control
+            grid.Add(label, 0, wx.ALIGN_CENTER_VERTICAL)
+            grid.Add(control, 1, wx.EXPAND)
+        root.Add(grid, 1, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 12)
+        buttons = wx.StdDialogButtonSizer()
+        save = wx.Button(panel, wx.ID_OK, "Save")
+        save.SetDefault()
+        buttons.AddButton(save)
+        buttons.AddButton(wx.Button(panel, wx.ID_CANCEL, "Cancel"))
+        buttons.Realize()
+        root.Add(buttons, 0, wx.ALIGN_RIGHT | wx.ALL, 10)
+        panel.SetSizer(root)
+
+    def save(self, database):
+        values = {
+            action: _normalize_shortcut(control.GetValue())
+            for action, control in self.controls.items()
+        }
+        if len(set(values.values())) != len(values):
+            raise ValueError("Assign a different Windows shortcut to each command.")
+        for action, value in values.items():
+            database.set_setting(f"keyboard.global.{action}", value)
+
+
 class BoardShortcutsDialog(AccessibleDialog):
     """Edit unique direct keyboard bindings shared across chess boards."""
 
@@ -5402,17 +5110,16 @@ class GeneralSettingsDialog(AccessibleDialog):
         self.announcement_priority = wx.Choice(panel, choices=[
             "Normal", "Next (after the current utterance)", "Now (interrupt low-priority speech)",
         ])
-        self.announcement_priority.SetName("NVDA speech priority for Chess Assistant announcements")
+        self.announcement_priority.SetName("Windows speech priority for Chess Assistant announcements")
         priorities = ("normal", "next", "now")
         saved_priority = database.get_setting("accessibility.announcement_priority", "normal")
         self.announcement_priority.SetSelection(priorities.index(saved_priority) if saved_priority in priorities else 0)
         priority_row = wx.BoxSizer(wx.HORIZONTAL)
-        priority_row.Add(wx.StaticText(panel, label="NVDA announcement priority"), 1, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 10)
+        priority_row.Add(wx.StaticText(panel, label="Windows announcement priority"), 1, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 10)
         priority_row.Add(self.announcement_priority, 2)
         root.Add(priority_row, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 12)
         root.Add(wx.StaticText(panel, label=(
-            "English is currently the only interface language. "
-            "Remap NVDA shortcuts in Preferences → Input Gestures → Chess Assistant."
+            "English is currently the only interface language. Configure application-wide Windows shortcuts in the File menu."
         )), 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 12)
         buttons = wx.StdDialogButtonSizer()
         save = wx.Button(panel, wx.ID_OK, "Save")
@@ -5443,10 +5150,10 @@ class SpeechSettingsDialog(AccessibleDialog):
         panel = wx.Panel(self)
         root = wx.BoxSizer(wx.VERTICAL)
         self.output_mode = wx.Choice(panel, choices=[
-            "Speech and Braille", "Speech only", "Braille only", "Silent (keep accessible status text)",
+            "Speech and accessible controls", "Speech only", "Accessible controls only",
         ])
-        self.output_mode.SetName("Chess Assistant speech and Braille output")
-        mode_values = ("both", "speech", "braille", "none")
+        self.output_mode.SetName("Chess Assistant speech and accessibility output")
+        mode_values = ("both", "speech", "none")
         current_mode = database.get_setting("accessibility.output_mode")
         if current_mode not in mode_values:
             legacy_enabled = database.get_setting("accessibility.speech_enabled", "true")
@@ -5455,7 +5162,7 @@ class SpeechSettingsDialog(AccessibleDialog):
         root.Add(self.output_mode, 0, wx.ALL | wx.EXPAND, 12)
         root.Add(wx.StaticText(
             panel,
-            label="Choose how NVDA presents announcements. Silent mode keeps status text and accessible controls available. Position detail is configured separately under Position announcement style.",
+            label="Choose spoken announcements or use the app's accessible controls without additional speech. Windows accessibility APIs expose control names and roles to compatible screen readers.",
         ), 0, wx.ALL | wx.EXPAND, 12)
         buttons = wx.StdDialogButtonSizer()
         save = wx.Button(panel, wx.ID_OK, "Save")
@@ -5467,7 +5174,7 @@ class SpeechSettingsDialog(AccessibleDialog):
         panel.SetSizer(root)
 
     def save(self, database):
-        mode = ("both", "speech", "braille", "none")[self.output_mode.GetSelection()]
+        mode = ("both", "speech", "none")[self.output_mode.GetSelection()]
         database.set_setting("accessibility.output_mode", mode)
         database.set_setting("accessibility.speech_enabled", str(mode in {"both", "speech"}).lower())
 
@@ -5830,10 +5537,7 @@ class DashboardDialog(AccessibleDialog):
     """Keyboard-first snapshot of known connection, game, engine, and storage state."""
 
     def __init__(self, parent, title, report, *, fen=None, live_frame=None):
-        self._watch_live = bool(
-            fen or (live_frame and (live_frame._lichess_monitor_stop is not None
-                                    or live_frame._uia_monitor_stop is not None))
-        )
+        self._watch_live = bool(fen or (live_frame and live_frame._lichess_monitor_stop is not None))
         super().__init__(parent, title=title, size=(820, 850 if self._watch_live else 600))
         self._live_frame = live_frame
         self._last_live_fen = None
@@ -5883,8 +5587,7 @@ class DashboardDialog(AccessibleDialog):
         frame = self._live_frame
         if frame is None or frame.IsBeingDeleted():
             return
-        snapshot = ((frame._live_game_snapshot if frame._lichess_monitor_stop is not None else None)
-                    or (frame._uia_live_snapshot if frame._uia_monitor_stop is not None else None))
+        snapshot = frame._live_game_snapshot if frame._lichess_monitor_stop is not None else None
         if not snapshot or not snapshot.get("fen"):
             self._live_status.SetLabel("Waiting for a verified live chess position.")
             return

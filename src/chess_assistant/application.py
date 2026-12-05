@@ -1,4 +1,4 @@
-"""Accessible desktop window entry point (wxPython is provided by NVDA or optional extra)."""
+"""Standalone Windows desktop application entry point."""
 
 from __future__ import annotations
 
@@ -8,8 +8,9 @@ from pathlib import Path
 
 
 def default_database_path() -> Path:
+    # Keep the established profile folder to migrate the user's games and settings in place.
     root = Path(os.environ.get("APPDATA", Path.home())) / "NVDAChessAssistant"
-    override = os.environ.get("NVDA_CHESS_DB_PATH", "").strip()
+    override = os.environ.get("CHESS_ASSISTANT_DB_PATH", os.environ.get("NVDA_CHESS_DB_PATH", "")).strip()
     if override:
         return Path(override).expanduser().resolve()
     try:
@@ -50,7 +51,7 @@ def main() -> None:
     try:
         import wx
     except ImportError as exc:
-        raise SystemExit("wxPython is needed for the desktop interface. Install the 'desktop' extra or launch through NVDA.") from exc
+        raise SystemExit("wxPython is needed for the desktop interface. Install the 'standalone' extra.") from exc
     from .database import GameDatabase
     from .ui import ChessFrame, schedule_startup_view
 

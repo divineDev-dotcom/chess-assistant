@@ -6,7 +6,6 @@ import importlib.metadata
 import importlib.util
 import platform
 import sqlite3
-import sys
 from pathlib import Path
 from typing import Any
 
@@ -14,12 +13,12 @@ from typing import Any
 def collect_diagnostics(database: Any) -> str:
     """Return environment and local-library health checks, excluding secrets."""
     lines = [
-        "NVDA Chess Assistant diagnostics",
+        "Chess Assistant diagnostics",
         f"Operating system: {platform.platform()}",
         f"Python: {platform.python_version()} ({platform.architecture()[0]})",
-        f"NVDA runtime: {'detected' if 'globalPluginHandler' in sys.modules else 'not detected'}",
+        "Windows accessibility: native control accessibility APIs",
     ]
-    for distribution in ("nvda-chess-assistant", "chess", "wxPython", "openai", "pywinauto", "keyring"):
+    for distribution in ("chess-assistant", "chess", "wxPython", "openai", "pywin32"):
         try:
             version = importlib.metadata.version(distribution)
         except importlib.metadata.PackageNotFoundError:

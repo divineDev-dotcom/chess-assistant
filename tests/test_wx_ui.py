@@ -1,4 +1,4 @@
-"""Native wxPython construction smoke test; NVDA-specific speech still needs NVDA itself."""
+"""Native wxPython construction smoke tests for the standalone application."""
 
 import threading
 
@@ -103,56 +103,12 @@ def test_automatic_postgame_review_uses_verified_player_and_saves_full_review(tm
     app.Yield()
 
 
-def test_browser_import_saves_only_finished_pgn_and_consumes_queue_after_success(tmp_path, monkeypatch):
-    app = wx.App.GetInstance() or wx.App(False)
-    database = GameDatabase(tmp_path / "browser-import.sqlite3")
-    frame = ChessFrame(database)
-    frame.Show()
-    messages = []
-    removed = []
-    monkeypatch.setattr(ui_module.wx, "MessageBox", lambda *args, **kwargs: messages.append(args))
-    monkeypatch.setattr(ui_module, "remove_pending_reference", removed.append)
-    url = "https://lichess.org/analysis/standard/Ab12Cd34"
-    unfinished = ('[Event "Unfinished"]\n[White "Alice"]\n[Black "Bob"]\n'
-                  '[Result "*"]\n\n1. e4 *')
-    frame._browser_import_in_progress = True
-    frame._finish_lichess_import(url, (unfinished, None), "a" * 32)
-    assert database.search_games() == []
-    assert removed == []
-    assert messages
-
-    complete = ('[Event "Completed"]\n[White "Alice"]\n[Black "Bob"]\n'
-                '[Result "1-0"]\n\n1. e4 1-0')
-    frame._browser_import_in_progress = True
-    frame._finish_lichess_import(url, (complete, None), "b" * 32)
-    rows = database.search_games()
-    assert len(rows) == 1
-    stored = database.connection.execute("SELECT recording_source FROM games").fetchone()
-    assert stored[0] == "browser_extension_analysis"
-    assert removed == ["b" * 32]
-
-    study_pgn = ('[Event "Study chapter"]\n[White "Alice"]\n[Black "Bob"]\n'
-                 '[Result "*"]\n\n1. d4 d5 *')
-    study_url = "https://lichess.org/study/Ab12Cd34/Zy98Xw76"
-    frame._browser_import_in_progress = True
-    frame._finish_lichess_import(study_url, (study_pgn, None), "c" * 32, "study_chapter")
-    assert len(database.search_games()) == 2
-    stored_sources = [row[0] for row in database.connection.execute(
-        "SELECT recording_source FROM games ORDER BY id"
-    )]
-    assert stored_sources == ["browser_extension_analysis", "browser_extension_study_chapter"]
-    assert removed == ["b" * 32, "c" * 32]
-    frame.Destroy()
-    database.close()
-    app.Yield()
-
-
 def test_live_announcement_switch_persists_and_keeps_position_fetching(tmp_path):
     app = wx.App.GetInstance() or wx.App(False)
     database = GameDatabase(tmp_path / "live-announcements.sqlite3")
     frame = ChessFrame(database)
     spoken = []
-    frame.nvda_announce = lambda text, **_kwargs: spoken.append(text)
+    frame._accessibility_output.announce = lambda text, **_kwargs: spoken.append(text) or True
     frame._lichess_monitor_stop = threading.Event()
     frame._live_game_snapshot = {"fen": chess.STARTING_FEN, "move_count": 0}
 
@@ -343,25 +299,24 @@ def test_accessible_frames_and_dialogs_construct_without_showing(tmp_path, monke
     assert frame._lichess_monitor_item.GetItemLabelText() == "Monitor Lichess public game moves…"
     assert frame._postgame_review_stop_item.GetItemLabelText() == "Cancel automatic post-game review"
     assert not frame._postgame_review_stop_item.IsEnabled()
-    assert frame._accessible_import_item.GetItemLabelText() == "Import game from accessible window…"
     assert frame.GetMenuBar().GetMenu(0).FindItem("Compare selected games…") != wx.NOT_FOUND
     spoken = []
     frame.nvda_announce = lambda text, **_kwargs: spoken.append(text)
     frame._on_lichess_stream_announcement("White played e4. Black to move.")
     assert spoken == ["White played e4. Black to move."]
     speech_settings = SpeechSettingsDialog(frame, database)
-    assert speech_settings.output_mode.GetName() == "Chess Assistant speech and Braille output"
-    speech_settings.output_mode.SetSelection(3)
+    assert speech_settings.output_mode.GetName() == "Chess Assistant speech and accessibility output"
+    speech_settings.output_mode.SetSelection(2)
     speech_settings.save(database)
     assert database.get_setting("accessibility.speech_enabled") == "false"
     assert database.get_setting("accessibility.output_mode") == "none"
     assert frame.announce_to_screen_reader("suppressed") is False
     assert spoken == ["White played e4. Black to move."]
-    speech_settings.output_mode.SetSelection(2)
+    speech_settings.output_mode.SetSelection(1)
     speech_settings.save(database)
-    assert database.get_setting("accessibility.output_mode") == "braille"
-    assert frame.announce_to_screen_reader("braille output bridge") is True
-    assert spoken[-1] == "braille output bridge"
+    assert database.get_setting("accessibility.output_mode") == "speech"
+    assert frame.announce_to_screen_reader("speech output") is True
+    assert spoken[-1] == "speech output"
     postgame_reviews = []
     monkeypatch.setattr(frame, "_start_postgame_review", postgame_reviews.append)
     frame._finish_lichess_monitor("stream failed", 81, True)
@@ -533,21 +488,11 @@ def test_accessible_frames_and_dialogs_construct_without_showing(tmp_path, monke
         "game_id": "abcd1234", "white": "Alice", "black": "Bob", "player_color": "black",
         "fen": chess.STARTING_FEN, "move_count": 4, "status": "In progress",
     }
-    frame._uia_monitor_stop = threading.Event()
-    frame._uia_monitor_window_title = "Lichess analysis"
-    frame._uia_live_snapshot = {
-        "white": "Alice", "black": "Bob", "player_color": "black",
-        "result": "*", "ply": 4, "fen": chess.STARTING_FEN, "source": "pgn_match",
-    }
     frame._show_dashboard()
     assert "Live monitored game abcd1234: Alice as White versus Bob as Black; your color black" in dashboard_reports[0]
     assert "Current live position from the public feed delayed by three moves" in dashboard_reports[0]
     assert "Player identity is not verified. Engine evaluations and move advice remain disabled." in dashboard_reports[0]
-    assert "UI Automation window monitor (Lichess analysis)" in dashboard_reports[0]
-    assert "Accessible board matched the selected PGN: Alice as White versus Bob as Black" in dashboard_reports[0]
-    assert "This window is not confirmed as a spectator view; live engine advice is disabled." in dashboard_reports[0]
     frame._lichess_monitor_stop = None
-    frame._uia_monitor_stop = None
 
     repertoire.Destroy()
     history.Destroy()
@@ -596,22 +541,6 @@ def test_board_shortcuts_are_persisted_and_must_be_unique(tmp_path):
     dialog.Destroy()
     database.close()
     app.ProcessPendingEvents()
-
-
-def test_browser_page_content_imports_pgn_move_list_and_unique_fen():
-    pgn = '[White "Alice"]\n[Black "Bob"]\n[Result "*"]\n\n1. e4 e5 *'
-    assert ui_module.parse_browser_page_chess_content("Study page", pgn)[0].sans == ("e4", "e5")
-
-    move_list = ui_module.parse_browser_page_chess_content(
-        "Analysis page", "1. e4 1... e5 2. Nf3"
-    )
-    assert move_list[0].sans == ("e4", "e5", "Nf3")
-
-    position = chess.Board()
-    position.push_san("e4")
-    from_fen = ui_module.parse_browser_page_chess_content("Position page", f"FEN: {position.fen()}")
-    assert from_fen[0].final_fen == position.fen()
-    assert not from_fen[0].sans
 
 
 def test_pgn_import_runs_in_background_and_refreshes_after_completion(tmp_path, monkeypatch):
@@ -685,77 +614,6 @@ def test_changing_library_location_copies_and_persists_current_library(tmp_path,
     assert default_database_path() == target.resolve()
     frame.Destroy()
     app.Yield()
-
-
-def test_addon_selects_bundled_stockfish_when_no_user_path_is_configured(tmp_path, monkeypatch):
-    app = wx.App.GetInstance() or wx.App(False)
-    database = GameDatabase(tmp_path / "bundled-engine.sqlite3")
-    engine = tmp_path / "Stockfish" / "stockfish.exe"
-    engine.parent.mkdir()
-    engine.write_bytes(b"portable engine")
-    monkeypatch.setattr(ui_module, "bundled_stockfish_path", lambda: engine)
-    frame = ChessFrame(database)
-    assert database.get_setting("engine.path") == str(engine)
-    assert frame._spectator_analysis_item.IsEnabled()
-    frame.Destroy()
-    database.close()
-    app.Yield()
-
-
-def test_uia_spectator_engine_requires_explicit_confirm_and_blocks_known_own_game(tmp_path):
-    app = wx.App.GetInstance() or wx.App(False)
-    database = GameDatabase(tmp_path / "uia-spectator.sqlite3")
-    database.set_setting("engine.path", "stockfish.exe")
-    database.set_setting("engine.spectator_analysis", "true")
-    frame = ChessFrame(database)
-    frame._spectator_analysis_worker_started = True
-    frame._spectator_analysis_item.Check(False)
-    frame._toggle_spectator_analysis(None)
-    assert database.get_setting("engine.spectator_analysis") == "false"
-    frame._spectator_analysis_item.Check(True)
-    frame._toggle_spectator_analysis(None)
-    assert database.get_setting("engine.spectator_analysis") == "true"
-    frame._uia_monitor_stop = threading.Event()
-    frame._uia_spectator_mode = False
-    snapshot = {
-        "fen": chess.STARTING_FEN, "ply": 12, "is_account_player": False,
-        "game_id": None, "feed_mode": "uia_spectator",
-    }
-    frame._queue_spectator_analysis(snapshot, source="uia")
-    assert frame._spectator_analysis_queue.empty()
-
-    frame._uia_spectator_mode = True
-    snapshot["is_account_player"] = True
-    frame._queue_spectator_analysis(snapshot, source="uia")
-    assert frame._spectator_analysis_queue.empty()
-
-    snapshot["is_account_player"] = False
-    frame._queue_spectator_analysis(snapshot, source="uia")
-    assert frame._spectator_analysis_queue.get_nowait() == ("uia", chess.STARTING_FEN, None)
-
-    spoken = []
-    frame.announce_to_screen_reader = spoken.append
-    snapshot["spectator_analysis"] = {
-        "fen": chess.STARTING_FEN, "best_move": "e4", "best_score": "+0.30 pawns",
-        "white_eval": "+0.30", "black_eval": "-0.30",
-    }
-    frame._uia_live_snapshot = snapshot
-    assert frame.dispatch_game_action("_gesture_announce_best_move")
-    assert "e4" in spoken[-1]
-
-    coaching_calls = []
-    frame._ask_ai_about_live_position = lambda current, board: coaching_calls.append((current, board.fen()))
-    assert frame.dispatch_game_action("_ask_coach")
-    assert coaching_calls and coaching_calls[-1][1] == chess.STARTING_FEN
-
-    snapshot["is_account_player"] = True
-    assert frame.dispatch_game_action("_gesture_announce_best_move")
-    assert "unavailable" in spoken[-1]
-
-    frame._uia_monitor_stop = None
-    frame.Destroy()
-    database.close()
-    app.ProcessPendingEvents()
 
 
 def test_own_game_live_analysis_requires_separate_opt_in(tmp_path):

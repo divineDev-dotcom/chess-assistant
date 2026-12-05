@@ -4,4 +4,4 @@ Source repository: https://github.com/lichess-org/lila
 The Lichess standard sound theme is non-free and is not included.
 WAV files are conversions for Windows playback of the upstream MP3 assets. Victory is used for checkmate.
 
-Error and GenericNotify SFX are from lichess-org/lila, public/sound/sfx, converted to mono PCM WAV for NVDA/Windows playback. Lichess Lila is AGPL-3.0-or-later; these SFX are in the AGPL exception table. Source: https://github.com/lichess-org/lila/tree/master/public/sound/sfx.
+Error and GenericNotify SFX are from lichess-org/lila, public/sound/sfx, converted to mono PCM WAV for accessible Windows desktop playback. Lichess Lila is AGPL-3.0-or-later; these SFX are in the AGPL exception table. Source: https://github.com/lichess-org/lila/tree/master/public/sound/sfx.

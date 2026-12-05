@@ -3,23 +3,22 @@ requires = ["setuptools>=69"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "nvda-chess-assistant"
+name = "chess-assistant"
 version = "0.2.0"
-description = "Keyboard-first chess analysis and game recording for NVDA users"
+description = "Standalone keyboard-first accessible chess play, analysis, recording, and Lichess tools for Windows"
 license = "GPL-3.0-or-later"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 dependencies = ["python-chess>=1.999,<2"]
 
 [project.optional-dependencies]
 desktop = ["wxPython>=4.2"]
 security = ["keyring>=25"]
 ai = ["openai>=1,<2"]
-uia = ["pywinauto>=0.6.9"]
-browser-host = ["pyinstaller>=6"]
+standalone = ["wxPython>=4.2", "openai>=1,<2", "tzdata>=2024.1", "keyring>=25", "pywin32>=306", "pyinstaller>=6"]
 dev = ["pytest>=8", "ruff>=0.6"]
 
 [project.scripts]
-nvda-chess = "chess_assistant.application:main"
+chess-assistant = "chess_assistant.application:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
