@@ -1,0 +1,57 @@
+name: CI and NVDA add-on builds
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: python -m pip install -e ".[dev,desktop]"
+      - run: python -m pytest
+      - run: python -m compileall -q src addon/globalPlugins
+
+  addon:
+    needs: tests
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target_python: cp311
+            target_architecture: win32
+            build_python: "3.11"
+          - target_python: cp311
+            target_architecture: win_amd64
+            build_python: "3.11"
+          - target_python: cp313
+            target_architecture: win_amd64
+            build_python: "3.13"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.build_python }}
+      - run: python -m pip install -e ".[browser-host]"
+      - run: python tools/build_browser_host.py
+      - run: >-
+          python tools/build_addon.py --runtime-test --include-ai --include-uia
+          --include-stockfish --include-browser-bridge
+          --target-python ${{ matrix.target_python }}
+          --target-architecture ${{ matrix.target_architecture }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nvdaChessAssistant-${{ matrix.target_python }}-${{ matrix.target_architecture }}-runtime-test
+          path: dist/*.nvda-addon
+          if-no-files-found: error
+          retention-days: 14

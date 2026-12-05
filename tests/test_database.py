@@ -1,0 +1,416 @@
+import pytest
+
+from chess_assistant.chess_data import parse_pgn
+from chess_assistant.database import GameDatabase
+from chess_assistant.engine import Candidate
+from chess_assistant.game_analysis import MoveReview
+
+PGN = '[Event "Test"]\n[White "Alice"]\n[Black "Bob"]\n[Date "2026.01.02"]\n[Result "1-0"]\n\n1. e4 e5 1-0'
+
+
+def test_import_stores_game_moves_and_positions(tmp_path):
+    db = GameDatabase(tmp_path / "games.sqlite3")
+    game_id = db.import_game(parse_pgn(PGN), source="test")
+    row = db.connection.execute("SELECT * FROM games WHERE id=?", (game_id,)).fetchone()
+    assert row["white"] == "Alice"
+    assert row["move_count"] == 2
+    assert row["initial_fen"].startswith("rnbqkbnr/")
+    assert db.connection.execute("SELECT COUNT(*) FROM moves WHERE game_id=?", (game_id,)).fetchone()[0] == 2
+    assert db.search_games("Alice")[0]["result"] == "1-0"
+    db.close()
+
+
+def test_import_is_idempotent_for_same_game(tmp_path):
+    db = GameDatabase(tmp_path / "games.sqlite3")
+    game = parse_pgn(PGN)
+    first = db.import_game(game)
+    second = db.import_game(game)
+    assert first == second
+    assert db.connection.execute("SELECT COUNT(*) FROM games").fetchone()[0] == 1
+    assert db.connection.execute("SELECT COUNT(*) FROM moves").fetchone()[0] == 2
+    db.close()
+
+
+def test_game_library_filters_and_sorting(tmp_path):
+    db = GameDatabase(tmp_path / "games.sqlite3")
+    older = parse_pgn('[Event "Older"]\n[White "divine-9552"]\n[Black "Bob"]\n[WhiteElo "1600"]\n[BlackElo "1800"]\n[Date "2026.01.02"]\n[Result "1-0"]\n[TimeControl "300+0"]\n[Opening "Sicilian Defense"]\n\n1. e4 e5 1-0')
+    newer = parse_pgn('[Event "Newer"]\n[White "Carol"]\n[Black "DIVINE-9552"]\n[WhiteElo "2200"]\n[BlackElo "2100"]\n[Date "2026.02.10"]\n[Result "1/2-1/2"]\n[TimeControl "600+5"]\n[Opening "French Defense"]\n\n1. d4 d5 1/2-1/2')
+    unknown_date = parse_pgn('[Event "Unknown date"]\n[White "Eve"]\n[Black "Fran"]\n[Date "????.??.??"]\n[Result "*"]\n\n1. c4 *')
+    for game in (older, newer, unknown_date):
+        db.import_game(game)
+    assert [row["white"] for row in db.search_games(result="1-0")] == ["divine-9552"]
+    assert [row["white"] for row in db.search_games(date_from="2026.02.01")] == ["Carol"]
+    assert [row["white"] for row in db.search_games(min_rating=1750, max_rating=1850)] == ["divine-9552"]
+    assert [row["white"] for row in db.search_games(sort_by="white")] == ["Carol", "divine-9552", "Eve"]
+    assert [row["white"] for row in db.search_games(sort_by="date_asc")] == ["divine-9552", "Carol", "Eve"]
+    assert db.search_games(min_rating=1650, max_rating=1700) == []
+    assert [row["white"] for row in db.search_games(time_control="300+")] == ["divine-9552"]
+    assert [row["white"] for row in db.search_games(player_color="white")] == ["divine-9552"]
+    assert [row["black"] for row in db.search_games(player_color="black")] == ["DIVINE-9552"]
+    db.set_setting("lichess.username", "")
+    with pytest.raises(ValueError, match="username"):
+        db.search_games(player_color="white")
+    with pytest.raises(ValueError, match="Start date"):
+        db.search_games(date_from="2026-03-01", date_to="2026-02-01")
+    with pytest.raises(ValueError, match="sort order"):
+        db.search_games(sort_by="date DESC; DROP TABLE games")
+    db.close()
+
+
+def test_multi_game_pgn_export_and_delete_selected_ids(tmp_path):
+    db = GameDatabase(tmp_path / "games.sqlite3")
+    first = db.import_game(parse_pgn('[Event "First"]\n[White "Alice"]\n[Black "Bob"]\n[Result "*"]\n\n1. e4 *'))
+    second = db.import_game(parse_pgn('[Event "Second"]\n[White "Carol"]\n[Black "Dave"]\n[Result "*"]\n\n1. d4 *'))
+    exported = db.get_games_pgn([second, first])
+    assert exported.index('[Event "Second"]') < exported.index('[Event "First"]')
+    with pytest.raises(ValueError, match="at least one"):
+        db.get_games_pgn([])
+    assert db.delete_games([first, second, first]) == 2
+    assert db.search_games() == []
+    db.close()
+
+
+def test_lichess_urls_share_stable_game_identity(tmp_path):
+    db = GameDatabase(tmp_path / "games.sqlite3")
+    game = parse_pgn(PGN)
+    first = db.import_game(game, source="lichess", game_url="https://lichess.org/analysis/standard/abcd1234/0")
+    second = db.import_game(game, source="lichess", game_url="https://lichess.org/abcd1234/white")
+    assert first == second
+    assert db.connection.execute("SELECT COUNT(*) FROM games").fetchone()[0] == 1
+    db.close()
+
+
+def test_settings_round_trip(tmp_path):
+    db = GameDatabase(tmp_path / "games.sqlite3")
+    db.set_setting("engine.depth", "16")
+    assert db.get_setting("engine.depth") == "16"
+    assert db.get_setting("missing", "fallback") == "fallback"
+    with pytest.raises(ValueError, match="credential store"):
+        db.set_setting("lichess.api_token", "secret")
+    db.close()
+
+
+def test_export_delete_and_backup(tmp_path):
+    db = GameDatabase(tmp_path / "games.sqlite3")
+    game_id = db.import_game(parse_pgn(PGN))
+    assert "1. e4 e5" in db.get_game_pgn(game_id)
+    with pytest.raises(ValueError, match="different file"):
+        db.backup_to(db.path)
+    backup_path = tmp_path / "backup.sqlite3"
+    db.backup_to(backup_path)
+    backup = GameDatabase(backup_path)
+    assert len(backup.search_games()) == 1
+    backup.close()
+    assert db.delete_game(game_id)
+    assert not db.delete_game(game_id)
+    assert db.search_games() == []
+    db.close()
+
+
+def test_restore_backup_replaces_library_and_preserves_new_schema(tmp_path):
+    db = GameDatabase(tmp_path / "games.sqlite3")
+    first_id = db.import_game(parse_pgn(PGN))
+    db.set_setting("ai.model", "model-from-backup")
+    db.save_coaching_session(first_id, 0, "Question", "Answer", {"fen": "verified"})
+    recording_id = db.create_recording("Alice", "Bob")
+    db.append_recording_move(recording_id, "e4")
+    backup_path = tmp_path / "backup.sqlite3"
+    db.backup_to(backup_path)
+
+    replacement = '[Event "Replacement"]\n[White "A"]\n[Black "B"]\n[Result "*"]\n\n1. d4 *'
+    db.import_game(parse_pgn(replacement))
+    assert len(db.search_games()) == 2
+    db.restore_from(backup_path)
+
+    assert len(db.search_games()) == 1
+    assert db.get_setting("ai.model") == "model-from-backup"
+    assert db.get_coaching_sessions(first_id)[0]["answer"] == "Answer"
+    assert db.get_recording(recording_id)["moves"][0]["san"] == "e4"
+    assert db.connection.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+    db.close()
+
+
+def test_restore_rejects_invalid_and_unsupported_files_without_changing_library(tmp_path):
+    import sqlite3
+
+    db = GameDatabase(tmp_path / "games.sqlite3")
+    db.import_game(parse_pgn(PGN))
+    invalid = tmp_path / "invalid.sqlite3"
+    invalid.write_text("not a sqlite database", encoding="utf-8")
+    with pytest.raises(ValueError, match="readable SQLite"):
+        db.restore_from(invalid)
+
+    newer = tmp_path / "newer.sqlite3"
+    connection = sqlite3.connect(newer)
+    connection.executescript("""
+        CREATE TABLE games (id INTEGER PRIMARY KEY);
+        CREATE TABLE moves (id INTEGER PRIMARY KEY);
+        CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        PRAGMA user_version=999;
+    """)
+    connection.close()
+    with pytest.raises(ValueError, match="not supported"):
+        db.restore_from(newer)
+    assert len(db.search_games()) == 1
+    db.close()
+
+
+def test_database_repository_methods_can_run_from_worker_threads(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    db = GameDatabase(tmp_path / "games.sqlite3")
+    game_id = db.import_game(parse_pgn(PGN))
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        results = list(pool.map(lambda _index: db.historical_summary("Alice"), range(12)))
+        saves = list(pool.map(lambda index: db.save_coaching_session(game_id, 0, f"Q{index}", "A", {}), range(12)))
+    assert all(result is not None for result in results)
+    assert len(set(saves)) == 12
+    assert len(db.get_coaching_sessions(game_id)) == 12
+    db.close()
+
+
+def test_existing_schema_v1_migrates(tmp_path):
+    import sqlite3
+
+    path = tmp_path / "old.sqlite3"
+    connection = sqlite3.connect(path)
+    connection.executescript("""
+        CREATE TABLE games (
+            id INTEGER PRIMARY KEY, game_key TEXT NOT NULL UNIQUE, game_id TEXT, game_url TEXT,
+            white TEXT, black TEXT, white_elo INTEGER, black_elo INTEGER, date TEXT,
+            result TEXT NOT NULL DEFAULT '*', time_control TEXT, opening TEXT, eco TEXT,
+            pgn TEXT NOT NULL, final_fen TEXT NOT NULL, move_count INTEGER NOT NULL,
+            recording_source TEXT NOT NULL, imported_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            analysis_status TEXT NOT NULL DEFAULT 'not_analyzed'
+        );
+        PRAGMA user_version=1;
+    """)
+    connection.close()
+    db = GameDatabase(path)
+    assert db.connection.execute("PRAGMA user_version").fetchone()[0] == 6
+    columns = {row["name"] for row in db.connection.execute("PRAGMA table_info(games)")}
+    assert "initial_fen" in columns
+    assert db.connection.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='coaching_sessions'").fetchone()
+    db.close()
+
+
+def test_schema_v2_migrates_to_coaching_tables(tmp_path):
+    import sqlite3
+
+    path = tmp_path / "schema-v2.sqlite3"
+    connection = sqlite3.connect(path)
+    connection.executescript("""
+        CREATE TABLE games (id INTEGER PRIMARY KEY, initial_fen TEXT NOT NULL);
+        PRAGMA user_version=2;
+    """)
+    connection.close()
+    db = GameDatabase(path)
+    assert db.connection.execute("PRAGMA user_version").fetchone()[0] == 6
+    assert db.connection.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='analysis_candidates'").fetchone()
+    assert db.connection.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='move_reviews'").fetchone()
+    db.close()
+
+
+def test_schema_v3_migrates_to_move_reviews(tmp_path):
+    path = tmp_path / "schema-v3.sqlite3"
+    db = GameDatabase(path)
+    db.connection.execute("DROP TABLE repertoire_entries")
+    db.connection.execute("DROP TABLE move_reviews")
+    db.connection.execute("DROP TABLE recording_moves")
+    db.connection.execute("DROP TABLE recording_sessions")
+    db.connection.execute("PRAGMA user_version=3")
+    db.close()
+    upgraded = GameDatabase(path)
+    assert upgraded.connection.execute("PRAGMA user_version").fetchone()[0] == 6
+    assert upgraded.connection.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name='move_reviews'"
+    ).fetchone()
+    upgraded.close()
+
+
+def test_schema_v4_migrates_to_recording_sessions(tmp_path):
+    path = tmp_path / "schema-v4.sqlite3"
+    db = GameDatabase(path)
+    db.connection.execute("DROP TABLE repertoire_entries")
+    db.connection.execute("DROP TABLE recording_moves")
+    db.connection.execute("DROP TABLE recording_sessions")
+    db.connection.execute("PRAGMA user_version=4")
+    db.close()
+    upgraded = GameDatabase(path)
+    assert upgraded.connection.execute("PRAGMA user_version").fetchone()[0] == 6
+    assert upgraded.get_open_recordings() == []
+    upgraded.close()
+
+
+def test_schema_v5_migrates_to_repertoire_storage(tmp_path):
+    path = tmp_path / "schema-v5.sqlite3"
+    db = GameDatabase(path)
+    db.connection.execute("DROP TABLE repertoire_entries")
+    db.connection.execute("PRAGMA user_version=5")
+    db.close()
+    upgraded = GameDatabase(path)
+    assert upgraded.connection.execute("PRAGMA user_version").fetchone()[0] == 6
+    assert upgraded.connection.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name='repertoire_entries'"
+    ).fetchone()
+    upgraded.close()
+
+
+def test_manual_recording_validates_persists_and_finishes_into_library(tmp_path):
+    db = GameDatabase(tmp_path / "games.sqlite3")
+    session_id = db.create_recording("Alice", "Bob")
+    assert db.get_recording(session_id)["status"] == "recording"
+    with pytest.raises(ValueError, match="not a legal move"):
+        db.append_recording_move(session_id, "Qh5")
+    first = db.append_recording_move(session_id, "e4")
+    assert first["san"] == "e4"
+    db.set_recording_status(session_id, "paused")
+    with pytest.raises(ValueError, match="Resume the paused"):
+        db.append_recording_move(session_id, "e5")
+    assert db.get_open_recordings()[0]["move_count"] == 1
+    db.set_recording_status(session_id, "recording")
+    db.append_recording_move(session_id, "e5")
+    game_id = db.finish_recording(session_id, "1-0")
+    assert db.finish_recording(session_id, "1-0") == game_id
+    saved = db.get_game(game_id)
+    assert saved["recording_source"] == f"manual-session:{session_id}"
+    assert saved["result"] == "1-0"
+    assert "1. e4 e5 1-0" in saved["pgn"]
+    assert db.get_recording(session_id)["status"] == "completed"
+    assert db.get_open_recordings() == []
+    db.close()
+
+
+def test_incomplete_manual_recording_survives_reopen_and_can_resume(tmp_path):
+    path = tmp_path / "games.sqlite3"
+    db = GameDatabase(path)
+    session_id = db.create_recording("Alice", "Bob")
+    db.append_recording_move(session_id, "d4")
+    db.close()
+    reopened = GameDatabase(path)
+    session = reopened.get_recording(session_id)
+    assert session["status"] == "recording"
+    assert session["moves"][0]["san"] == "d4"
+    reopened.set_recording_status(session_id, "paused")
+    reopened.close()
+
+
+def test_analysis_and_coaching_sessions_persist(tmp_path):
+    db = GameDatabase(tmp_path / "games.sqlite3")
+    game_id = db.import_game(parse_pgn(PGN))
+    candidates = [Candidate("e4", "+0.25 pawns", 25, None, "e4 e5")]
+    db.save_analysis(game_id, 0, 12, candidates)
+    row = db.connection.execute("SELECT * FROM analysis_candidates WHERE game_id=?", (game_id,)).fetchone()
+    assert row["san"] == "e4"
+    assert row["score_cp"] == 25
+    db.save_analysis(game_id, 0, 12, [Candidate("d4", "+0.10 pawns", 10, None, "d4 d5")])
+    assert db.connection.execute("SELECT COUNT(*) FROM analysis_candidates").fetchone()[0] == 1
+    session_id = db.save_coaching_session(game_id, 0, "What is the plan?", "Develop the pieces.", {"fen": "verified"})
+    session = db.connection.execute("SELECT * FROM coaching_sessions WHERE id=?", (session_id,)).fetchone()
+    assert session["question"] == "What is the plan?"
+    assert '"fen": "verified"' in session["context_json"]
+    assert db.get_coaching_sessions(game_id)[0]["answer"] == "Develop the pieces."
+    assert db.get_analysis_candidates(game_id, 0)[0]["principal_variation"] == "d4 d5"
+    db.save_game_review(game_id, 14, [MoveReview(1, "e4", "White", "d4", "+0.20 pawns", "-0.30 pawns", 50,
+                                                  "Inaccuracy threshold", "d4 d5")])
+    assert db.get_game_review(game_id)[0]["best_move"] == "d4"
+    db.close()
+
+
+def test_historical_summary_uses_only_matching_player_games(tmp_path):
+    db = GameDatabase(tmp_path / "games.sqlite3")
+    white_win = parse_pgn('[Event "A"]\n[White "divine-9552"]\n[Black "Other"]\n[Opening "Sicilian Defense"]\n[Result "1-0"]\n\n1. e4 e5 1-0')
+    black_loss = parse_pgn('[Event "B"]\n[White "Other"]\n[Black "DIVINE-9552"]\n[Opening "Sicilian Defense"]\n[Result "1-0"]\n\n1. e4 e5 1-0')
+    unrelated = parse_pgn('[Event "C"]\n[White "Someone"]\n[Black "Else"]\n[Result "0-1"]\n\n1. e4 e5 0-1')
+    for game in (white_win, black_loss, unrelated):
+        db.import_game(game)
+    summary = db.historical_summary("divine-9552")
+    assert summary is not None
+    assert "2 games, 1 wins, 0 draws, 1 losses" in summary
+    assert "Sicilian Defense: 2 games, 1 wins" in summary
+    assert db.historical_summary("missing-player") is None
+    db.close()
+
+
+def test_historical_summary_reports_only_saved_reviews_for_players_and_repeated_positions(tmp_path):
+    db = GameDatabase(tmp_path / "games.sqlite3")
+    for event in ("Reviewed A", "Reviewed B"):
+        game = parse_pgn(
+            f'[Event "{event}"]\n[White "Alice"]\n[Black "Other"]\n'
+            '[Opening "Caro-Kann Defense"]\n[Result "1-0"]\n\n1. e4 c6 1-0'
+        )
+        game_id = db.import_game(game)
+        db.save_game_review(game_id, 12, [
+            MoveReview(1, "e4", "White", "d4", "+0.2", "-0.8", 100,
+                       "Mistake threshold", "d4 d5"),
+            MoveReview(2, "c6", "Black", "c5", "-0.8", "-0.9", 10,
+                       "Blunder threshold", "c5 Nf3"),
+        ])
+    summary = db.historical_summary("Alice")
+    assert "2 game(s), 2 of your moves evaluated" in summary
+    assert "2 mistakes" in summary
+    assert "0 blunders" in summary
+    assert "2 times at ply 1, played e4 (Caro-Kann Defense)" in summary
+    assert "your moves evaluated" in summary
+    db.close()
+
+
+def test_opening_repertoire_groups_player_results_by_color(tmp_path):
+    db = GameDatabase(tmp_path / "games.sqlite3")
+    games = (
+        '[Event "A"]\n[White "divine-9552"]\n[Black "A"]\n[Date "2026.01.01"]\n[Opening "Sicilian Defense"]\n[ECO "B20"]\n[Result "1-0"]\n\n1. e4 c5 1-0',
+        '[Event "B"]\n[White "B"]\n[Black "DIVINE-9552"]\n[Date "2026.02.01"]\n[Opening "Sicilian Defense"]\n[ECO "B20"]\n[Result "1-0"]\n\n1. e4 c5 1-0',
+        '[Event "Undated"]\n[White "divine-9552"]\n[Black "C"]\n[Date "????.??.??"]\n[Opening "Sicilian Defense"]\n[ECO "B20"]\n[Result "*"]\n\n1. e4 c5 *',
+        '[Event "C"]\n[White "divine-9552"]\n[Black "C"]\n[Opening "French Defense"]\n[ECO "C00"]\n[Result "1/2-1/2"]\n\n1. e4 e6 1/2-1/2',
+        '[Event "D"]\n[White "Other"]\n[Black "Players"]\n[Opening "Unrelated"]\n[Result "*"]\n\n1. d4 *',
+    )
+    for text in games:
+        db.import_game(parse_pgn(text))
+
+    report = db.opening_repertoire("divine-9552")
+    sicilian_white = next(item for item in report if item["eco"] == "B20" and item["color"] == "white")
+    sicilian_black = next(item for item in report if item["eco"] == "B20" and item["color"] == "black")
+    french = next(item for item in report if item["eco"] == "C00")
+    assert (sicilian_white["games"], sicilian_white["wins"], sicilian_white["unfinished"], sicilian_white["score_percent"], sicilian_white["last_played"]) == (2, 1, 1, 100.0, "2026-01-01")
+    assert (sicilian_black["games"], sicilian_black["losses"], sicilian_black["last_played"]) == (1, 1, "2026-02-01")
+    assert (french["draws"], french["score_percent"]) == (1, 50.0)
+    assert db.opening_repertoire("") == []
+    db.close()
+
+
+def test_personal_repertoire_saves_only_legal_lines_and_supports_search(tmp_path):
+    db = GameDatabase(tmp_path / "games.sqlite3")
+    game_id = db.import_game(parse_pgn(PGN))
+    entry_id = db.save_repertoire_line(
+        "King's Pawn", "white", ["e4", "e5", "Nf3"], eco="C20", source_game_id=game_id
+    )
+    entry = db.get_repertoire_entries("C20", color="white")[0]
+    assert entry["id"] == entry_id
+    assert entry["moves_san"] == ["e4", "e5", "Nf3"]
+    assert entry["source_game_id"] == game_id
+    assert db.get_repertoire_entries("missing") == []
+    assert db.delete_games([game_id]) == 1
+    retained = db.get_repertoire_entries("King's Pawn")[0]
+    assert retained["moves_san"] == ["e4", "e5", "Nf3"]
+    assert retained["source_game_id"] is None
+    with pytest.raises(ValueError, match="illegal SAN"):
+        db.save_repertoire_line("Illegal", "white", ["e4", "Qh4"])
+    with pytest.raises(ValueError, match="ECO"):
+        db.save_repertoire_line("Invalid ECO", "black", ["d4"], eco="not-eco")
+    with pytest.raises(ValueError, match="between 1 and 160"):
+        db.save_repertoire_line("Empty", "white", [])
+    assert db.delete_repertoire_entry(entry_id)
+    assert not db.delete_repertoire_entry(entry_id)
+    db.close()
+
+
+def test_database_maintenance_checks_integrity_and_preserves_games(tmp_path):
+    db = GameDatabase(tmp_path / "maintenance.sqlite3")
+    game_id = db.import_game(parse_pgn(PGN))
+
+    result = db.maintain()
+
+    assert result == {"integrity": "ok", "game_count": 1}
+    assert db.get_game(game_id)["id"] == game_id
+    assert db.connection.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+    db.close()

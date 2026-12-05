@@ -1,0 +1,12 @@
+{
+  "manifest_version": 3,
+  "name": "NVDA Chess Assistant: Chess Page Import",
+  "version": "1.0.0",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEArqmoHiYXUsKUCZODtQ/VBuVlf1p+6xtrdWnamU5Muhq7NpOgC0BJv+csJoKWko8eyLjXxdGl4pHInq2vRcPGNNa670E+rqhzlWl8N2bnNG1NXzRIqC/33XhKZ+WTPSiSvsFXjyTir8zpcSuWHIKGZkDwW3FpvsSbhITSFw8YfIhgtyt96IRmX6v9aR6jJEtv1NPaJNe6nHQhLUrFiHtLLGtsX3ct3V0FDzTItztat0zQEr/WoccIRNZQweF0KStS3Wmza/JKRoBxoPjhsfdx62iSmtwWadxbZaUUm3LMstQkeaIDjfBqBbLL2irRDD7c+BBgWDji6tPrvUY+wYzfBwIDAQAB",
+  "description": "Send a Lichess analysis page or explicitly selected chess page text to NVDA Chess Assistant.",
+  "permissions": ["activeTab", "scripting", "nativeMessaging"],
+  "action": {
+    "default_title": "Send chess page to Chess Assistant",
+    "default_popup": "popup.html"
+  }
+}

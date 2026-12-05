@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "nvda-chess-assistant"
+version = "0.2.0"
+description = "Keyboard-first chess analysis and game recording for NVDA users"
+license = "GPL-3.0-or-later"
+requires-python = ">=3.10"
+dependencies = ["python-chess>=1.999,<2"]
+
+[project.optional-dependencies]
+desktop = ["wxPython>=4.2"]
+security = ["keyring>=25"]
+ai = ["openai>=1,<2"]
+uia = ["pywinauto>=0.6.9"]
+browser-host = ["pyinstaller>=6"]
+dev = ["pytest>=8", "ruff>=0.6"]
+
+[project.scripts]
+nvda-chess = "chess_assistant.application:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+chess_assistant = ["openings_data/*.tsv", "openings_data/COPYING.txt", "assets/sounds/*"]
+
+[tool.ruff]
+extend-exclude = [".venv", ".venv311", "build", "dist"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

@@ -1,0 +1,65 @@
+"""Accessible desktop window entry point (wxPython is provided by NVDA or optional extra)."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+
+
+def default_database_path() -> Path:
+    root = Path(os.environ.get("APPDATA", Path.home())) / "NVDAChessAssistant"
+    override = os.environ.get("NVDA_CHESS_DB_PATH", "").strip()
+    if override:
+        return Path(override).expanduser().resolve()
+    try:
+        config = json.loads((root / "application.json").read_text(encoding="utf-8"))
+        configured = config.get("databasePath") if isinstance(config, dict) else None
+        if isinstance(configured, str) and configured.strip():
+            return Path(configured).expanduser().resolve()
+    except (OSError, ValueError, TypeError):
+        pass
+    return root / "games.sqlite3"
+
+
+def save_database_path(path: str | Path) -> Path:
+    """Persist the local SQLite path in non-secret per-user app configuration."""
+    root = Path(os.environ.get("APPDATA", Path.home())) / "NVDAChessAssistant"
+    config_path = root / "application.json"
+    target = Path(path).expanduser().resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    try:
+        data = json.loads(config_path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            data = {}
+    except (OSError, ValueError):
+        data = {}
+    data["databasePath"] = str(target)
+    temporary = config_path.with_suffix(".json.tmp")
+    try:
+        with temporary.open("w", encoding="utf-8", newline="\n") as stream:
+            json.dump(data, stream, ensure_ascii=False, indent=2)
+            stream.write("\n")
+        os.replace(temporary, config_path)
+    finally:
+        temporary.unlink(missing_ok=True)
+    return target
+
+
+def main() -> None:
+    try:
+        import wx
+    except ImportError as exc:
+        raise SystemExit("wxPython is needed for the desktop interface. Install the 'desktop' extra or launch through NVDA.") from exc
+    from .database import GameDatabase
+    from .ui import ChessFrame, schedule_startup_view
+
+    class ChessApp(wx.App):
+        def OnInit(self):
+            db = GameDatabase(default_database_path())
+            self.frame = ChessFrame(db)
+            self.frame.Show()
+            schedule_startup_view(self.frame)
+            return True
+
+    ChessApp(False).MainLoop()

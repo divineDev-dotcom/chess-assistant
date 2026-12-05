@@ -1,0 +1,6021 @@
+"""Keyboard-first wxPython shell backed by the chess and database services."""
+
+from __future__ import annotations
+
+import logging
+import itertools
+import queue
+import re
+import sqlite3
+import threading
+from dataclasses import asdict
+from io import StringIO
+from pathlib import Path
+from typing import ClassVar
+
+import chess
+import chess.pgn
+import wx
+
+from .application import save_database_path
+from .browser_bridge import list_pending_references, remove_pending_reference
+from .browser_setup import install_browser_bridge, launch_browser_extensions_page
+from .chess_data import (
+    ChessDataError,
+    describe_position,
+    format_move_announcement,
+    iter_pgn_games,
+    legal_moves_san,
+    parse_pgn,
+    parse_pgns,
+)
+from .comparison import build_game_comparison_report, build_postgame_history_comparison
+from .credentials import CredentialStore
+from .database import GameDatabase
+from .diagnostics import collect_diagnostics
+from .engine import Stockfish, bundled_stockfish_path
+from .game_analysis import AnalysisCancelled, analyze_game, format_evaluation_timeline
+from .lichess import (
+    BoardStreamNormalizer,
+    BroadcastGameRecorder,
+    BroadcastStreamNormalizer,
+    LichessClient,
+    LichessError,
+    OwnGameRecorder,
+    broadcast_reference_from_url,
+    filter_games_for_user,
+    game_id_from_url,
+    game_status_announcement,
+    stream_player_context,
+    validate_game_stream_event,
+)
+from .openings import recognize_position, search_openings
+from .time_management import summarize_clock_usage
+from .variations import PGNVariation, read_pgn_variations
+from .windows_automation import (
+    AccessibleNode,
+    UIAutomationError,
+    WindowSnapshot,
+    accessible_fen,
+    accessible_game_payload,
+    accessible_move_list_pgn,
+    inspect_lichess_context,
+    list_top_level_windows,
+    monitor_window_changes,
+    snapshot_window,
+)
+
+log = logging.getLogger(__name__)
+
+
+def _spoken_move(database, san):
+    style = database.get_setting("chess.move_announcement_style", "spoken")
+    return format_move_announcement(san, style)
+
+
+def _spoken_line(database, line):
+    if not line:
+        return line
+    return " ".join(_spoken_move(database, token) for token in line.split())
+
+
+def _markdown_to_plain_text(markdown):
+    """Render common Markdown as clean, screen-reader-friendly plain text."""
+    text = str(markdown or "")
+    text = re.sub(r"```[^\n]*\n?(.*?)```", lambda match: match.group(1).strip(), text, flags=re.DOTALL)
+    text = re.sub(r"`([^`]+)`", r"\1", text)
+    text = re.sub(r"!?\[([^\]]+)\]\(([^)]+)\)", r"\1 (\2)", text)
+    text = re.sub(r"(?m)^\s{0,3}#{1,6}\s*", "", text)
+    text = re.sub(r"(?m)^\s{0,3}>\s?", "", text)
+    text = re.sub(r"(?m)^\s*[-*+]\s+", "• ", text)
+    text = re.sub(r"(?m)^\s*[-*_]{3,}\s*$", "", text)
+    text = re.sub(r"(?<!\\)(\*\*|__)(.+?)\1", r"\2", text, flags=re.DOTALL)
+    text = re.sub(r"(?<!\\)(\*|_)([^*_\n]+?)\1", r"\2", text)
+    text = text.replace("\\*", "*").replace("\\_", "_")
+    return text.strip()
+
+
+def _ensure_accessible_names(window):
+    """Give controls explicit names, using the adjacent form label when needed."""
+    pending = [window]
+    while pending:
+        parent = pending.pop()
+        children = parent.GetChildren()
+        pending.extend(children)
+        previous_label = ""
+        for child in children:
+            if isinstance(child, wx.StaticText):
+                previous_label = child.GetLabel().replace("&", "").strip()
+            elif isinstance(child, wx.Button):
+                if not child.GetName() or child.GetName().lower() in {"button", "wxbutton"}:
+                    label = child.GetLabel().replace("&", "").strip() or "Action"
+                    child.SetName(label)
+            elif isinstance(child, (wx.TextCtrl, wx.Choice, wx.CheckBox, wx.RadioBox, wx.SpinCtrl)):
+                if not child.GetName() or child.GetName().lower() in {
+                    "text", "textctrl", "choice", "checkbox", "radiobox", "spinctrl"
+                }:
+                    label = child.GetLabel().replace("&", "").strip() if isinstance(child, wx.CheckBox) else ""
+                    if isinstance(child, wx.TextCtrl):
+                        label = label or child.GetHint().strip()
+                    child.SetName(label or previous_label or f"{window.GetTitle()} control")
+
+
+def _bind_key_releases(window):
+    """Track key-up events across a dialog's controls to ignore held-key repeats."""
+    held = getattr(window, "_held_dialog_keys", None)
+    if held is None:
+        held = set()
+        window._held_dialog_keys = held
+
+    def released(event):
+        held.discard(event.GetKeyCode())
+        event.Skip()
+
+    pending = [window]
+    while pending:
+        parent = pending.pop()
+        children = parent.GetChildren()
+        pending.extend(children)
+        parent.Bind(wx.EVT_KEY_UP, released)
+    return held
+
+
+class AccessibleDialog(wx.Dialog):
+    """Dialog base that names custom controls before NVDA can focus them."""
+
+    def ShowModal(self):
+        _ensure_accessible_names(self)
+        _bind_key_releases(self)
+        _bind_ui_feedback(self)
+        return super().ShowModal()
+
+
+class AccessibleFrame(wx.Frame):
+    """Frame base that names controls and tracks key releases when shown."""
+
+    def Show(self, show=True):
+        if show:
+            _ensure_accessible_names(self)
+            _bind_key_releases(self)
+            _bind_ui_feedback(self)
+        return super().Show(show)
+
+
+def _safe_error_message(error: Exception) -> str:
+    """Keep useful provider diagnostics without writing API credentials to logs."""
+    message = str(error)
+    message = re.sub(r"(?i)(authorization\s*[:=]\s*bearer\s+)\S+", r"\1[redacted]", message)
+    return re.sub(r"(?i)\b(?:nvapi-|sk-)[A-Za-z0-9_-]{10,}\b", "[redacted]", message)
+
+BOARD_SHORTCUT_DEFAULTS = {
+    "previous": "shift+a", "next": "shift+d", "first": "ctrl+home", "last": "ctrl+end",
+    "analyze": "a", "best": "b", "evaluation": "e", "candidates": "c", "legal": "l",
+    "position": "p", "opening": "o", "status": "g", "coach": "q", "flip": "r",
+    "variations": "v", "previous_branch": "shift+left", "next_branch": "shift+right",
+    "play_best": "shift+b", "undo": "u", "new_game": "n", "save_game": "s",
+}
+
+
+def _play_chess_move_sound(board: chess.Board, move: chess.Move, was_capture: bool) -> None:
+    """Play an asynchronously loaded Lichess SFX on Windows."""
+    if board.is_checkmate():
+        name = "Victory"
+    elif board.is_check():
+        name = "Check"
+    elif was_capture:
+        name = "Capture"
+    else:
+        name = "Move"
+    path = Path(__file__).parent / "assets" / "sounds" / f"{name}.wav"
+    try:
+        import winsound
+
+        winsound.PlaySound(str(path), winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_NODEFAULT)
+    except (ImportError, OSError, RuntimeError):
+        log.debug("Could not play chess move sound %s", path, exc_info=True)
+
+
+def _play_ui_sound(name: str) -> None:
+    """Play short packaged UI feedback asynchronously."""
+    path = Path(__file__).parent / "assets" / "sounds" / f"{name}.wav"
+    try:
+        import winsound
+        winsound.PlaySound(str(path), winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_NODEFAULT)
+    except (ImportError, OSError, RuntimeError):
+        log.debug("Could not play UI sound %s", path, exc_info=True)
+
+
+def _bind_ui_feedback(window):
+    def on_button(event):
+        parent = event.GetEventObject()
+        while parent is not None:
+            if parent.__class__.__name__ == "ChessBoardPanel":
+                break
+            parent = parent.GetParent() if hasattr(parent, "GetParent") else None
+        else:
+            _play_ui_sound("GenericNotify")
+        event.Skip()
+
+    window.Bind(wx.EVT_BUTTON, on_button)
+
+
+def _show_board_shortcuts(parent, database, announce=None):
+    dialog = BoardShortcutsDialog(parent, database)
+    try:
+        if dialog.ShowModal() == wx.ID_OK:
+            dialog.save(database)
+            if announce:
+                announce("Shared board keyboard shortcuts saved.")
+    except ValueError as exc:
+        wx.MessageBox(str(exc), "Invalid board shortcuts", wx.OK | wx.ICON_ERROR, parent)
+    finally:
+        dialog.Destroy()
+
+
+def _normalize_shortcut(value: str) -> str:
+    """Validate and normalize one keyboard shortcut for the replay board."""
+    parts = [part.strip().casefold() for part in value.split("+") if part.strip()]
+    modifiers = [part for part in parts if part in {"ctrl", "shift", "alt"}]
+    keys = [part for part in parts if part not in {"ctrl", "shift", "alt"}]
+    if len(keys) != 1 or len(modifiers) != len(set(modifiers)):
+        raise ValueError("Use one key with optional Ctrl, Shift, and Alt modifiers.")
+    key = keys[0]
+    if not (len(key) == 1 and key.isalpha()) and key not in {
+        "home", "end", "pageup", "pagedown", "left", "right", "up", "down",
+        *(f"f{number}" for number in range(1, 13)),
+    }:
+        raise ValueError(f"Unsupported shortcut key: {key}.")
+    if len(key) == 1:
+        key = key.lower()
+    return "+".join(sorted(modifiers, key=("ctrl", "alt", "shift").index) + [key])
+
+
+def _event_shortcut(event) -> str:
+    key_code = event.GetKeyCode()
+    special = {
+        wx.WXK_HOME: "home", wx.WXK_END: "end", wx.WXK_PAGEUP: "pageup",
+        wx.WXK_PAGEDOWN: "pagedown", wx.WXK_LEFT: "left", wx.WXK_RIGHT: "right",
+        wx.WXK_UP: "up", wx.WXK_DOWN: "down",
+    }
+    key = special.get(key_code)
+    if key is None:
+        if wx.WXK_F1 <= key_code <= wx.WXK_F12:
+            key = f"f{key_code - wx.WXK_F1 + 1}"
+        elif 0 <= key_code < 128 and chr(key_code).isalpha():
+            key = chr(key_code).lower()
+        else:
+            return ""
+    modifiers = []
+    if event.ControlDown():
+        modifiers.append("ctrl")
+    if event.AltDown():
+        modifiers.append("alt")
+    if event.ShiftDown():
+        modifiers.append("shift")
+    return "+".join(modifiers + [key])
+
+
+def _spectator_analysis_enabled(database: GameDatabase) -> bool:
+    """Read the global preference, preserving the earlier Lichess-only setting."""
+    return database.get_setting(
+        "engine.spectator_analysis",
+        database.get_setting("lichess.spectator_engine_analysis", "false"),
+    ) == "true"
+
+
+def _own_game_analysis_enabled(database: GameDatabase) -> bool:
+    """Own-game advice is a separate, explicit user opt-in."""
+    return database.get_setting("engine.own_game_analysis", "false") == "true"
+
+
+def _live_announcements_enabled(database: GameDatabase) -> bool:
+    """Whether live move, status, and analysis updates may be spoken."""
+    return database.get_setting("live.announcements_enabled", "true") == "true"
+
+
+def _spectator_search_settings(database: GameDatabase) -> tuple[int | None, float | None, int]:
+    """Apply the saved position-analysis limit and candidate count to live spectators."""
+    try:
+        multipv = min(3, max(1, int(database.get_setting("engine.multipv", "3"))))
+        if database.get_setting("engine.limit_mode", "depth") == "time":
+            time_limit = float(database.get_setting("engine.time_limit", "2.0"))
+            if not 0.05 <= time_limit <= 300:
+                raise ValueError
+            return None, time_limit, multipv
+        depth = int(database.get_setting("engine.depth", "16"))
+        if not 1 <= depth <= 99:
+            raise ValueError
+        return depth, None, multipv
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Saved Stockfish position-analysis settings are invalid; configure them before spectator analysis.") from exc
+
+
+def _dashboard_spectator_analysis(snapshot: dict, label: str) -> list[str]:
+    """Describe live Stockfish output only when it belongs to the current FEN."""
+    analysis = snapshot.get("spectator_analysis") or {}
+    if not snapshot.get("fen"):
+        return [f"{label} Stockfish analysis: waiting for a verified position."]
+    if analysis.get("fen") != snapshot["fen"]:
+        return [f"{label} Stockfish evaluation and candidates: pending for the current position."]
+    side_to_move = "White" if chess.Board(snapshot["fen"]).turn == chess.WHITE else "Black"
+    return [
+        (
+            f"{label} Stockfish evaluation: White {analysis.get('white_eval', 'unavailable')}; "
+            f"Black {analysis.get('black_eval', 'unavailable')}; best move for {side_to_move} "
+            f"{analysis.get('best_move', 'unavailable')}."
+        ),
+        f"{label} Stockfish candidate lines: {analysis.get('candidate_lines') or 'unavailable'}.",
+    ]
+
+
+def parse_browser_page_chess_content(title: str, page_text: str):
+    """Parse chess data from text explicitly sent from the selected browser tab."""
+    if not page_text or not page_text.strip():
+        raise ChessDataError("The queued browser page does not contain readable text.")
+    snapshot = WindowSnapshot(
+        title, None,
+        (AccessibleNode(title, "Document", "browser-page-content", 0, page_text),),
+        False,
+    )
+    payload = accessible_game_payload(snapshot)
+    pgn_text = payload["pgn"] or accessible_move_list_pgn(snapshot)
+    if pgn_text:
+        return parse_pgns(pgn_text)
+    fen = accessible_fen(snapshot)
+    if not fen:
+        raise ChessDataError(
+            "The selected page did not expose a legal PGN, contiguous numbered move list, or unique full FEN."
+        )
+    game = chess.pgn.Game.from_board(chess.Board(fen))
+    game.headers["Event"] = "Browser page position"
+    pgn_text = game.accept(chess.pgn.StringExporter(headers=True, variations=False, comments=False))
+    return parse_pgns(pgn_text)
+
+
+def schedule_startup_view(frame: ChessFrame) -> None:
+    """Open the requested initial view after either launcher shows the frame."""
+    if frame.database.get_setting("general.startup_view", "library") == "dashboard":
+        wx.CallAfter(frame._show_dashboard, None)
+
+
+class ChessFrame(wx.Frame):
+    def __init__(self, database: GameDatabase):
+        super().__init__(None, title="NVDA Chess Assistant", size=(760, 520))
+        self.database = database
+        if not database.get_setting("engine.path", ""):
+            bundled_engine = bundled_stockfish_path()
+            if bundled_engine is not None:
+                database.set_setting("engine.path", str(bundled_engine))
+        self._closing = False
+        self._restore_in_progress = False
+        self._history_import_in_progress = False
+        self._history_stats_in_progress = False
+        self._database_maintenance_in_progress = False
+        self._browser_import_in_progress = False
+        self._browser_install_in_progress = False
+        self._stockfish_setup_in_progress = False
+        self._stockfish_game_frame = None
+        self._pgn_import_in_progress = False
+        self._active_game_viewer = None
+        self._lichess_monitor_stop = None
+        self._lichess_monitor_client = None
+        self._uia_monitor_stop = None
+        self._uia_monitor_window_title = None
+        self._uia_live_snapshot = None
+        self._uia_spectator_mode = False
+        self._uia_record_complete_games = False
+        self._live_game_snapshot = None
+        self._spectator_analysis_queue = queue.Queue(maxsize=1)
+        self._spectator_analysis_stop = threading.Event()
+        self._spectator_analysis_worker_started = False
+        self._spectator_analysis_active = None
+        self._game_filters = {}
+        panel = wx.Panel(self)
+        root = wx.BoxSizer(wx.VERTICAL)
+        heading = wx.StaticText(panel, label="Chess game library")
+        heading.SetName("Chess game library")
+        root.Add(heading, 0, wx.ALL, 10)
+        controls = wx.BoxSizer(wx.HORIZONTAL)
+        self.search = wx.TextCtrl(panel, style=wx.TE_PROCESS_ENTER)
+        self.search.SetName("Search games by player or opening")
+        self.search.SetHint("Search games by player or opening")
+        self.search.Bind(wx.EVT_TEXT_ENTER, self._refresh_games)
+        controls.Add(self.search, 1, wx.RIGHT, 8)
+        filters_button = wx.Button(panel, label="Filters…")
+        filters_button.Bind(wx.EVT_BUTTON, self._configure_game_filters)
+        controls.Add(filters_button, 0, wx.RIGHT, 6)
+        self.import_button = wx.Button(panel, label="Import PGN…")
+        self.import_button.Bind(wx.EVT_BUTTON, self._import_pgn)
+        controls.Add(self.import_button, 0)
+        dashboard_button = wx.Button(panel, label="Dashboard…")
+        dashboard_button.SetName("Open chess assistant status dashboard")
+        dashboard_button.Bind(wx.EVT_BUTTON, self._show_dashboard)
+        controls.Add(dashboard_button, 0, wx.LEFT, 8)
+        root.Add(controls, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 10)
+        self.games = wx.ListCtrl(panel, style=wx.LC_REPORT)
+        self.games.SetName("Saved chess games")
+        for index, (label, width) in enumerate((("White", 150), ("Black", 150), ("Date", 100), ("Result", 80), ("Opening", 220))):
+            self.games.InsertColumn(index, label, width=width)
+        self.games.Bind(wx.EVT_LIST_ITEM_ACTIVATED, self._open_game)
+        self.games.Bind(wx.EVT_CHAR_HOOK, self._on_game_library_shortcut)
+        root.Add(self.games, 1, wx.EXPAND | wx.ALL, 10)
+        self.status = wx.StaticText(panel, label="Ready. Import a PGN file or search saved games.")
+        self.status.SetName("Status")
+        root.Add(self.status, 0, wx.EXPAND | wx.ALL, 10)
+        panel.SetSizer(root)
+        menu_bar = wx.MenuBar()
+        file_menu = wx.Menu()
+        import_item = file_menu.Append(wx.ID_OPEN, "Import PGN…\tCtrl+O")
+        clipboard_import_item = file_menu.Append(wx.ID_ANY, "Import PGN from clipboard…")
+        self._pgn_import_items = (import_item, clipboard_import_item)
+        start_recording_item = file_menu.Append(wx.ID_ANY, "Start manual game recording…")
+        resume_recording_item = file_menu.Append(wx.ID_ANY, "Resume manual game recording…")
+        lichess_item = file_menu.Append(wx.ID_ANY, "Import Lichess game by URL…")
+        browser_install_item = file_menu.Append(wx.ID_ANY, "Install browser extension…")
+        self._browser_install_item = browser_install_item
+        self._browser_import_item = file_menu.Append(wx.ID_ANY, "Import browser chess page…")
+        engine_item = file_menu.Append(wx.ID_ANY, "Set Stockfish executable…")
+        self._play_stockfish_item = file_menu.Append(wx.ID_ANY, "Play a game against Stockfish…\tF5")
+        engine_settings_item = file_menu.Append(wx.ID_ANY, "Stockfish analysis settings…")
+        username_item = file_menu.Append(wx.ID_ANY, "Configure Lichess account…")
+        self._lichess_item = lichess_item
+        self._lichess_history_item = file_menu.Append(wx.ID_ANY, "Import Lichess game history…")
+        self._lichess_monitor_item = file_menu.Append(wx.ID_ANY, "Monitor Lichess public game moves…")
+        self._lichess_monitor_stop_item = file_menu.Append(wx.ID_ANY, "Stop Lichess move monitoring")
+        self._lichess_monitor_stop_item.Enable(False)
+        self._spectator_analysis_item = file_menu.AppendCheckItem(
+            wx.ID_ANY, "Stockfish analysis for verified spectator positions"
+        )
+        spectator_enabled = _spectator_analysis_enabled(self.database)
+        self._spectator_analysis_item.Check(spectator_enabled)
+        self._spectator_analysis_item.Enable(bool(self.database.get_setting("engine.path", "")))
+        self._own_game_analysis_item = file_menu.AppendCheckItem(
+            wx.ID_ANY, "Stockfish advice in my verified live games (off by default)"
+        )
+        self._own_game_analysis_item.Check(_own_game_analysis_enabled(self.database))
+        self._own_game_analysis_item.Enable(bool(self.database.get_setting("engine.path", "")))
+        self._live_announcements_item = file_menu.AppendCheckItem(wx.ID_ANY, "Announce live game updates")
+        self._live_announcements_item.Check(_live_announcements_enabled(self.database))
+        self._postgame_review_stop_item = file_menu.Append(wx.ID_ANY, "Cancel automatic post-game review")
+        self._postgame_review_stop_item.Enable(False)
+        ai_item = file_menu.Append(wx.ID_ANY, "Configure AI coach…")
+        coaching_history_item = file_menu.Append(wx.ID_ANY, "AI coaching history…")
+        export_item = file_menu.Append(wx.ID_ANY, "Export selected game(s) as PGN…")
+        compare_item = file_menu.Append(wx.ID_ANY, "Compare selected games…")
+        filter_item = file_menu.Append(wx.ID_ANY, "Filter saved games…")
+        clear_filter_item = file_menu.Append(wx.ID_ANY, "Clear game filters")
+        delete_item = file_menu.Append(wx.ID_ANY, "Delete selected game…")
+        backup_item = file_menu.Append(wx.ID_ANY, "Back up game library…")
+        restore_item = file_menu.Append(wx.ID_ANY, "Restore game library from backup…")
+        database_location_item = file_menu.Append(wx.ID_ANY, "Change game library location…")
+        self._database_maintenance_item = file_menu.Append(wx.ID_ANY, "Check and maintain game library…")
+        history_item = file_menu.Append(wx.ID_ANY, "Historical statistics…")
+        opening_item = file_menu.Append(wx.ID_ANY, "Opening explorer…")
+        repertoire_item = file_menu.Append(wx.ID_ANY, "My opening repertoire…")
+        thresholds_item = file_menu.Append(wx.ID_ANY, "Game analysis thresholds…")
+        position_style_item = file_menu.Append(wx.ID_ANY, "Position announcement style…")
+        move_style_item = file_menu.Append(wx.ID_ANY, "Move announcement style…")
+        speech_settings_item = file_menu.Append(wx.ID_ANY, "Speech and accessibility settings…")
+        general_settings_item = file_menu.Append(wx.ID_ANY, "General settings…")
+        board_shortcuts_item = file_menu.Append(wx.ID_ANY, "Board keyboard shortcuts…")
+        inspect_item = file_menu.Append(wx.ID_ANY, "Inspect accessible window…")
+        accessible_import_item = file_menu.Append(wx.ID_ANY, "Import game from accessible window…")
+        self._accessible_import_item = accessible_import_item
+        diagnostics_item = file_menu.Append(wx.ID_ANY, "Run diagnostics…")
+        dashboard_item = file_menu.Append(wx.ID_ANY, "Dashboard…")
+        file_menu.AppendSeparator()
+        file_menu.Append(wx.ID_EXIT, "Exit\tAlt+F4")
+        self.Bind(wx.EVT_MENU, self._import_pgn, import_item)
+        self.Bind(wx.EVT_MENU, self._import_clipboard_pgn, clipboard_import_item)
+        self.Bind(wx.EVT_MENU, self._start_manual_recording, start_recording_item)
+        self.Bind(wx.EVT_MENU, self._resume_manual_recording, resume_recording_item)
+        self.Bind(wx.EVT_MENU, self._import_lichess, lichess_item)
+        self.Bind(wx.EVT_MENU, self._install_browser_extension, browser_install_item)
+        self.Bind(wx.EVT_MENU, self._import_browser_analysis, self._browser_import_item)
+        self.Bind(wx.EVT_MENU, self._set_engine_path, engine_item)
+        self.Bind(wx.EVT_MENU, self._play_stockfish_game, self._play_stockfish_item)
+        self.Bind(wx.EVT_MENU, self._configure_engine_settings, engine_settings_item)
+        self.Bind(wx.EVT_MENU, self._configure_lichess_account, username_item)
+        self.Bind(wx.EVT_MENU, self._import_lichess_history, self._lichess_history_item)
+        self.Bind(wx.EVT_MENU, self._start_lichess_monitor, self._lichess_monitor_item)
+        self.Bind(wx.EVT_MENU, self._stop_lichess_monitor, self._lichess_monitor_stop_item)
+        self.Bind(wx.EVT_MENU, self._toggle_spectator_analysis, self._spectator_analysis_item)
+        self.Bind(wx.EVT_MENU, self._toggle_own_game_analysis, self._own_game_analysis_item)
+        self.Bind(wx.EVT_MENU, self._toggle_live_announcements, self._live_announcements_item)
+        self.Bind(wx.EVT_MENU, self._cancel_postgame_review, self._postgame_review_stop_item)
+        self.Bind(wx.EVT_MENU, self._configure_ai, ai_item)
+        self.Bind(wx.EVT_MENU, self._show_all_coaching_history, coaching_history_item)
+        self.Bind(wx.EVT_MENU, self._export_selected, export_item)
+        self.Bind(wx.EVT_MENU, self._compare_selected_games, compare_item)
+        self.Bind(wx.EVT_MENU, self._configure_game_filters, filter_item)
+        self.Bind(wx.EVT_MENU, self._clear_game_filters, clear_filter_item)
+        self.Bind(wx.EVT_MENU, self._delete_selected, delete_item)
+        self.Bind(wx.EVT_MENU, self._backup_database, backup_item)
+        self.Bind(wx.EVT_MENU, self._restore_database, restore_item)
+        self.Bind(wx.EVT_MENU, self._change_database_location, database_location_item)
+        self.Bind(wx.EVT_MENU, self._maintain_database, self._database_maintenance_item)
+        self._history_stats_item = history_item
+        self.Bind(wx.EVT_MENU, self._show_historical_stats, history_item)
+        self.Bind(wx.EVT_MENU, self._show_opening_explorer, opening_item)
+        self.Bind(wx.EVT_MENU, self._show_repertoire, repertoire_item)
+        self.Bind(wx.EVT_MENU, self._set_analysis_thresholds, thresholds_item)
+        self.Bind(wx.EVT_MENU, self._set_position_announcement_style, position_style_item)
+        self.Bind(wx.EVT_MENU, self._set_move_announcement_style, move_style_item)
+        self.Bind(wx.EVT_MENU, self._set_speech_settings, speech_settings_item)
+        self.Bind(wx.EVT_MENU, self._set_general_settings, general_settings_item)
+        self.Bind(wx.EVT_MENU, self._set_board_shortcuts, board_shortcuts_item)
+        self.Bind(wx.EVT_MENU, self._inspect_accessible_window, inspect_item)
+        self.Bind(wx.EVT_MENU, self._import_accessible_game, accessible_import_item)
+        self.Bind(wx.EVT_MENU, self._show_diagnostics, diagnostics_item)
+        self.Bind(wx.EVT_MENU, self._show_dashboard, dashboard_item)
+        self.Bind(wx.EVT_MENU, lambda _event: self.Close(), id=wx.ID_EXIT)
+        menu_bar.Append(file_menu, "&File")
+        self.SetMenuBar(menu_bar)
+        self.Bind(wx.EVT_CLOSE, self._close_database)
+        self._refresh_games()
+        _ensure_accessible_names(self)
+        _bind_key_releases(self)
+        self.search.SetFocus()
+
+    def _close_database(self, event):
+        if (self._restore_in_progress or self._history_import_in_progress or self._history_stats_in_progress
+                or self._database_maintenance_in_progress
+                or self._browser_import_in_progress
+                or self._browser_install_in_progress
+                or self._pgn_import_in_progress
+                or getattr(self, "_postgame_review_in_progress", False)) and event.CanVeto():
+            task = ("post-game review" if getattr(self, "_postgame_review_in_progress", False) else
+                    "browser extension setup" if self._browser_install_in_progress else
+                    "browser analysis import" if self._browser_import_in_progress else
+                    "PGN import" if self._pgn_import_in_progress else
+                    "historical statistics" if self._history_stats_in_progress else
+                    "database maintenance" if self._database_maintenance_in_progress else
+                    "history import" if self._history_import_in_progress else "library restore")
+            self.status.SetLabel(f"Wait for {task} to finish before closing.")
+            self.announce_to_screen_reader(f"Wait for {task} to finish before closing.")
+            event.Veto()
+            return
+        self._closing = True
+        if self._lichess_monitor_stop is not None:
+            self._lichess_monitor_stop.set()
+            self._lichess_monitor_client.close_stream()
+        self._spectator_analysis_stop.set()
+        if self._spectator_analysis_active is not None:
+            self._spectator_analysis_active[1].set()
+        if self._uia_monitor_stop is not None:
+            self._uia_monitor_stop.set()
+        self.database.close()
+        event.Skip()
+
+    def _show_diagnostics(self, _event):
+        TextDisplayDialog(self, "Chess Assistant diagnostics", collect_diagnostics(self.database)).ShowModal()
+
+    def _show_all_coaching_history(self, _event):
+        sessions = self.database.get_recent_coaching_sessions()
+        if not sessions:
+            wx.MessageBox("No AI coaching sessions have been saved yet.", "AI coaching history",
+                          wx.OK | wx.ICON_INFORMATION, self)
+            return
+        lines = []
+        for session in sessions:
+            game_label = f"game {session['game_id']}" if session["game_id"] is not None else "live position"
+            lines.append(
+                f"{session['created_at']}. {game_label}, ply {session['ply'] or 0}.\n"
+                f"Question: {session['question']}\nAI response: {session['answer']}"
+            )
+        dialog = TextDisplayDialog(self, "AI coaching history", "\n\n".join(lines))
+        dialog.ShowModal()
+        dialog.Destroy()
+
+    def _show_dashboard(self, _event=None):
+        """Show an accessible, evidence-based snapshot of current assistant state."""
+        lines = []
+        monitor_active = self._lichess_monitor_stop is not None
+        uia_active = self._uia_monitor_stop is not None
+        connections = []
+        if monitor_active:
+            feed_mode = (self._live_game_snapshot or {}).get("feed_mode")
+            connections.append("Lichess real-time position stream" if feed_mode == "realtime"
+                               else "Lichess public game stream")
+        if uia_active:
+            connections.append(f"UI Automation window monitor ({self._uia_monitor_window_title or 'selected window'})")
+        lines.append(f"Connection status: {'Connected to ' + ' and '.join(connections) if connections else 'Not connected to a live game'}.")
+        lines.append(f"Current chess application: {' and '.join(connections) if connections else 'No chess application is connected'}.")
+        live_game = self._live_game_snapshot if monitor_active else None
+        if live_game:
+            white = live_game.get("white") or "Unknown"
+            black = live_game.get("black") or "Unknown"
+            player_color = live_game.get("player_color") or "unknown"
+            lines.append(
+                f"Live monitored game {live_game['game_id']}: {white} as White versus {black} as Black; "
+                f"your color {player_color}; status {live_game.get('status') or 'unknown'}; "
+                f"{live_game.get('move_count', 0)} verified move update(s) received."
+            )
+            if live_game.get("fen"):
+                live_board = chess.Board(live_game["fen"])
+                source = ("authenticated real-time stream" if live_game.get("feed_mode") == "realtime"
+                          else "live broadcast stream" if live_game.get("feed_mode") == "broadcast"
+                          else "public feed delayed by three moves")
+                lines.append(f"Current live position from the {source}: {describe_position(live_board)}")
+            else:
+                lines.append("Current live position: waiting for the first validated position update.")
+            clocks = []
+            for color, key in (("White", "white_clock_ms"), ("Black", "black_clock_ms")):
+                milliseconds = live_game.get(key)
+                if isinstance(milliseconds, int) and milliseconds >= 0:
+                    seconds = milliseconds // 1000
+                    clocks.append(f"{color} {seconds // 60}:{seconds % 60:02d}")
+            if clocks:
+                lines.append("Last streamed clock values: " + "; ".join(clocks) + ".")
+            if live_game.get("is_account_player") is True:
+                own_enabled = _own_game_analysis_enabled(self.database)
+                lines.append("Your account is a player in this game. Own-game Stockfish advice is "
+                             + ("enabled." if own_enabled else "disabled in File settings."))
+                if own_enabled:
+                    lines.extend(_dashboard_spectator_analysis(live_game, "Your game"))
+            elif live_game.get("is_account_player") is False:
+                enabled = _spectator_analysis_enabled(self.database)
+                lines.append("Verified spectator game. Stockfish analysis is " + ("enabled." if enabled else "disabled in Settings."))
+                if enabled:
+                    lines.extend(_dashboard_spectator_analysis(live_game, "Live game"))
+            else:
+                lines.append("Player identity is not verified. Engine evaluations and move advice remain disabled.")
+        if uia_active:
+            uia_snapshot = self._uia_live_snapshot
+            if uia_snapshot:
+                white = uia_snapshot.get("white") or "Unknown"
+                black = uia_snapshot.get("black") or "Unknown"
+                color = uia_snapshot.get("player_color") or "unknown"
+                board = chess.Board(uia_snapshot["fen"])
+                side_to_move = "White" if board.turn == chess.WHITE else "Black"
+                if uia_snapshot.get("source") == "pgn_match":
+                    lines.append(
+                        f"Accessible board matched the selected PGN: {white} as White versus {black} as Black; "
+                        f"result {uia_snapshot.get('result') or 'unknown'}; your color {color}; "
+                        f"ply {uia_snapshot['ply']}; {side_to_move} to move."
+                    )
+                elif uia_snapshot.get("source") == "fen_tracking":
+                    last_move = f" Last verified move: {uia_snapshot['move_san']}." if uia_snapshot.get("move_san") else ""
+                    lines.append(
+                        f"Accessible board is tracked from its validated exposed FEN; "
+                        f"players and result are unknown; ply {uia_snapshot['ply']}; {side_to_move} to move."
+                        f"{last_move}"
+                    )
+                else:
+                    last_move = f" Last verified move: {uia_snapshot['move_san']}." if uia_snapshot.get("move_san") else ""
+                    lines.append(
+                        f"Accessible board is tracked from the verified standard starting position; "
+                        f"players and result are unknown; ply {uia_snapshot['ply']}; {side_to_move} to move."
+                        f"{last_move}"
+                    )
+                lines.append(f"Current accessible position: {describe_position(board)}")
+                if uia_snapshot.get("is_account_player") is True:
+                    own_enabled = _own_game_analysis_enabled(self.database)
+                    lines.append("The selected PGN identifies your account as a player. Own-game Stockfish advice is "
+                                 + ("enabled." if own_enabled else "disabled in File settings."))
+                    if own_enabled:
+                        lines.extend(_dashboard_spectator_analysis(uia_snapshot, "Your game"))
+                elif self._uia_spectator_mode:
+                    enabled = _spectator_analysis_enabled(self.database)
+                    lines.append("This window is explicitly confirmed as a spectator view. Stockfish is "
+                                 + ("enabled." if enabled else "disabled in Settings."))
+                    if enabled:
+                        lines.extend(_dashboard_spectator_analysis(uia_snapshot, "Accessible spectator"))
+                    else:
+                        lines.append("Accessible spectator position has engine analysis disabled in Settings.")
+                else:
+                    lines.append("This window is not confirmed as a spectator view; live engine advice is disabled.")
+                opening = recognize_position(board.fen())
+                lines.append(
+                    f"Accessible position opening: database match {opening.name}, ECO {opening.eco}."
+                    if opening else "Accessible position opening: no bundled database match."
+                )
+            else:
+                lines.append("No one-time UI Automation position snapshot is available.")
+        selection = self.games.GetFirstSelected()
+        game = None
+        if selection != -1:
+            game = self.database.get_game(self.games.GetItemData(selection))
+        if game is None:
+            lines.append("Selected saved game: none.")
+            lines.append("Selected saved-game position and opening: unavailable.")
+            lines.append("Saved-game Stockfish evaluation, best move, and candidates: unavailable until a game is selected and analyzed.")
+        else:
+            username = (self.database.get_setting("lichess.username", "divine-9552") or "").strip()
+            color = "White" if (game.get("white") or "").casefold() == username.casefold() and username else (
+                "Black" if (game.get("black") or "").casefold() == username.casefold() and username else "unknown")
+            lines.append(f"Selected saved game: {game.get('white') or 'Unknown'} as White versus {game.get('black') or 'Unknown'} as Black; result {game.get('result') or 'unknown'}; your color {color}.")
+            fen = game.get("final_fen")
+            if fen:
+                lines.append(f"Selected saved-game position: {describe_position(fen)}")
+                opening = recognize_position(fen)
+                if opening:
+                    lines.append(f"Selected saved-game opening: verified database match, {opening.name}, ECO {opening.eco}.")
+                elif (game.get("opening") or "").strip() not in {"", "-", "?"}:
+                    lines.append(f"Selected saved-game opening: no database position match; PGN header says {game['opening']} (ECO {game.get('eco') or 'not recorded'}).")
+                else:
+                    lines.append("Selected saved-game opening: no database position match and no PGN opening header.")
+            else:
+                lines.append("Selected saved-game position and opening: unavailable; saved game has no final position.")
+            ply = int(game.get("move_count") or 0)
+            candidates = self.database.get_analysis_candidates(game["id"], ply)
+            if candidates:
+                first = candidates[0]
+                score = f"mate in {first['mate_plies']}" if first["mate_plies"] is not None else (
+                    f"{(first['score_cp'] or 0) / 100:+.2f} pawns" if first["score_cp"] is not None else "score unavailable")
+                lines.append(f"Selected saved game's latest Stockfish result at final position: best candidate {first['san']}, {score}; depth {first['depth']}; {len(candidates)} candidate(s).")
+            else:
+                lines.append("Selected saved-game Stockfish evaluation, best move, and candidates: no analysis saved for the final position.")
+        sessions = self.database.get_open_recordings()
+        record_state = f"{len(sessions)} manual recording session(s) open" if sessions else "No manual recording in progress"
+        active_recording_sources = []
+        if monitor_active:
+            active_recording_sources.append("Lichess game monitor active")
+        if uia_active:
+            active_recording_sources.append(
+                "completed accessible PGNs are being recorded after validation"
+                if self._uia_record_complete_games else "accessible-window game recording is off"
+            )
+        recording_suffix = "; " + "; ".join(active_recording_sources) if active_recording_sources else ""
+        lines.append(f"Recording status: {record_state}{recording_suffix}.")
+        try:
+            ai_key_present = bool(CredentialStore().get("openai_api_key"))
+        except (OSError, RuntimeError):
+            ai_key_present = False
+        model = (self.database.get_setting("ai.model", "") or "").strip()
+        lines.append(f"AI connection status: {'configured' if model and ai_key_present else 'not configured'}{f' (model {model})' if model else ''}.")
+        try:
+            health = self.database.get_health_summary()
+            lines.append(f"Database file: {self.database.path}.")
+            lines.append(f"Database status: integrity {health['integrity']}; schema {health['schema_version']}; {health['game_count']} saved games.")
+        except sqlite3.Error as exc:
+            lines.append(f"Database status: unable to read health information ({type(exc).__name__}).")
+        current_snapshot = ((self._live_game_snapshot if monitor_active else None)
+                            or (self._uia_live_snapshot if uia_active else None))
+        dialog = DashboardDialog(self, "Chess assistant dashboard", "\n\n".join(lines),
+                                 fen=(current_snapshot or {}).get("fen"), live_frame=self)
+        dialog.ShowModal()
+        dialog.Destroy()
+
+    def _set_position_announcement_style(self, _event):
+        current = self.database.get_setting("chess.position_announcement_style", "full")
+        dialog = PositionAnnouncementStyleDialog(self, current)
+        if dialog.ShowModal() == wx.ID_OK:
+            self.database.set_setting("chess.position_announcement_style", dialog.get_value())
+            self.status.SetLabel("Position announcement style saved.")
+        dialog.Destroy()
+
+    def _set_move_announcement_style(self, _event):
+        current = self.database.get_setting("chess.move_announcement_style", "spoken")
+        dialog = MoveAnnouncementStyleDialog(self, current)
+        if dialog.ShowModal() == wx.ID_OK:
+            self.database.set_setting("chess.move_announcement_style", dialog.get_value())
+            self.status.SetLabel("Move announcement style saved.")
+        dialog.Destroy()
+
+    def _set_speech_settings(self, _event):
+        dialog = SpeechSettingsDialog(self, self.database)
+        if dialog.ShowModal() == wx.ID_OK:
+            dialog.save(self.database)
+            self.status.SetLabel("Speech announcement preference saved.")
+        dialog.Destroy()
+
+    def _set_general_settings(self, _event):
+        dialog = GeneralSettingsDialog(self, self.database)
+        if dialog.ShowModal() == wx.ID_OK:
+            dialog.save(self.database)
+            self._live_announcements_item.Check(dialog.live_announcements.GetValue())
+            self.status.SetLabel("General settings saved. Startup view applies the next time the assistant opens.")
+        dialog.Destroy()
+
+    def _set_board_shortcuts(self, _event):
+        dialog = BoardShortcutsDialog(self, self.database)
+        while dialog.ShowModal() == wx.ID_OK:
+            try:
+                dialog.save(self.database)
+                self.status.SetLabel("Board keyboard shortcuts saved.")
+                break
+            except ValueError as exc:
+                wx.MessageBox(str(exc), "Invalid board shortcuts", wx.OK | wx.ICON_ERROR, self)
+        dialog.Destroy()
+
+    def announce_to_screen_reader(self, text):
+        """Send a Chess Assistant announcement through the configured NVDA output bridge."""
+        live_monitoring = (
+            self._lichess_monitor_stop is not None
+            or self._uia_monitor_stop is not None
+        )
+        if live_monitoring and not _live_announcements_enabled(self.database):
+            return False
+        mode = self.database.get_setting("accessibility.output_mode")
+        if mode not in {"both", "speech", "braille", "none"}:
+            legacy_enabled = self.database.get_setting("accessibility.speech_enabled", "true")
+            mode = "both" if (legacy_enabled or "true").casefold() == "true" else "none"
+        if mode == "none":
+            return False
+        speak = getattr(self, "nvda_announce", None)
+        if callable(speak):
+            priority = self.database.get_setting("accessibility.announcement_priority", "normal")
+            if priority not in {"normal", "next", "now"}:
+                priority = "normal"
+            speak(text, priority=priority)
+            return True
+        return False
+
+    def _refresh_games(self, _event=None):
+        self.games.DeleteAllItems()
+        for game in self.database.search_games(self.search.GetValue(), **self._game_filters):
+            row = self.games.InsertItem(self.games.GetItemCount(), game["white"] or "Unknown")
+            for col, key in enumerate(("black", "date", "result", "opening"), 1):
+                self.games.SetItem(row, col, game.get(key) or "")
+            self.games.SetItemData(row, game["id"])
+        self.status.SetLabel(f"{self.games.GetItemCount()} saved games.")
+
+    def _import_pgn(self, _event):
+        with wx.FileDialog(self, "Import PGN", wildcard="PGN files (*.pgn)|*.pgn|All files|*.*", style=wx.FD_OPEN | wx.FD_FILE_MUST_EXIST) as dialog:
+            if dialog.ShowModal() != wx.ID_OK:
+                return
+            selected_path = dialog.GetPath()
+        self._start_pgn_import("file", path=selected_path)
+
+    def _import_clipboard_pgn(self, _event):
+        if not wx.TheClipboard.Open():
+            wx.MessageBox("The clipboard is currently in use. Try again in a moment.", "Could not read clipboard", wx.OK | wx.ICON_INFORMATION, self)
+            return
+        try:
+            data = wx.TextDataObject()
+            if not wx.TheClipboard.GetData(data):
+                wx.MessageBox("The clipboard does not contain text PGN.", "No PGN text", wx.OK | wx.ICON_INFORMATION, self)
+                return
+            pgn_text = data.GetText()
+        finally:
+            wx.TheClipboard.Close()
+        self._start_pgn_import("clipboard", text=pgn_text)
+
+    def _start_pgn_import(self, source, *, text=None, path=None):
+        if self._pgn_import_in_progress:
+            return
+        self._pgn_import_in_progress = True
+        for item in self._pgn_import_items:
+            item.Enable(False)
+        self.import_button.Enable(False)
+        self.status.SetLabel("Reading and validating PGN in a background task…")
+
+        def work():
+            imported = 0
+            error = None
+            try:
+                if path is not None:
+                    with open(path, encoding="utf-8-sig") as pgn_file:
+                        games = iter_pgn_games(pgn_file)
+                        while batch := list(itertools.islice(games, 100)):
+                            imported += self.database.import_games_batch(batch, source=source)
+                            wx.CallAfter(self._update_pgn_import_progress, imported)
+                else:
+                    if text is None:
+                        raise ValueError("No PGN text was supplied.")
+                    if len(text.encode("utf-8", errors="replace")) > 50 * 1024 * 1024:
+                        raise ValueError("Clipboard PGN exceeds the 50 MB import limit.")
+                    games = iter_pgn_games(StringIO(text))
+                    while batch := list(itertools.islice(games, 100)):
+                        imported += self.database.import_games_batch(batch, source=source)
+                        wx.CallAfter(self._update_pgn_import_progress, imported)
+            except Exception as exc:
+                log.exception("Background PGN import failed")
+                error = (imported, str(exc))
+            wx.CallAfter(self._finish_pgn_import, imported, error)
+
+        threading.Thread(target=work, name="pgn-import", daemon=True).start()
+
+    def _update_pgn_import_progress(self, imported):
+        if self._pgn_import_in_progress and not self._closing:
+            self.status.SetLabel(f"Imported {imported} games so far…")
+
+    def _finish_pgn_import(self, imported, error):
+        self._pgn_import_in_progress = False
+        if self._closing or self.IsBeingDeleted():
+            return
+        for item in self._pgn_import_items:
+            item.Enable(True)
+        self.import_button.Enable(True)
+        self._refresh_games()
+        if error:
+            partial_count, message = error
+            _play_ui_sound("Error")
+            prefix = f"Imported {partial_count} game(s) before the error. " if partial_count else ""
+            self.status.SetLabel(f"PGN import failed: {prefix}{message}")
+            wx.MessageBox(f"{prefix}{message}", "Could not import PGN", wx.OK | wx.ICON_ERROR, self)
+        else:
+            _play_ui_sound("GenericNotify")
+            self.status.SetLabel(f"Imported {imported} game(s) successfully.")
+
+    def _start_manual_recording(self, _event):
+        dialog = NewRecordingDialog(self)
+        if dialog.ShowModal() != wx.ID_OK:
+            dialog.Destroy()
+            return
+        white, black = dialog.white.GetValue().strip(), dialog.black.GetValue().strip()
+        dialog.Destroy()
+        try:
+            session_id = self.database.create_recording(white, black)
+        except ValueError as exc:
+            wx.MessageBox(str(exc), "Could not start recording", wx.OK | wx.ICON_ERROR, self)
+            return
+        self._show_manual_recording(session_id)
+
+    def _resume_manual_recording(self, _event):
+        sessions = self.database.get_open_recordings()
+        if not sessions:
+            wx.MessageBox("There are no paused or unfinished manual recordings.", "No recordings to resume", wx.OK | wx.ICON_INFORMATION, self)
+            return
+        labels = [f"{item['white']} versus {item['black']}; {item['move_count']} plies; {item['status']}" for item in sessions]
+        dialog = wx.SingleChoiceDialog(self, "Choose a saved manual recording to resume.", "Resume manual recording", labels)
+        if dialog.ShowModal() != wx.ID_OK:
+            dialog.Destroy()
+            return
+        session_id = sessions[dialog.GetSelection()]["id"]
+        dialog.Destroy()
+        try:
+            self.database.set_recording_status(session_id, "recording")
+        except ValueError as exc:
+            wx.MessageBox(str(exc), "Recording could not be resumed", wx.OK | wx.ICON_ERROR, self)
+            return
+        self._show_manual_recording(session_id)
+
+    def _show_manual_recording(self, session_id):
+        dialog = ManualRecordingDialog(self, self.database, session_id)
+        dialog.ShowModal()
+        dialog.Destroy()
+        self._refresh_games()
+
+    def _import_lichess(self, _event):
+        with wx.TextEntryDialog(self, "Paste a public Lichess game or analysis URL.", "Import Lichess game") as dialog:
+            if dialog.ShowModal() != wx.ID_OK:
+                return
+            url = dialog.GetValue().strip()
+        if not url:
+            return
+        self._download_lichess_game(url)
+
+    def _install_browser_extension(self, _event):
+        browser_dialog = wx.SingleChoiceDialog(
+            self, "Choose the browser where you want to use the Chess Assistant extension.",
+            "Install browser extension", ["Chrome", "Edge"],
+        )
+        if browser_dialog.ShowModal() != wx.ID_OK:
+            browser_dialog.Destroy()
+            return
+        browser = "chrome" if browser_dialog.GetSelection() == 0 else "edge"
+        browser_dialog.Destroy()
+        addon_root = Path(__file__).resolve().parent.parent
+        bundled_extension = addon_root / "BrowserExtension" / "extension"
+        if not bundled_extension.is_dir():
+            bundled_extension = Path(__file__).resolve().parents[2] / "browser" / "extension"
+        with wx.DirDialog(
+            self, "Select the browser extension folder (the folder containing manifest.json).",
+            defaultPath=str(bundled_extension), style=wx.DD_DIR_MUST_EXIST,
+        ) as folder_dialog:
+            if folder_dialog.ShowModal() != wx.ID_OK:
+                return
+            extension_folder = Path(folder_dialog.GetPath())
+        host_path = addon_root / "BrowserBridge" / "NVDAChessBrowserHost.exe"
+        self._browser_install_in_progress = True
+        self._browser_install_item.Enable(False)
+        self.status.SetLabel(f"Installing the {browser.title()} browser bridge…")
+
+        def work():
+            try:
+                installed_folder, extension_id = install_browser_bridge(extension_folder, host_path, browser)
+                opened = launch_browser_extensions_page(browser)
+                result = (installed_folder, extension_id, opened, None)
+            except (OSError, ValueError) as exc:
+                result = (None, None, False, str(exc))
+            wx.CallAfter(self._finish_browser_install, browser, result)
+
+        threading.Thread(target=work, name="browser-extension-install", daemon=True).start()
+
+    def _finish_browser_install(self, browser, result):
+        self._browser_install_in_progress = False
+        self._browser_install_item.Enable(True)
+        installed_folder, extension_id, opened, error = result
+        if error:
+            _play_ui_sound("Error")
+            message = f"Browser extension setup failed: {error}"
+            self.status.SetLabel(message)
+            self.announce_to_screen_reader(message)
+            return
+        page = "The browser's extensions page is open." if opened else f"Open {browser}://extensions."
+        message = (
+            f"{browser.title()} native host registered. {page} Enable Developer mode and choose Load unpacked. "
+            f"Select {installed_folder}. Browser security requires that one confirmation; then restart {browser.title()}."
+        )
+        self.status.SetLabel(message)
+        self.announce_to_screen_reader(message)
+
+    def _import_browser_analysis(self, _event):
+        try:
+            entries = list_pending_references()
+        except OSError as exc:
+            wx.MessageBox(f"The browser import inbox could not be read: {exc}", "Browser import", wx.OK | wx.ICON_ERROR, self)
+            return
+        if not entries:
+            wx.MessageBox(
+                "No browser pages are waiting. In Chrome or Edge, open a Lichess analysis/study or another chess page and use the Chess Assistant extension action first.",
+                "Browser import inbox is empty", wx.OK | wx.ICON_INFORMATION, self,
+            )
+            return
+        labels = [f"{entry.title} — {entry.url}" for entry in entries]
+        dialog = wx.SingleChoiceDialog(self, "Choose a queued Lichess link to fetch or selected page text to import.",
+                                       "Import browser chess page", labels)
+        if dialog.ShowModal() != wx.ID_OK:
+            dialog.Destroy()
+            return
+        entry = entries[dialog.GetSelection()]
+        dialog.Destroy()
+        if entry.kind == "page_content":
+            self._import_browser_page_content(entry)
+            return
+        self._download_lichess_game(
+            entry.url,
+            browser_reference_id=entry.reference_id,
+            browser_reference_kind=entry.kind,
+        )
+
+    def _import_browser_page_content(self, entry):
+        if self._browser_import_in_progress:
+            return
+        self._browser_import_in_progress = True
+        self._browser_import_item.Enable(False)
+        self.status.SetLabel("Validating text from the selected chess page…")
+
+        def parse_page_content():
+            try:
+                result = (parse_browser_page_chess_content(entry.title, entry.page_text), None)
+            except (ChessDataError, ValueError) as exc:
+                result = (None, str(exc))
+            wx.CallAfter(self._finish_browser_page_content_import, entry, result)
+
+        threading.Thread(target=parse_page_content, name="browser-page-content-import", daemon=True).start()
+
+    def _finish_browser_page_content_import(self, entry, result):
+        self._browser_import_in_progress = False
+        if self._closing or self.IsBeingDeleted():
+            return
+        self._browser_import_item.Enable(True)
+        games, error = result
+        if error:
+            self.status.SetLabel("Selected browser page did not contain importable chess data.")
+            wx.MessageBox(error, "Browser page import", wx.OK | wx.ICON_INFORMATION, self)
+            return
+        try:
+            for game in games:
+                self.database.import_game(game, source="browser_extension_page_content", game_url=entry.url)
+        except (ValueError, sqlite3.Error) as exc:
+            self.status.SetLabel(f"Browser page import failed: {type(exc).__name__}.")
+            wx.MessageBox(str(exc), "Browser page import", wx.OK | wx.ICON_ERROR, self)
+            return
+        try:
+            remove_pending_reference(entry.reference_id)
+        except OSError:
+            log.exception("Imported browser page content could not be removed from the inbox")
+        self._refresh_games()
+        self.status.SetLabel(f"Imported {len(games)} game or position(s) from the selected browser page.")
+
+    def _download_lichess_game(self, url, *, browser_reference_id=None, browser_reference_kind="analysis"):
+        if browser_reference_id is not None:
+            if self._browser_import_in_progress:
+                return
+            self._browser_import_in_progress = True
+            self._browser_import_item.Enable(False)
+        self.status.SetLabel("Downloading the public game export…")
+
+        def download():
+            try:
+                token = CredentialStore().get("lichess_api_token")
+                with LichessClient(token=token) as client:
+                    pgn = client.export_study(url) if browser_reference_kind.startswith("study") else client.export_game(url)
+                    result = (pgn, None)
+            except Exception as exc:
+                log.exception("Lichess import failed")
+                result = (None, str(exc))
+            wx.CallAfter(self._finish_lichess_import, url, result, browser_reference_id, browser_reference_kind)
+
+        threading.Thread(target=download, name="lichess-game-import", daemon=True).start()
+
+    def _set_engine_path(self, _event):
+        with wx.FileDialog(self, "Select Stockfish", wildcard="Stockfish executable (stockfish*.exe)|stockfish*.exe|Executable files (*.exe)|*.exe|All files|*.*", style=wx.FD_OPEN | wx.FD_FILE_MUST_EXIST) as dialog:
+            if dialog.ShowModal() != wx.ID_OK:
+                return
+            self.database.set_setting("engine.path", dialog.GetPath())
+            if hasattr(self, "_spectator_analysis_item"):
+                self._spectator_analysis_item.Enable(True)
+            if hasattr(self, "_own_game_analysis_item"):
+                self._own_game_analysis_item.Enable(True)
+
+    def _play_stockfish_game(self, _event):
+        if self._stockfish_setup_in_progress:
+            return
+        current_game = self._stockfish_game_frame
+        if current_game is not None and not current_game.IsBeingDeleted():
+            current_game.Raise()
+            current_game.SetFocus()
+            return
+        self._stockfish_game_frame = None
+        engine_path = self.database.get_setting("engine.path", "") or ""
+        if not engine_path:
+            self.status.SetLabel("Stockfish is not available. Set the engine path in File → Stockfish analysis settings.")
+            self.announce_to_screen_reader(self.status.GetLabel())
+            return
+        self._stockfish_setup_in_progress = True
+        config = StockfishGameConfigurationDialog(self, self.database)
+        try:
+            if config.ShowModal() != wx.ID_OK:
+                return
+            human_color, play_depth = config.get_configuration()
+        finally:
+            config.Destroy()
+            self._stockfish_setup_in_progress = False
+        self.database.set_setting("engine.play_depth", str(play_depth))
+        self.database.set_setting("engine.game_player_color", "white" if human_color == chess.WHITE else "black")
+        game = PlayStockfishFrame(self, self.database, engine_path, human_color=human_color)
+        self._stockfish_game_frame = game
+        game.Show()
+        self.status.SetLabel("Stockfish game started. The game is in its own window; Escape closes it.")
+        self.announce_to_screen_reader(self.status.GetLabel())
+
+    def _configure_engine_settings(self, _event):
+        dialog = StockfishSettingsDialog(self, self.database)
+        if dialog.ShowModal() == wx.ID_OK:
+            try:
+                dialog.save()
+            except ValueError as exc:
+                wx.MessageBox(str(exc), "Invalid Stockfish settings", wx.OK | wx.ICON_ERROR, self)
+                dialog.Destroy()
+                return
+            self.status.SetLabel("Stockfish analysis settings saved.")
+        dialog.Destroy()
+
+    def _configure_lichess_account(self, _event):
+        dialog = LichessAccountSettingsDialog(self, self.database)
+        if dialog.ShowModal() == wx.ID_OK:
+            try:
+                dialog.save()
+            except (ValueError, RuntimeError, OSError) as exc:
+                wx.MessageBox(str(exc), "Could not save Lichess settings", wx.OK | wx.ICON_ERROR, self)
+                dialog.Destroy()
+                return
+            self.status.SetLabel("Lichess username saved; any API token is held in Windows Credential Manager.")
+        dialog.Destroy()
+
+    def _import_lichess_history(self, _event):
+        if self._history_import_in_progress:
+            return
+        username = self.database.get_setting("lichess.username", "divine-9552") or ""
+        if not username.strip():
+            wx.MessageBox("Configure your Lichess username first.", "Username required", wx.OK | wx.ICON_INFORMATION, self)
+            return
+        from wx import NumberEntryDialog
+        dialog = NumberEntryDialog(
+            self,
+            f"Download the newest finished games for {username}. Only games whose PGN headers match this username are imported.",
+            "Maximum games:",
+            "Import Lichess game history",
+            100,
+            1,
+            LichessClient.MAX_HISTORY_GAMES,
+        )
+        if dialog.ShowModal() != wx.ID_OK:
+            dialog.Destroy()
+            return
+        max_games = dialog.GetValue()
+        dialog.Destroy()
+        self._history_import_in_progress = True
+        self._lichess_history_item.Enable(False)
+        self._lichess_item.Enable(False)
+        self.status.SetLabel(f"Downloading up to {max_games} finished games from Lichess…")
+
+        def download_and_import():
+            try:
+                token = CredentialStore().get("lichess_api_token")
+                with LichessClient(token=token) as client:
+                    pgn_text = client.export_user_games(username, max_games)
+                games = parse_pgns(pgn_text)
+                own_games, skipped = filter_games_for_user(games, username)
+                imported = 0
+                for game in own_games:
+                    self.database.import_game(game, source="lichess_history")
+                    imported += 1
+                result = (imported, skipped, None)
+            except Exception as exc:  # noqa: BLE001 - network, credential, PGN, and SQLite failures vary.
+                log.error("Lichess history import failed (%s)", type(exc).__name__)
+                result = (0, 0, str(exc))
+            wx.CallAfter(self._finish_lichess_history_import, username, result)
+
+        threading.Thread(target=download_and_import, name="lichess-history-import", daemon=True).start()
+
+    def _toggle_spectator_analysis(self, _event):
+        enabled = self._spectator_analysis_item.IsChecked()
+        engine_path = self.database.get_setting("engine.path", "") or ""
+        if enabled and not engine_path:
+            self._spectator_analysis_item.Check(False)
+            wx.MessageBox("Set a Stockfish executable before enabling spectator analysis.",
+                          "Stockfish required", wx.OK | wx.ICON_INFORMATION, self)
+            return
+        self.database.set_setting("engine.spectator_analysis", str(enabled).lower())
+        if not enabled and self._spectator_analysis_active is not None:
+            self._spectator_analysis_active[1].set()
+        if not enabled and self._live_game_snapshot is not None:
+            self._live_game_snapshot.pop("spectator_analysis", None)
+        if not enabled and self._uia_live_snapshot is not None:
+            self._uia_live_snapshot.pop("spectator_analysis", None)
+        live_player = (self._live_game_snapshot or {}).get("is_account_player")
+        uia_player = (self._uia_live_snapshot or {}).get("is_account_player")
+        if enabled and (live_player is True or uia_player is True):
+            message = "Spectator Stockfish is enabled for spectator views; analysis stays off in your current game."
+        elif enabled:
+            message = "Spectator Stockfish analysis enabled. Lichess game identities or your explicit spectator confirmation control where it runs."
+        else:
+            message = "Spectator Stockfish analysis disabled."
+        self._on_lichess_stream_announcement(message)
+        if enabled and self._live_game_snapshot:
+            self._queue_spectator_analysis(self._live_game_snapshot)
+        if enabled and self._uia_spectator_mode and self._uia_live_snapshot:
+            self._queue_spectator_analysis(self._uia_live_snapshot, source="uia")
+
+    def _toggle_live_announcements(self, event):
+        enabled = bool(event.IsChecked())
+        self.database.set_setting("live.announcements_enabled", str(enabled).lower())
+        self._live_announcements_item.Check(enabled)
+        message = ("Live game announcements enabled." if enabled
+                   else "Live game announcements disabled. Position fetching continues.")
+        self.status.SetLabel(message)
+        if enabled:
+            self.announce_to_screen_reader(message)
+
+    def _toggle_own_game_analysis(self, _event):
+        enabled = self._own_game_analysis_item.IsChecked()
+        if enabled and not (self.database.get_setting("engine.path", "") or ""):
+            self._own_game_analysis_item.Check(False)
+            wx.MessageBox("Set a Stockfish executable before enabling live-game advice.",
+                          "Stockfish required", wx.OK | wx.ICON_INFORMATION, self)
+            return
+        self.database.set_setting("engine.own_game_analysis", str(enabled).lower())
+        if not enabled:
+            if self._spectator_analysis_active is not None:
+                self._spectator_analysis_active[1].set()
+            for snapshot in (self._live_game_snapshot, self._uia_live_snapshot):
+                if snapshot is not None and snapshot.get("is_account_player") is True:
+                    snapshot.pop("spectator_analysis", None)
+        message = ("Own-game Stockfish advice enabled for verified live positions. Turn it off in File whenever you like."
+                   if enabled else "Own-game Stockfish advice disabled.")
+        self._on_lichess_stream_announcement(message)
+        for source, snapshot in (("lichess", self._live_game_snapshot), ("uia", self._uia_live_snapshot)):
+            if snapshot and snapshot.get("is_account_player") is True:
+                self._queue_spectator_analysis(snapshot, source=source, force=True)
+
+    def _queue_spectator_analysis(self, snapshot, *, source="lichess", force=False):
+        own_game = snapshot.get("is_account_player") is True
+        enabled = _own_game_analysis_enabled(self.database) if own_game else _spectator_analysis_enabled(self.database)
+        if source == "uia":
+            monitor = self._uia_monitor_stop
+            allowed = (monitor is not None and not monitor.is_set() and (
+                (own_game and snapshot.get("source") == "pgn_match")
+                or (not own_game and self._uia_spectator_mode and snapshot.get("is_account_player") is False)
+            ))
+        else:
+            allowed = (self._lichess_monitor_stop is not None and not self._lichess_monitor_stop.is_set()
+                       and ((own_game and snapshot.get("feed_mode") == "realtime")
+                            or (not own_game and snapshot.get("is_account_player") is False
+                                and snapshot.get("feed_mode") in {"public_delayed", "broadcast"})))
+        if not enabled or not allowed or not snapshot.get("fen") or self._spectator_analysis_stop.is_set():
+            return
+        if not force:
+            mode = self.database.get_setting("lichess.live_announcement_mode", "every_move")
+            ply = snapshot.get("move_count", snapshot.get("ply", 0))
+            if mode == "status_only" or (mode == "every_second_move" and ply % 2):
+                return
+        active = self._spectator_analysis_active
+        key = (source, snapshot["fen"], snapshot.get("game_id"))
+        if active is not None and active[0] != key:
+            active[1].set()
+        try:
+            self._spectator_analysis_queue.put_nowait((source, snapshot["fen"], snapshot.get("game_id")))
+        except queue.Full:
+            try:
+                self._spectator_analysis_queue.get_nowait()
+            except queue.Empty:
+                pass
+            try:
+                self._spectator_analysis_queue.put_nowait((source, snapshot["fen"], snapshot.get("game_id")))
+            except queue.Full:
+                return
+        if not self._spectator_analysis_worker_started:
+            self._spectator_analysis_worker_started = True
+            threading.Thread(target=self._spectator_analysis_worker, name="spectator-stockfish", daemon=True).start()
+
+    def _spectator_analysis_worker(self):
+        engine_path = self.database.get_setting("engine.path", "") or ""
+        try:
+            threads = max(1, int(self.database.get_setting("engine.threads", "1")))
+            hash_mb = max(16, int(self.database.get_setting("engine.hash_mb", "128")))
+            multipv = min(3, max(1, int(self.database.get_setting("engine.multipv", "3"))))
+            with Stockfish(engine_path, threads=threads, hash_mb=hash_mb) as engine:
+                while not self._spectator_analysis_stop.is_set():
+                    try:
+                        source, fen, game_id = self._spectator_analysis_queue.get(timeout=0.25)
+                    except queue.Empty:
+                        continue
+                    snapshot = (self._uia_live_snapshot or {}) if source == "uia" else (self._live_game_snapshot or {})
+                    enabled = (_own_game_analysis_enabled(self.database)
+                               if snapshot.get("is_account_player") is True
+                               else _spectator_analysis_enabled(self.database))
+                    if not enabled:
+                        continue
+                    cancel = threading.Event()
+                    key = (source, fen, game_id)
+                    self._spectator_analysis_active = (key, cancel)
+                    try:
+                        depth, time_limit, multipv = _spectator_search_settings(self.database)
+                        candidates = engine.analyse(
+                            fen, depth=depth, time_limit=time_limit, multipv=multipv, cancel=cancel
+                        )
+                    except (OSError, RuntimeError, ValueError, chess.engine.EngineError) as exc:
+                        if self._spectator_analysis_active == (key, cancel):
+                            self._spectator_analysis_active = None
+                        if cancel.is_set():
+                            continue
+                        wx.CallAfter(self._on_lichess_stream_announcement,
+                                     f"Spectator Stockfish analysis failed: {type(exc).__name__}.")
+                        continue
+                    if self._spectator_analysis_active == (key, cancel):
+                        self._spectator_analysis_active = None
+                    if not cancel.is_set():
+                        wx.CallAfter(self._finish_spectator_analysis, source, fen, game_id, candidates)
+        except Exception as exc:
+            log.exception("Could not start spectator Stockfish analysis")
+            wx.CallAfter(self._on_lichess_stream_announcement,
+                         f"Spectator Stockfish could not start: {type(exc).__name__}.")
+            self._spectator_analysis_worker_started = False
+
+    def _finish_spectator_analysis(self, source, fen, game_id, candidates):
+        snapshot = (self._uia_live_snapshot or {}) if source == "uia" else (self._live_game_snapshot or {})
+        own_game = snapshot.get("is_account_player") is True
+        enabled = _own_game_analysis_enabled(self.database) if own_game else _spectator_analysis_enabled(self.database)
+        allowed = (self._uia_monitor_stop is not None and not self._uia_monitor_stop.is_set()
+                   and ((own_game and snapshot.get("source") == "pgn_match")
+                        or (not own_game and self._uia_spectator_mode and snapshot.get("is_account_player") is False))) if source == "uia" else (
+                       self._lichess_monitor_stop is not None and not self._lichess_monitor_stop.is_set()
+                       and ((own_game and snapshot.get("feed_mode") == "realtime")
+                            or (not own_game and snapshot.get("is_account_player") is False
+                                and snapshot.get("feed_mode") in {"public_delayed", "broadcast"}))
+                   )
+        if (self._closing or self.IsBeingDeleted() or not enabled
+                or not allowed or snapshot.get("fen") != fen or snapshot.get("game_id") != game_id or not candidates):
+            return
+        board = chess.Board(fen)
+        side = "White" if board.turn == chess.WHITE else "Black"
+        best = candidates[0]
+        if best.mate is not None:
+            white_eval = f"mate in {abs(best.mate)} for {'White' if best.mate > 0 else 'Black'}"
+            black_eval = f"mate in {abs(best.mate)} for {'Black' if best.mate > 0 else 'White'}"
+        elif best.score_cp is not None:
+            white_eval = f"{best.score_cp / 100:+.2f}"
+            black_eval = f"{-best.score_cp / 100:+.2f}"
+        else:
+            white_eval = black_eval = "unavailable"
+        alternatives = "; ".join(
+            f"{_spoken_move(self.database, candidate.san)} ({candidate.score}): "
+            f"{_spoken_line(self.database, candidate.pv)}" for candidate in candidates[:3]
+        )
+        snapshot["spectator_analysis"] = {
+            "fen": fen,
+            "white_eval": white_eval,
+            "black_eval": black_eval,
+            "white_score_cp": best.score_cp,
+            "best_move": _spoken_move(self.database, best.san),
+            "best_score": best.score,
+            "candidate_lines": alternatives,
+        }
+        source_label = "Your live game Stockfish" if own_game else "Spectator Stockfish"
+        snapshot["analysis_label"] = source_label
+        move_quality = ""
+        context = snapshot.get("_move_quality_context")
+        if context and context.get("mover") in {"White", "Black"} and best.score_cp is not None:
+            try:
+                inaccuracy = int(self.database.get_setting("analysis.inaccuracy_cp", "50"))
+                mistake = int(self.database.get_setting("analysis.mistake_cp", "100"))
+                blunder = int(self.database.get_setting("analysis.blunder_cp", "300"))
+            except ValueError:
+                inaccuracy, mistake, blunder = 50, 100, 300
+            loss = (context["white_score_cp"] - best.score_cp
+                    if context["mover"] == "White"
+                    else best.score_cp - context["white_score_cp"])
+            if loss >= blunder:
+                classification = "blunder"
+            elif loss >= mistake:
+                classification = "mistake"
+            elif loss >= inaccuracy:
+                classification = "inaccuracy"
+            else:
+                classification = "good"
+            move_quality = (f" {context['mover']}'s {context['san']} was a {classification}"
+                            f" (about {max(0, loss) / 100:.2f} pawns lost).")
+            snapshot["last_move_feedback"] = move_quality.strip()
+        self._on_lichess_stream_announcement(
+            f"{source_label}: White evaluation {white_eval}; Black evaluation {black_eval}. "
+            f"Best move for {side}: {_spoken_move(self.database, best.san)}. "
+            f"Candidate lines: {alternatives}.{move_quality}"
+        )
+
+    def _finish_lichess_history_import(self, username, result):
+        self._history_import_in_progress = False
+        if self._closing or self.IsBeingDeleted():
+            return
+        self._lichess_history_item.Enable(True)
+        self._lichess_item.Enable(True)
+        imported, skipped, error = result
+        if error:
+            self.status.SetLabel("Lichess history import failed.")
+            wx.MessageBox(error, "Lichess history import failed", wx.OK | wx.ICON_ERROR, self)
+            return
+        self._refresh_games()
+        self.status.SetLabel(f"Processed {imported} own Lichess game(s); ignored {skipped} entries without a matching player name.")
+
+    def _start_lichess_monitor(self, _event):
+        if self._lichess_monitor_stop is not None:
+            return
+        username = self.database.get_setting("lichess.username", "divine-9552") or ""
+        token = CredentialStore().get("lichess_api_token")
+        dialog = LichessMonitorDialog(
+            self,
+            self.database.get_setting("lichess.live_announcement_mode", "every_move"),
+            username,
+            engine_configured=bool(self.database.get_setting("engine.path", "")),
+            board_api_available=bool(token),
+            spectator_analysis_enabled=_spectator_analysis_enabled(self.database),
+        )
+        if dialog.ShowModal() != wx.ID_OK:
+            dialog.Destroy()
+            return
+        (game_ref, announcement_mode, record_own_game, analyze_after_game,
+         realtime, spectator_analysis, record_broadcast_game) = dialog.get_values()
+        dialog.Destroy()
+        self.database.set_setting("engine.spectator_analysis", str(spectator_analysis).lower())
+        self._spectator_analysis_item.Check(spectator_analysis)
+        if realtime and not token:
+            wx.MessageBox("Save a Lichess API token with board:play scope before using real-time positions.",
+                          "Real-time Lichess positions", wx.OK | wx.ICON_INFORMATION, self)
+            return
+        broadcast_ref = None
+        try:
+            if "://" in game_ref and "/broadcast/" in game_ref:
+                broadcast_ref = broadcast_reference_from_url(game_ref)
+                game_id = broadcast_ref[1]
+            else:
+                game_id = game_id_from_url(game_ref) if "://" in game_ref else game_ref
+            if game_id and not re.fullmatch(r"[A-Za-z0-9]{8}", game_id):
+                raise LichessError("Enter a valid Lichess game URL, broadcast game URL, or 8-character game ID.")
+        except LichessError as exc:
+            wx.MessageBox(str(exc), "Invalid Lichess game", wx.OK | wx.ICON_ERROR, self)
+            return
+        if broadcast_ref and game_id is None:
+            wx.MessageBox(
+                "This URL identifies the broadcast round but not one game. Use File → Import Lichess game to import the round PGN. "
+                "To monitor a live game, open that game on Lichess and copy its game-specific URL, which ends with both the round ID and game ID.",
+                "Select a broadcast game", wx.OK | wx.ICON_INFORMATION, self,
+            )
+            return
+        if broadcast_ref and realtime:
+            wx.MessageBox("Broadcast games use the broadcast stream. Turn off the Board API real-time option.",
+                          "Lichess broadcast", wx.OK | wx.ICON_INFORMATION, self)
+            return
+        if record_broadcast_game and not broadcast_ref:
+            wx.MessageBox("Enter an individual Lichess broadcast game URL to record its completed PGN.",
+                          "Broadcast recording", wx.OK | wx.ICON_INFORMATION, self)
+            return
+        if broadcast_ref and record_own_game:
+            wx.MessageBox("Choose either recording your own Lichess game or recording this broadcast game, not both.",
+                          "Broadcast recording", wx.OK | wx.ICON_INFORMATION, self)
+            return
+        if not game_id and not token:
+            wx.MessageBox("Enter a Lichess game URL or save an API token to detect your active game.",
+                          "Lichess game required", wx.OK | wx.ICON_INFORMATION, self)
+            return
+        self.database.set_setting("lichess.live_announcement_mode", announcement_mode)
+        stop_event = threading.Event()
+        client = LichessClient(token=token, timeout=300.0)
+        self._lichess_monitor_stop = stop_event
+        self._lichess_monitor_client = client
+        self._live_game_snapshot = {
+            "game_id": game_id or "Detecting active game",
+            "white": None,
+            "black": None,
+            "player_color": None,
+            "fen": None,
+            "move_count": 0,
+            "status": "Connecting",
+            "feed_mode": "broadcast" if broadcast_ref else "realtime" if realtime else "public_delayed",
+            "is_account_player": False if broadcast_ref else None,
+        }
+        self._lichess_monitor_item.Enable(False)
+        self._lichess_monitor_stop_item.Enable(True)
+        self._lichess_item.Enable(False)
+        self._lichess_history_item.Enable(False)
+        self._on_lichess_stream_announcement(
+            "Connecting to Lichess live broadcast PGN stream. A study:read token is required; no moves are submitted."
+            if broadcast_ref else
+            "Connecting to Lichess authenticated real-time position stream. It only reads the game state; "
+            "it never submits moves. Own-game Stockfish advice is controlled by its separate File setting."
+            if realtime else
+            "Connecting to Lichess public game stream. Move updates are delayed by three moves."
+        )
+
+        def monitor():
+            error = None
+            saved_id = None
+            previous_fen = None
+            move_count = 0
+            active_game_id = game_id
+            identity_announcement_sent = False
+            player_context = {"white": None, "black": None, "player_color": None, "is_account_player": None}
+            recorder = None
+            broadcast_recorder = None
+            try:
+                if active_game_id is None:
+                    ongoing_games = client.get_ongoing_games()
+                    if not ongoing_games:
+                        raise LichessError("Lichess did not report an active game for this account.")
+                    if len(ongoing_games) != 1:
+                        raise LichessError(
+                            f"Lichess reported {len(ongoing_games)} active games. Enter the game URL or ID to choose one."
+                        )
+                    active_game_id = ongoing_games[0]["gameId"]
+                    wx.CallAfter(self._set_live_game_id, active_game_id)
+                recorder = OwnGameRecorder(username, active_game_id) if record_own_game else None
+                if broadcast_ref:
+                    normalizer = BroadcastStreamNormalizer(broadcast_ref[1])
+                    broadcast_recorder = BroadcastGameRecorder(broadcast_ref[1]) if record_broadcast_game else None
+                    raw_events = client.stream_broadcast_games(broadcast_ref[0], stop_event)
+                    def normalize_broadcast():
+                        for game in raw_events:
+                            if broadcast_recorder is not None:
+                                broadcast_recorder.consume(game)
+                            yield from normalizer.consume(game)
+                    stream_events = normalize_broadcast()
+                elif realtime:
+                    normalizer = BoardStreamNormalizer()
+                    raw_events = client.stream_board_game_states(active_game_id, stop_event)
+                    stream_events = (normalized for raw in raw_events for normalized in normalizer.consume(raw))
+                else:
+                    stream_events = client.stream_game_events(active_game_id, stop_event)
+                for event in stream_events:
+                    event["game_id"] = active_game_id
+                    received_players = stream_player_context(event, username)
+                    if received_players["white"] or received_players["black"]:
+                        player_context = received_players
+                    if broadcast_ref:
+                        broadcast_names = {
+                            (received_players.get(color) or "").strip().casefold()
+                            for color in ("white", "black")
+                        }
+                        player_context["is_account_player"] = (
+                            True if username.strip().casefold() in broadcast_names
+                            else False if received_players.get("white") and received_players.get("black")
+                            else None
+                        )
+                    variant = event.get("variant")
+                    if isinstance(variant, dict) and variant.get("key") not in {None, "standard"}:
+                        raise LichessError("Move announcements currently support standard chess only.")
+                    if previous_fen is None and event.get("initialFen"):
+                        initial_fen = event["initialFen"]
+                        if initial_fen == "startpos":
+                            initial_fen = chess.STARTING_FEN
+                        initial = validate_game_stream_event({"fen": initial_fen, "variant": variant})
+                        previous_fen = initial["fen"]
+                    update = validate_game_stream_event(event, previous_fen)
+                    last_move_uci = None
+                    if update["san"] and previous_fen:
+                        try:
+                            before_move = chess.Board(previous_fen)
+                            last_move_uci = before_move.parse_san(update["san"]).uci()
+                        except (ValueError, chess.InvalidMoveError, chess.IllegalMoveError, chess.AmbiguousMoveError):
+                            last_move_uci = None
+                    if recorder is not None:
+                        recorder.consume(event, update, previous_fen)
+                        if recorder.rejected_start and not recorder.start_notice_sent:
+                            wx.CallAfter(self._on_lichess_stream_announcement,
+                                         "This stream did not begin at the standard starting position; it will not be recorded.")
+                            recorder.start_notice_sent = True
+                    if update["fen"]:
+                        previous_fen = update["fen"]
+                    if update["san"]:
+                        move_count = int(event.get("turns", move_count + 1))
+                        announce_move = not event.get("_suppress_announcement") and (
+                            announcement_mode == "every_move" or (
+                                announcement_mode == "every_second_move" and move_count % 2 == 0
+                            )
+                        )
+                        if announce_move:
+                            side = "White" if chess.Board(update["fen"]).turn == chess.WHITE else "Black"
+                            mover = update["mover"]
+                            announced_move = _spoken_move(self.database, update["san"])
+                            if player_context["player_color"]:
+                                relation = "you" if mover.casefold() == player_context["player_color"].casefold() else "your opponent"
+                                message = f"{relation.capitalize()} played {announced_move}. {side} to move."
+                            else:
+                                message = f"{mover} played {announced_move}. {side} to move."
+                            wx.CallAfter(self._on_lichess_stream_announcement, message)
+                    status = game_status_announcement(update["status"])
+                    live_snapshot = {
+                        "game_id": active_game_id,
+                        "white": player_context["white"],
+                        "black": player_context["black"],
+                        "player_color": player_context["player_color"],
+                        "is_account_player": player_context["is_account_player"],
+                        "fen": update["fen"] or previous_fen,
+                        "move_count": int(event.get("turns", move_count)),
+                        "last_move_san": update["san"],
+                        "last_move_uci": last_move_uci,
+                        "last_mover": update["mover"],
+                        "status": status.removeprefix("Lichess game status: ").rstrip(".") if status else "In progress",
+                        "feed_mode": "broadcast" if broadcast_ref else "realtime" if realtime else "public_delayed",
+                        "white_clock_ms": event.get("white_clock_ms"),
+                        "black_clock_ms": event.get("black_clock_ms"),
+                    }
+                    wx.CallAfter(self._update_live_game_snapshot, live_snapshot)
+                    if (status_message := game_status_announcement(update["status"])):
+                        wx.CallAfter(self._on_lichess_stream_announcement, status_message)
+                    elif (received_players["white"] and received_players["black"]
+                          and not identity_announcement_sent):
+                        wx.CallAfter(self._on_lichess_stream_announcement,
+                                     f"Monitoring {received_players['white']} as White versus "
+                                     f"{received_players['black']} as Black. "
+                                     f"Your color: {received_players['player_color'] or 'unknown'}.")
+                        identity_announcement_sent = True
+            except LichessError as exc:
+                error = str(exc)
+            except Exception as exc:
+                if not stop_event.is_set():
+                    log.exception("Lichess game monitoring failed")
+                    error = f"Lichess move monitoring stopped ({type(exc).__name__})."
+            finally:
+                if recorder is not None and recorder.terminal_seen and not stop_event.is_set():
+                    try:
+                        pgn = recorder.pgn()
+                        if recorder.identity_seen:
+                            # The official completed export carries metadata (ratings,
+                            # opening, ECO, and clock annotations) that the live stream
+                            # may omit. Keep the verified stream PGN as a fallback.
+                            try:
+                                exported = client.export_game(active_game_id)
+                                own_games, _skipped = filter_games_for_user(parse_pgns(exported), username)
+                                completed = [game for game in own_games
+                                             if game.headers.get("Result") in {"1-0", "0-1", "1/2-1/2"}]
+                                if completed:
+                                    pgn = completed[0].pgn
+                            except Exception:
+                                if pgn is None:
+                                    raise
+                                log.warning("Full PGN export failed; saving the verified live stream record", exc_info=True)
+                        if pgn:
+                            parsed = parse_pgns(pgn)[0]
+                            if parsed.headers.get("Result") not in {"1-0", "0-1", "1/2-1/2"}:
+                                raise LichessError("The finished game export has no final result.")
+                            saved_id = self.database.import_game(
+                                parsed, source="lichess_live", game_url=f"https://lichess.org/{active_game_id}"
+                            )
+                            wx.CallAfter(self._on_lichess_stream_announcement,
+                                         f"Your complete Lichess game was saved to the library as game {saved_id}.")
+                        else:
+                            raise LichessError("The finished game could not be verified as a complete PGN for your account.")
+                    except Exception as exc:
+                        log.exception("Could not save monitored Lichess game")
+                        error = f"The game stream ended, but the recording could not be saved: {exc}"
+                if broadcast_recorder is not None and not stop_event.is_set():
+                    try:
+                        pgn = broadcast_recorder.pgn()
+                        if pgn:
+                            parsed = parse_pgns(pgn)[0]
+                            saved_id = self.database.import_game(
+                                parsed, source="lichess_broadcast",
+                                game_url=f"https://lichess.org/broadcast/{broadcast_ref[0]}/{broadcast_ref[1]}",
+                            )
+                            wx.CallAfter(self._on_lichess_stream_announcement,
+                                         f"The completed broadcast game was saved to the library as game {saved_id}.")
+                        else:
+                            raise LichessError("The broadcast ended without a verified completed PGN; no partial game was saved.")
+                    except Exception as exc:
+                        log.exception("Could not save completed broadcast game")
+                        error = f"The broadcast ended, but its recording could not be saved: {exc}"
+                client.close()
+                wx.CallAfter(
+                    self._finish_lichess_monitor,
+                    error,
+                    saved_id,
+                    analyze_after_game and saved_id is not None and error is None,
+                )
+
+        threading.Thread(target=monitor, name="lichess-move-monitor", daemon=True).start()
+
+    def _update_live_game_snapshot(self, snapshot):
+        if self._closing or self.IsBeingDeleted():
+            return
+        previous = self._live_game_snapshot
+        if (snapshot.get("last_move_san") and previous
+                and previous.get("spectator_analysis", {}).get("fen") == previous.get("fen")):
+            previous_score = previous["spectator_analysis"].get("white_score_cp")
+            if isinstance(previous_score, int):
+                snapshot["_move_quality_context"] = {
+                    "white_score_cp": previous_score,
+                    "san": snapshot["last_move_san"],
+                    "mover": snapshot.get("last_mover"),
+                }
+        self._live_game_snapshot = snapshot
+        self._queue_spectator_analysis(snapshot)
+
+    def _set_live_game_id(self, game_id):
+        if self._closing or self.IsBeingDeleted() or self._live_game_snapshot is None:
+            return
+        self._live_game_snapshot["game_id"] = game_id
+
+    def _stop_lichess_monitor(self, _event):
+        if self._lichess_monitor_stop is None:
+            return
+        self._lichess_monitor_stop.set()
+        active = self._spectator_analysis_active
+        if active is not None and active[0][0] == "lichess":
+            active[1].set()
+        self._lichess_monitor_client.close_stream()
+        self.status.SetLabel("Stopping Lichess move monitoring…")
+
+    def _on_lichess_stream_announcement(self, message):
+        if self._closing or self.IsBeingDeleted():
+            return
+        self.status.SetLabel(message)
+        self.announce_to_screen_reader(message)
+
+    def _finish_lichess_monitor(self, error, saved_id=None, analyze_after_game=False):
+        self._lichess_monitor_stop = None
+        self._lichess_monitor_client = None
+        if self._closing or self.IsBeingDeleted():
+            return
+        self._lichess_monitor_item.Enable(True)
+        self._lichess_monitor_stop_item.Enable(False)
+        self._lichess_item.Enable(True)
+        self._lichess_history_item.Enable(True)
+        if error:
+            self._on_lichess_stream_announcement(f"Lichess move monitoring ended: {error}")
+        else:
+            self._on_lichess_stream_announcement("Lichess move monitoring stopped.")
+        if analyze_after_game and saved_id is not None and not error:
+            self._start_postgame_review(saved_id)
+
+    def _start_postgame_review(self, game_id):
+        if getattr(self, "_postgame_review_in_progress", False):
+            self._on_lichess_stream_announcement("Post-game Stockfish review is already running.")
+            return
+        engine_path = self.database.get_setting("engine.path", "") or ""
+        if not engine_path:
+            self._on_lichess_stream_announcement(
+                "The game was recorded, but post-game review could not start because Stockfish is not configured."
+            )
+            return
+        try:
+            depth = int(self.database.get_setting("engine.game_depth", "14"))
+            threads = int(self.database.get_setting("engine.threads", "1"))
+            hash_mb = int(self.database.get_setting("engine.hash_mb", "128"))
+            inaccuracy_cp = int(self.database.get_setting("analysis.inaccuracy_cp", "50"))
+            mistake_cp = int(self.database.get_setting("analysis.mistake_cp", "100"))
+            blunder_cp = int(self.database.get_setting("analysis.blunder_cp", "300"))
+            if not 1 <= depth <= 99 or not 0 <= inaccuracy_cp < mistake_cp < blunder_cp:
+                raise ValueError("Review depth or evaluation thresholds are invalid.")
+            parsed = parse_pgn(self.database.get_game_pgn(game_id))
+            username = self.database.get_setting("lichess.username", "") or ""
+            white = (parsed.headers.get("White") or "").strip().casefold()
+            black = (parsed.headers.get("Black") or "").strip().casefold()
+            own_color = "White" if white == username.strip().casefold() else "Black" if black == username.strip().casefold() else None
+            if not username or own_color is None or (white == black):
+                raise ValueError("The saved game's player headers no longer verify the configured account.")
+            moves = [
+                {"ply": ply, "san": san, "fen": parsed.positions[ply]}
+                for ply, san in enumerate(parsed.sans, 1)
+            ]
+        except (ChessDataError, ValueError, TypeError, KeyError, sqlite3.Error) as exc:
+            self._on_lichess_stream_announcement(f"The game was recorded, but its post-game review could not start: {exc}")
+            return
+
+        self._postgame_review_in_progress = True
+        cancel = threading.Event()
+        self._postgame_review_cancel = cancel
+        self._postgame_review_stop_item.Enable(True)
+        self.status.SetLabel("Game finished. Running the selected fixed-depth post-game Stockfish review…")
+
+        def work():
+            try:
+                with Stockfish(engine_path, threads=threads, hash_mb=hash_mb) as engine:
+                    reviews = analyze_game(
+                        engine,
+                        parsed.positions[0],
+                        moves,
+                        depth=depth,
+                        inaccuracy_cp=inaccuracy_cp,
+                        mistake_cp=mistake_cp,
+                        blunder_cp=blunder_cp,
+                        cancel=cancel,
+                    )
+                self.database.save_game_review(game_id, depth, reviews)
+                result = ([asdict(review) for review in reviews], own_color,
+                          parsed.headers.get("Opening", ""), None, game_id)
+            except AnalysisCancelled:
+                result = (None, own_color, "", "cancelled", game_id)
+            except Exception as exc:
+                log.exception("Automatic post-game Stockfish review failed")
+                result = (None, own_color, "", str(exc), game_id)
+            wx.CallAfter(self._finish_postgame_review, result)
+
+        threading.Thread(target=work, name="stockfish-postgame-review", daemon=True).start()
+
+    def _cancel_postgame_review(self, _event):
+        cancel = getattr(self, "_postgame_review_cancel", None)
+        if cancel is not None:
+            cancel.set()
+            self._postgame_review_stop_item.Enable(False)
+            self.status.SetLabel("Cancelling post-game review after the current engine position…")
+
+    def _finish_postgame_review(self, result):
+        self._postgame_review_in_progress = False
+        self._postgame_review_cancel = None
+        self._postgame_review_stop_item.Enable(False)
+        if self._closing or self.IsBeingDeleted():
+            return
+        reviews, own_color, opening, error, game_id = result
+        if error == "cancelled":
+            self._on_lichess_stream_announcement("Post-game review was cancelled. No partial review was saved.")
+            return
+        if error:
+            self._on_lichess_stream_announcement(
+                f"The game was recorded, but automatic Stockfish review failed: {error}"
+            )
+            return
+        own_reviews = [review for review in reviews if review["mover"] == own_color]
+        self._on_lichess_stream_announcement("Post-game Stockfish review is complete. The accessible report is open.")
+        body = (
+            f"Completed Lichess game. The game had ended before this review started. "
+            f"Verified account color: {own_color}. Opening: {opening or 'not recorded'}. "
+            f"Fixed-depth engine estimates; threshold labels do not prove objective errors. "
+            f"The following review covers your {len(own_reviews)} moves only.\n\n"
+        )
+        counts = {
+            label: sum(review["classification"] == label for review in own_reviews)
+            for label in (
+                "Blunder threshold", "Mistake threshold", "Inaccuracy threshold", "Below threshold",
+                "Excellent move", "Good move", "Missed winning opportunity",
+                "Mate evaluation worsened", "Mate evaluation held or improved",
+            )
+        }
+        username = self.database.get_setting("lichess.username", "") or ""
+        try:
+            history_comparison = build_postgame_history_comparison(self.database, game_id, username)
+        except (KeyError, ValueError, sqlite3.Error) as exc:
+            log.exception("Could not compare the completed game with saved history")
+            history_comparison = f"Historical comparison unavailable ({type(exc).__name__})."
+        lines = [body, history_comparison, "",
+                 (f"Your move classifications: {counts['Blunder threshold']} blunder threshold, "
+                  f"{counts['Mistake threshold']} mistake threshold, "
+                  f"{counts['Inaccuracy threshold']} inaccuracy threshold, "
+                  f"{counts['Excellent move']} excellent, {counts['Good move']} good, "
+                  f"{counts['Missed winning opportunity']} missed winning opportunity; "
+                  f"{counts['Mate evaluation worsened']} mate evaluation worsened; "
+                  f"{counts['Mate evaluation held or improved']} mate evaluation held or improved."), ""]
+        for review in own_reviews:
+            loss = (f"{review['loss_cp']} centipawns estimated loss" if review["loss_cp"] is not None
+                    else "mate score changed")
+            lines.append(
+                f"Ply {review['ply']}: you played {review['san']}. {review['classification']}; {loss}. "
+                f"Engine choice: {review['best_move']}. Before: {review['score_before']}; "
+                f"after: {review['score_after']}. Line: {review['principal_variation'] or 'No continuation supplied.'}"
+            )
+        dialog = TextDisplayDialog(self, "Your post-game Stockfish summary", "\n".join(lines))
+        dialog.ShowModal()
+        dialog.Destroy()
+
+    def _configure_ai(self, _event):
+        dialog = AICoachSettingsDialog(self, self.database)
+        if dialog.ShowModal() == wx.ID_OK:
+            try:
+                dialog.save()
+            except (ValueError, RuntimeError, OSError) as exc:
+                wx.MessageBox(str(exc), "Could not save AI settings", wx.OK | wx.ICON_ERROR, self)
+                dialog.Destroy()
+                return
+            self.status.SetLabel("AI coach settings saved. The API key is held in Windows Credential Manager.")
+        dialog.Destroy()
+
+    def _selected_game_id(self):
+        selected = self._selected_game_ids()
+        return selected[0] if selected else None
+
+    def _selected_game_ids(self):
+        ids = []
+        index = self.games.GetFirstSelected()
+        while index >= 0:
+            ids.append(self.games.GetItemData(index))
+            index = self.games.GetNextSelected(index)
+        return ids
+
+    def _configure_game_filters(self, _event):
+        dialog = GameFiltersDialog(self, self._game_filters)
+        if dialog.ShowModal() == wx.ID_OK:
+            try:
+                filters = dialog.get_filters()
+                self.database.search_games(self.search.GetValue(), **filters)
+            except ValueError as exc:
+                wx.MessageBox(str(exc), "Invalid game filters", wx.OK | wx.ICON_ERROR, self)
+                dialog.Destroy()
+                return
+            self._game_filters = filters
+            self._refresh_games()
+        dialog.Destroy()
+
+    def _clear_game_filters(self, _event):
+        self._game_filters = {}
+        self._refresh_games()
+
+    def _export_selected(self, _event):
+        game_ids = self._selected_game_ids()
+        if not game_ids:
+            wx.MessageBox("Select a game first.", "No game selected", wx.OK | wx.ICON_INFORMATION, self)
+            return
+        with wx.FileDialog(self, "Export selected games as PGN", wildcard="PGN files (*.pgn)|*.pgn", style=wx.FD_SAVE | wx.FD_OVERWRITE_PROMPT) as dialog:
+            if dialog.ShowModal() != wx.ID_OK:
+                return
+            try:
+                with open(dialog.GetPath(), "w", encoding="utf-8", newline="\n") as output:
+                    output.write(self.database.get_games_pgn(game_ids))
+            except (OSError, KeyError) as exc:
+                wx.MessageBox(str(exc), "Could not export PGN", wx.OK | wx.ICON_ERROR, self)
+                return
+        self.status.SetLabel("PGN exported.")
+
+    def _compare_selected_games(self, _event):
+        game_ids = self._selected_game_ids()
+        if len(game_ids) < 2:
+            wx.MessageBox("Select at least two games to compare.", "Select games", wx.OK | wx.ICON_INFORMATION, self)
+            return
+        username = self.database.get_setting("lichess.username", "divine-9552") or ""
+        try:
+            report = build_game_comparison_report(self.database, game_ids, username)
+        except (ValueError, KeyError, sqlite3.Error) as exc:
+            wx.MessageBox(str(exc), "Could not compare games", wx.OK | wx.ICON_ERROR, self)
+            return
+        dialog = TextDisplayDialog(self, "Compare selected games", report)
+        dialog.ShowModal()
+        dialog.Destroy()
+
+    def _delete_selected(self, _event):
+        game_ids = self._selected_game_ids()
+        if not game_ids:
+            wx.MessageBox("Select a game first.", "No game selected", wx.OK | wx.ICON_INFORMATION, self)
+            return
+        rows = [self.database.get_delete_details(game_id) for game_id in game_ids]
+        rows = [row for row in rows if row is not None]
+        if not rows:
+            self._refresh_games()
+            wx.MessageBox("The selected games are no longer in the library.", "Games not found", wx.OK | wx.ICON_INFORMATION, self)
+            return
+        sample = "; ".join(
+            f"{row['white'] or 'Unknown'} versus {row['black'] or 'Unknown'} ({row['date'] or 'date unknown'})"
+            for row in rows[:3]
+        )
+        prompt = f"Permanently delete {len(rows)} selected game(s): {sample}"
+        if len(rows) > 3:
+            prompt += "; and others"
+        if wx.MessageBox(prompt + "?", "Delete saved games", wx.YES_NO | wx.NO_DEFAULT | wx.ICON_WARNING, self) != wx.YES:
+            return
+        deleted_count = self.database.delete_games(game_ids)
+        self._refresh_games()
+        self.status.SetLabel(f"Deleted {deleted_count} game(s).")
+
+    def _backup_database(self, _event):
+        with wx.FileDialog(self, "Back up game library", wildcard="SQLite database (*.sqlite3)|*.sqlite3|All files|*.*", style=wx.FD_SAVE | wx.FD_OVERWRITE_PROMPT) as dialog:
+            if dialog.ShowModal() != wx.ID_OK:
+                return
+            try:
+                self.database.backup_to(dialog.GetPath())
+            except (OSError, ValueError) as exc:
+                wx.MessageBox(str(exc), "Backup failed", wx.OK | wx.ICON_ERROR, self)
+                return
+        self.status.SetLabel("Game library backup created.")
+
+    def _maintain_database(self, _event):
+        if self._database_maintenance_in_progress:
+            return
+        self._database_maintenance_in_progress = True
+        self._database_maintenance_item.Enable(False)
+        self.status.SetLabel("Checking game library integrity and optimizing its indexes…")
+
+        def work():
+            try:
+                result = (self.database.maintain(), None)
+            except Exception as exc:
+                log.exception("Game library maintenance failed")
+                result = (None, f"{type(exc).__name__}: {exc}")
+            wx.CallAfter(self._finish_database_maintenance, result)
+
+        threading.Thread(target=work, name="database-maintenance", daemon=True).start()
+
+    def _finish_database_maintenance(self, result):
+        self._database_maintenance_in_progress = False
+        if self._closing or self.IsBeingDeleted():
+            return
+        self._database_maintenance_item.Enable(True)
+        summary, error = result
+        if error:
+            self.status.SetLabel("Game library maintenance failed; the library was not replaced.")
+            self.announce_to_screen_reader(f"Game library maintenance failed: {error}")
+            return
+        message = (f"Game library integrity is {summary['integrity']}. "
+                   f"Indexes optimized for {summary['game_count']} saved games.")
+        self.status.SetLabel(message)
+        self.announce_to_screen_reader(message)
+
+    def _change_database_location(self, _event):
+        if (self._restore_in_progress or self._history_import_in_progress or self._history_stats_in_progress
+                or self._database_maintenance_in_progress
+                or self._browser_import_in_progress or self._pgn_import_in_progress
+                or self._lichess_monitor_stop is not None or self._uia_monitor_stop is not None
+                or getattr(self, "_postgame_review_in_progress", False)):
+            wx.MessageBox("Stop active imports and monitoring before changing the game library location.",
+                          "Library is busy", wx.OK | wx.ICON_INFORMATION, self)
+            return
+        with wx.FileDialog(
+            self, "Choose game library file", defaultDir=str(self.database.path.parent),
+            defaultFile=self.database.path.name,
+            wildcard="SQLite database (*.sqlite3)|*.sqlite3|SQLite files (*.db)|*.db|All files|*.*",
+            style=wx.FD_SAVE,
+        ) as dialog:
+            if dialog.ShowModal() != wx.ID_OK:
+                return
+            target_path = Path(dialog.GetPath()).expanduser().resolve()
+        if target_path == self.database.path.resolve():
+            self.status.SetLabel("The selected file is already the active game library.")
+            return
+        existing_library = target_path.is_file() and target_path.stat().st_size > 0
+        prompt = (
+            f"Open the existing game library at {target_path}? The current library will remain unchanged."
+            if existing_library else
+            f"Copy the current game library to {target_path} and use that copy from now on?"
+        )
+        if wx.MessageBox(prompt, "Change game library location", wx.YES_NO | wx.ICON_QUESTION, self) != wx.YES:
+            return
+        new_database = None
+        try:
+            if existing_library:
+                new_database = GameDatabase(target_path)
+                health = new_database.get_health_summary()
+                if health["integrity"] != "ok":
+                    raise ValueError(f"The selected library failed SQLite integrity validation: {health['integrity']}")
+            else:
+                self.database.backup_to(target_path)
+                new_database = GameDatabase(target_path)
+                health = new_database.get_health_summary()
+            save_database_path(target_path)
+        except (OSError, sqlite3.Error, ValueError, RuntimeError) as exc:
+            if new_database is not None:
+                new_database.close()
+            wx.MessageBox(str(exc), "Could not change game library", wx.OK | wx.ICON_ERROR, self)
+            return
+        previous = self.database
+        self.database = new_database
+        previous.close()
+        self._spectator_analysis_item.Check(_spectator_analysis_enabled(new_database))
+        self._spectator_analysis_item.Enable(bool(new_database.get_setting("engine.path", "")))
+        self._own_game_analysis_item.Check(_own_game_analysis_enabled(new_database))
+        self._own_game_analysis_item.Enable(bool(new_database.get_setting("engine.path", "")))
+        self._refresh_games()
+        self.status.SetLabel(f"Game library is now {target_path}.")
+        self.announce_to_screen_reader(f"Game library changed. {health['game_count']} saved games.")
+
+    def _restore_database(self, _event):
+        with wx.FileDialog(
+            self,
+            "Select game library backup",
+            wildcard="SQLite database (*.sqlite3;*.db)|*.sqlite3;*.db|All files|*.*",
+            style=wx.FD_OPEN | wx.FD_FILE_MUST_EXIST,
+        ) as dialog:
+            if dialog.ShowModal() != wx.ID_OK:
+                return
+            source = dialog.GetPath()
+        answer = wx.MessageBox(
+            "Restoring replaces the current game library, settings, analysis, and coaching history with the selected backup. Continue?",
+            "Replace current game library",
+            wx.YES_NO | wx.NO_DEFAULT | wx.ICON_WARNING,
+            self,
+        )
+        if answer != wx.YES:
+            return
+        self._restore_in_progress = True
+        self.Disable()
+        self.status.SetLabel("Validating and restoring the selected backup…")
+
+        def restore():
+            try:
+                self.database.restore_from(source)
+                result = None
+            except (OSError, ValueError, RuntimeError) as exc:
+                result = str(exc)
+            wx.CallAfter(self._finish_database_restore, result)
+
+        threading.Thread(target=restore, name="database-restore", daemon=True).start()
+
+    def _finish_database_restore(self, error):
+        self._restore_in_progress = False
+        if self._closing or self.IsBeingDeleted():
+            return
+        self.Enable()
+        if error:
+            self.status.SetLabel("Game library restore failed; the existing library was retained.")
+            wx.MessageBox(error, "Restore failed", wx.OK | wx.ICON_ERROR, self)
+            return
+        self.search.SetValue("")
+        self._spectator_analysis_item.Check(_spectator_analysis_enabled(self.database))
+        self._spectator_analysis_item.Enable(bool(self.database.get_setting("engine.path", "")))
+        self._own_game_analysis_item.Check(_own_game_analysis_enabled(self.database))
+        self._own_game_analysis_item.Enable(bool(self.database.get_setting("engine.path", "")))
+        self._refresh_games()
+        self.status.SetLabel("Game library restored from backup.")
+
+    def _show_historical_stats(self, _event):
+        if self._history_stats_in_progress:
+            return
+        username = self.database.get_setting("lichess.username", "divine-9552") or ""
+        if not username:
+            summary = "No player username is configured. Set a Lichess username to build historical statistics."
+            dialog = TextDisplayDialog(self, "Historical statistics", summary)
+            dialog.ShowModal()
+            dialog.Destroy()
+            return
+        self._history_stats_in_progress = True
+        self._history_stats_item.Enable(False)
+        self.status.SetLabel("Building historical statistics from saved games…")
+
+        def build_report():
+            try:
+                summary = self.database.historical_summary(username)
+                pgns, truncated = self.database.get_player_game_pgns(username)
+                clock_summary = summarize_clock_usage(pgns, username, truncated=truncated)
+                if summary is None:
+                    summary = f"No stored games could be matched to {username}. Import games with player names to build historical statistics."
+                summary = f"{summary}\n\n{clock_summary}"
+                result = (summary, None)
+            except Exception as exc:
+                log.exception("Could not build historical statistics")
+                result = (None, str(exc))
+            wx.CallAfter(self._finish_historical_stats, result)
+
+        threading.Thread(target=build_report, name="historical-statistics", daemon=True).start()
+
+    def _finish_historical_stats(self, result):
+        self._history_stats_in_progress = False
+        self._history_stats_item.Enable(True)
+        if self._closing or self.IsBeingDeleted():
+            return
+        summary, error = result
+        if error:
+            self.status.SetLabel("Historical statistics could not be built.")
+            wx.MessageBox(error, "Historical statistics failed", wx.OK | wx.ICON_ERROR, self)
+            return
+        self.status.SetLabel("Historical statistics ready.")
+        dialog = TextDisplayDialog(self, "Historical statistics", summary)
+        dialog.ShowModal()
+        dialog.Destroy()
+
+    def _show_opening_explorer(self, _event):
+        username = self.database.get_setting("lichess.username", "divine-9552") or ""
+        records = self.database.opening_repertoire(username)
+        dialog = OpeningExplorerDialog(self, records, username)
+        dialog.ShowModal()
+        dialog.Destroy()
+
+    def _show_repertoire(self, _event):
+        dialog = OpeningRepertoireDialog(self, self.database)
+        dialog.ShowModal()
+        dialog.Destroy()
+
+    def _set_analysis_thresholds(self, _event):
+        dialog = GameAnalysisSettingsDialog(self, self.database)
+        if dialog.ShowModal() == wx.ID_OK:
+            try:
+                dialog.save()
+            except ValueError as exc:
+                wx.MessageBox(str(exc), "Invalid analysis thresholds", wx.OK | wx.ICON_ERROR, self)
+                dialog.Destroy()
+                return
+            self.status.SetLabel("Game analysis thresholds saved.")
+        dialog.Destroy()
+
+    def _inspect_accessible_window(self, _event):
+        self.status.SetLabel("Finding open application windows…")
+
+        def list_windows():
+            try:
+                result = (list_top_level_windows(), None)
+            except UIAutomationError as exc:
+                result = (None, str(exc))
+            wx.CallAfter(self._choose_accessible_window, result)
+
+        threading.Thread(target=list_windows, name="uia-window-list", daemon=True).start()
+
+    def _import_accessible_game(self, _event):
+        self.status.SetLabel("Finding open application windows for game import…")
+
+        def list_windows():
+            try:
+                result = (list_top_level_windows(), None)
+            except UIAutomationError as exc:
+                result = (None, str(exc))
+            wx.CallAfter(self._choose_accessible_game_window, result)
+
+        threading.Thread(target=list_windows, name="uia-game-import-window-list", daemon=True).start()
+
+    def _choose_accessible_game_window(self, result):
+        if self._closing:
+            return
+        windows, error = result
+        if error:
+            wx.MessageBox(error, "Windows accessibility inspection unavailable", wx.OK | wx.ICON_ERROR, self)
+            return
+        if not windows:
+            wx.MessageBox("Windows did not report any visible application windows.", "No windows", wx.OK | wx.ICON_INFORMATION, self)
+            return
+        dialog = wx.SingleChoiceDialog(
+            self,
+            "Choose a browser or chess application. The import reads its exposed accessible text.",
+            "Import game from accessible window",
+            [window.label for window in windows],
+        )
+        if dialog.ShowModal() != wx.ID_OK:
+            dialog.Destroy()
+            return
+        selected = windows[dialog.GetSelection()]
+        dialog.Destroy()
+        self.status.SetLabel(f"Reading accessible game context from {selected.title or 'selected window'}…")
+
+        def import_game():
+            try:
+                snapshot = snapshot_window(selected.handle, include_text=True)
+                payload = accessible_game_payload(snapshot)
+                if payload["game_id"]:
+                    with LichessClient() as client:
+                        pgn_text = client.export_game(payload["game_id"])
+                    game_url = f"https://lichess.org/{payload['game_id']}"
+                    source = "lichess_accessible_window"
+                elif payload["pgn"]:
+                    pgn_text = payload["pgn"]
+                    game_url = None
+                    source = "accessible_window"
+                else:
+                    pgn_text = accessible_move_list_pgn(snapshot)
+                    if not pgn_text:
+                        raise ChessDataError(
+                            "No Lichess game URL, PGN, or contiguous legal numbered move list was exposed by this window."
+                        )
+                    game_url = None
+                    source = "accessible_move_list"
+                games = parse_pgns(pgn_text)
+                imported_ids = [self.database.import_game(game, source=source, game_url=game_url) for game in games]
+                result = (imported_ids, None)
+            except (UIAutomationError, LichessError, ChessDataError, OSError) as exc:
+                result = (None, str(exc))
+            except Exception as exc:
+                log.exception("Accessible-window game import failed")
+                result = (None, f"Game import failed ({type(exc).__name__}).")
+            wx.CallAfter(self._finish_accessible_game_import, selected.title, result)
+
+        threading.Thread(target=import_game, name="uia-game-import", daemon=True).start()
+
+    def _finish_accessible_game_import(self, title, result):
+        if self._closing:
+            return
+        imported_ids, error = result
+        if error:
+            self.status.SetLabel("Accessible-window game import failed.")
+            wx.MessageBox(error, "Could not import accessible game", wx.OK | wx.ICON_ERROR, self)
+            return
+        self._refresh_games()
+        _play_ui_sound("GenericNotify")
+        self.status.SetLabel(f"Imported {len(imported_ids)} game(s) from accessible content in {title or 'selected window'}.")
+
+    def _choose_accessible_window(self, result):
+        if self._closing:
+            return
+        windows, error = result
+        if error:
+            _play_ui_sound("Error")
+            wx.MessageBox(error, "Windows accessibility inspection unavailable", wx.OK | wx.ICON_ERROR, self)
+            return
+        if not windows:
+            wx.MessageBox("Windows did not report any visible application windows.", "No windows", wx.OK | wx.ICON_INFORMATION, self)
+            return
+        dialog = wx.SingleChoiceDialog(
+            self,
+            "Choose an open window. The snapshot reads accessible names and control types.",
+            "Inspect accessible window",
+            [window.label for window in windows],
+        )
+        if dialog.ShowModal() != wx.ID_OK:
+            dialog.Destroy()
+            return
+        selected = windows[dialog.GetSelection()]
+        dialog.Destroy()
+        include_text = wx.MessageBox(
+            "Read text exposed by document and edit controls too? This may include the page text currently open in the selected application.",
+            "Include exposed document text?",
+            wx.YES_NO | wx.NO_DEFAULT | wx.ICON_QUESTION,
+            self,
+        ) == wx.YES
+        self.status.SetLabel(f"Reading accessible controls in {selected.title or 'the selected window'}…")
+
+        def inspect():
+            try:
+                snapshot = snapshot_window(selected.handle, include_text=include_text)
+                username = self.database.get_setting("lichess.username", "divine-9552") or ""
+                context = inspect_lichess_context(snapshot, username)
+                report = snapshot.text + "\n\n" + context.report
+                result = (report, None)
+            except UIAutomationError as exc:
+                result = (None, str(exc))
+            wx.CallAfter(self._finish_accessibility_inspection, selected.title, result)
+
+        threading.Thread(target=inspect, name="uia-window-inspection", daemon=True).start()
+
+    def _finish_accessibility_inspection(self, title, result):
+        if self._closing:
+            return
+        report, error = result
+        if error:
+            self.status.SetLabel("Accessibility inspection failed.")
+            wx.MessageBox(error, "Could not inspect window", wx.OK | wx.ICON_ERROR, self)
+            return
+        self.status.SetLabel(f"Accessibility snapshot ready for {title or 'selected window'}.")
+        dialog = TextDisplayDialog(self, "Accessible window snapshot", report)
+        dialog.ShowModal()
+        dialog.Destroy()
+
+    def _finish_lichess_import(self, url, result, browser_reference_id=None, browser_reference_kind="analysis"):
+        if browser_reference_id is not None:
+            self._browser_import_in_progress = False
+            self._browser_import_item.Enable(True)
+        if self._closing or self.IsBeingDeleted():
+            return
+        pgn_text, error = result
+        if error:
+            self.status.SetLabel(f"Lichess import failed: {error}")
+            wx.MessageBox(error, "Lichess import failed", wx.OK | wx.ICON_ERROR, self)
+            return
+        try:
+            games = parse_pgns(pgn_text)
+            if browser_reference_id is not None and browser_reference_kind == "analysis" and any(
+                game.headers.get("Result") not in {"1-0", "0-1", "1/2-1/2"} for game in games
+            ):
+                raise ChessDataError("The browser bridge imports completed games only; the PGN has no final result.")
+            for game in games:
+                self.database.import_game(
+                    game,
+                    source=(f"browser_extension_{browser_reference_kind}" if browser_reference_id is not None else "lichess"),
+                    game_url=url,
+                )
+        except (ChessDataError, ValueError, sqlite3.Error) as exc:
+            self.status.SetLabel(f"Lichess PGN was invalid: {exc}")
+            wx.MessageBox(str(exc), "Lichess import failed", wx.OK | wx.ICON_ERROR, self)
+            return
+        if browser_reference_id is not None:
+            try:
+                remove_pending_reference(browser_reference_id)
+            except OSError:
+                log.exception("Imported browser reference could not be removed from the inbox")
+        self._refresh_games()
+        _play_ui_sound("GenericNotify")
+        self.status.SetLabel(f"Imported {len(games)} Lichess game(s).")
+
+    def _open_game(self, event):
+        game_id = self.games.GetItemData(event.GetIndex())
+        row = self.database.get_game(game_id)
+        if row:
+            moves = self.database.get_game_moves(game_id)
+            dialog = GameViewerDialog(self, row, moves, self.database)
+            self._active_game_viewer = dialog
+            try:
+                dialog.ShowModal()
+            finally:
+                self._active_game_viewer = None
+                dialog.Destroy()
+
+    def _on_game_library_shortcut(self, event):
+        key = event.GetKeyCode()
+        held = getattr(self, "_held_dialog_keys", set())
+        if key in held:
+            return
+        held.add(key)
+        if key in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER, ord("O"), ord("o")):
+            index = self.games.GetFirstSelected()
+            if index >= 0:
+                class SelectedGameEvent:
+                    def GetIndex(self):
+                        return index
+                self._open_game(SelectedGameEvent())
+                return
+            self.announce_to_screen_reader("Select a saved game first.")
+            return
+        event.Skip()
+
+    def _ask_ai_about_live_position(self, live, board):
+        dialog = AICoachPromptDialog(
+            self, "Ask about the current verified live position.",
+            self.database.get_setting("ai.prompt_preset", "coach"),
+        )
+        if dialog.ShowModal() != wx.ID_OK:
+            dialog.Destroy()
+            return
+        question, prompt_preset = dialog.get_values()
+        dialog.Destroy()
+        if not question:
+            return
+        self.database.set_setting("ai.prompt_preset", prompt_preset)
+        model = (self.database.get_setting("ai.model", "") or "").strip()
+        if not model:
+            wx.MessageBox("Set an AI model in File → Configure AI coach first.",
+                          "AI coach not configured", wx.OK | wx.ICON_INFORMATION, self)
+            return
+        opening = recognize_position(board.fen())
+        analysis = live.get("spectator_analysis") or {}
+        engine_summary = None
+        if analysis.get("fen") == board.fen():
+            engine_summary = (
+                f"White evaluation {analysis.get('white_eval')}; Black evaluation {analysis.get('black_eval')}; "
+                f"best move {analysis.get('best_move')}; candidate lines {analysis.get('candidate_lines')}"
+            )
+        username = (self.database.get_setting("lichess.username", "divine-9552") or "").strip()
+        try:
+            history = self.database.historical_summary(username) if username else None
+        except sqlite3.Error:
+            log.exception("Could not load live-game coaching history")
+            history = None
+        from .ai_coach import CoachContext
+        color = live.get("player_color")
+        context = CoachContext(
+            fen=board.fen(),
+            player_color="white" if color is True else "black" if color is False else None,
+            pgn=live.get("pgn"),
+            opening=opening.name if opening else None,
+            engine_summary=engine_summary,
+            historical_context=history,
+        )
+        try:
+            temperature_value = (self.database.get_setting("ai.temperature", "") or "").strip()
+            settings = {
+                "model": model,
+                "base_url": self.database.get_setting("ai.endpoint", "") or None,
+                "timeout": int(self.database.get_setting("ai.timeout", "30")),
+                "temperature": float(temperature_value) if temperature_value else None,
+                "max_output_tokens": int(self.database.get_setting("ai.max_output_tokens", "600")),
+                "streaming": self.database.get_setting("ai.streaming", "false").casefold() == "true",
+                "custom_instructions": self.database.get_setting("ai.instructions", "") or "",
+                "prompt_preset": prompt_preset,
+            }
+        except ValueError as exc:
+            wx.MessageBox(f"AI settings are invalid: {exc}", "AI coach settings", wx.OK | wx.ICON_ERROR, self)
+            return
+        ply = int(live.get("move_count", live.get("ply", 0)) or 0)
+        answer_dialog = CoachAnswerDialog(self, "")
+        answer_dialog.set_generating()
+
+        def work():
+            try:
+                api_key = CredentialStore().get("openai_api_key")
+                if not api_key:
+                    raise RuntimeError("Save an API key in File → Configure AI coach first.")
+                from .ai_coach import AICoach
+                coach = AICoach(api_key=api_key, **settings)
+                answer = coach.ask(
+                    question,
+                    context,
+                    on_chunk=lambda chunk: wx.CallAfter(answer_dialog.append_chunk, chunk),
+                )
+                result = (answer, None)
+            except Exception as exc:  # noqa: BLE001 - provider and network exceptions vary.
+                log.error("Live-position AI coaching failed (%s)", type(exc).__name__)
+                result = (None, str(exc))
+            wx.CallAfter(self._finish_live_coaching, question, context, ply, answer_dialog, result)
+
+        threading.Thread(target=work, name="live-ai-coaching-request", daemon=True).start()
+        answer_dialog.ShowModal()
+        answer_dialog.Destroy()
+
+    def _finish_live_coaching(self, question, context, ply, answer_dialog, result):
+        if self._closing or self.IsBeingDeleted():
+            return
+        answer, error = result
+        if error:
+            answer_dialog.finish(f"AI coaching failed: {error}")
+            self.announce_to_screen_reader("AI coaching request failed. The response window contains the error.")
+            return
+        try:
+            self.database.save_coaching_session(None, ply, question, answer, asdict(context))
+        except Exception as exc:
+            log.exception("Could not save live-position coaching session")
+            wx.MessageBox(f"The answer arrived but could not be saved: {exc}", "AI coach",
+                          wx.OK | wx.ICON_WARNING, self)
+        answer_dialog.finish(answer)
+        self.announce_to_screen_reader("AI coaching response is complete. Read the response window and close it when finished.")
+
+    def dispatch_game_action(self, action):
+        viewer = self._active_game_viewer
+        callback = getattr(viewer, action, None) if viewer is not None else None
+        if callable(callback) and not viewer.IsBeingDeleted():
+            callback(None)
+            return True
+        if self._lichess_monitor_stop is None and self._uia_monitor_stop is None:
+            return False
+        use_uia = self._lichess_monitor_stop is None and self._uia_monitor_stop is not None
+        live = (self._uia_live_snapshot or {}) if use_uia else (self._live_game_snapshot or {})
+        board = chess.Board(live["fen"]) if live.get("fen") else None
+        if action == "_ask_coach":
+            if board is not None:
+                self._ask_ai_about_live_position(live, board)
+            else:
+                self.announce_to_screen_reader("The live position is not verified yet; AI coaching is unavailable.")
+            return True
+        if action == "_gesture_announce_position":
+            if board is None:
+                self.announce_to_screen_reader("The live position is not verified yet.")
+            else:
+                style = self.database.get_setting("chess.position_announcement_style", "full")
+                self.announce_to_screen_reader(describe_position(board, style=style))
+            return True
+        if action == "_gesture_announce_game_status":
+            if board is None:
+                self.announce_to_screen_reader("The live game is connecting; its position and status are not verified yet.")
+            else:
+                white = live.get("white") or "Unknown"
+                black = live.get("black") or "Unknown"
+                color = live.get("player_color") or "unknown"
+                side = "White" if board.turn == chess.WHITE else "Black"
+                self.announce_to_screen_reader(
+                    f"Live game status: {white} as White versus {black} as Black; your verified color {color}; "
+                    f"{live.get('status') or live.get('result') or 'in progress'}; {side} to move on move {board.fullmove_number}; "
+                    f"{live.get('move_count', live.get('ply', 0))} verified ply updates received."
+                )
+            return True
+        spectator_source = (
+            self._uia_spectator_mode if use_uia else live.get("feed_mode") in {"public_delayed", "broadcast"}
+        )
+        source = "uia" if use_uia else "lichess"
+        own_analysis_allowed = (live.get("is_account_player") is True
+                                and _own_game_analysis_enabled(self.database))
+        spectator_analysis_allowed = (live.get("is_account_player") is False and spectator_source
+                                      and _spectator_analysis_enabled(self.database))
+        if own_analysis_allowed or spectator_analysis_allowed:
+            analysis = live.get("spectator_analysis", {})
+            if action == "_analyze_position":
+                if board is not None:
+                    self._queue_spectator_analysis(live, source=source, force=True)
+                    label = "Own-game" if own_analysis_allowed else "Spectator"
+                    self.announce_to_screen_reader(f"{label} Stockfish analysis queued for the current verified position.")
+                else:
+                    self.announce_to_screen_reader("The live spectator position is not verified yet.")
+                return True
+            if action == "_gesture_announce_best_move":
+                if analysis.get("fen") == live.get("fen"):
+                    self.announce_to_screen_reader(
+                        f"Best move for the side to move: {analysis['best_move']}. {analysis['best_score']}."
+                    )
+                else:
+                    self.announce_to_screen_reader("Spectator Stockfish analysis is pending for this position.")
+                    self._queue_spectator_analysis(live, source=source, force=True)
+                return True
+            if action == "_gesture_announce_evaluation":
+                if analysis.get("fen") == live.get("fen"):
+                    self.announce_to_screen_reader(
+                        f"White evaluation {analysis['white_eval']}; Black evaluation {analysis['black_eval']}."
+                    )
+                else:
+                    self.announce_to_screen_reader("Spectator Stockfish evaluation is pending for this position.")
+                    self._queue_spectator_analysis(live, source=source, force=True)
+                return True
+            if action == "_gesture_announce_candidates":
+                if analysis.get("fen") == live.get("fen"):
+                    self.announce_to_screen_reader(
+                        f"Stockfish candidate lines: {analysis.get('candidate_lines') or 'unavailable'}."
+                    )
+                else:
+                    self.announce_to_screen_reader("Stockfish candidate lines are pending for this position.")
+                    self._queue_spectator_analysis(live, source=source, force=True)
+                return True
+            if action == "_gesture_announce_opening" and board is not None:
+                match = recognize_position(board.fen())
+                if match:
+                    self.announce_to_screen_reader(
+                        f"Verified opening theory: {match.name}, ECO {match.eco}, matched through {match.matched_ply} plies."
+                    )
+                else:
+                    self.announce_to_screen_reader("No opening matched this position in the bundled database.")
+                return True
+        if action in {
+            "_analyze_position", "_ask_coach", "_gesture_announce_best_move",
+            "_gesture_announce_evaluation", "_gesture_announce_candidates", "_gesture_announce_opening",
+        }:
+            self.announce_to_screen_reader(
+                "Live engine analysis needs a verified position and its matching Stockfish setting enabled in File. "
+                "Spectator analysis and own-game advice have separate switches."
+            )
+            return True
+        return False
+
+
+class ChessBoardPanel(wx.Panel):
+    """Lichess-style chessboard with square names and arrow-key navigation."""
+
+    _GLYPHS: ClassVar[dict[tuple[chess.Color, int], str]] = {
+        (chess.WHITE, chess.KING): "♔", (chess.WHITE, chess.QUEEN): "♕",
+        (chess.WHITE, chess.ROOK): "♖", (chess.WHITE, chess.BISHOP): "♗",
+        (chess.WHITE, chess.KNIGHT): "♘", (chess.WHITE, chess.PAWN): "♙",
+        (chess.BLACK, chess.KING): "♚", (chess.BLACK, chess.QUEEN): "♛",
+        (chess.BLACK, chess.ROOK): "♜", (chess.BLACK, chess.BISHOP): "♝",
+        (chess.BLACK, chess.KNIGHT): "♞", (chess.BLACK, chess.PAWN): "♟",
+    }
+
+    def __init__(self, parent, *, announce=None, square_selected=None, shortcut_pressed=None):
+        super().__init__(parent)
+        self._board = chess.Board()
+        self._flipped = False
+        self._cursor_square = chess.E4
+        self._last_move = None
+        self._announce = announce
+        self._square_selected = square_selected
+        self._shortcut_pressed = shortcut_pressed
+        self._selected_recording_square = None
+        self._position_initialized = False
+        self._engine_hint_move = None
+        self._engine_hint_line = ""
+        self._engine_hint_visible = False
+        self._held_keys = set()
+        self.squares = {}
+        self.SetName("Chessboard")
+        grid = wx.GridSizer(rows=8, cols=8, vgap=1, hgap=1)
+        font = wx.Font(22, wx.FONTFAMILY_DEFAULT, wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_NORMAL)
+        for row in range(8):
+            for column in range(8):
+                square = self._square_at(row, column)
+                button = wx.Button(self, label="", style=wx.BU_EXACTFIT)
+                button.SetName(self._square_name(square))
+                button.SetFont(font)
+                button.SetMinSize((52, 52))
+                button.Bind(wx.EVT_BUTTON, lambda _event, sq=square: self._on_square_button(sq))
+                button.Bind(wx.EVT_KEY_DOWN, self._on_key_down)
+                button.Bind(wx.EVT_KEY_UP, self._on_key_up)
+                self.squares[square] = button
+                grid.Add(button, 1, wx.EXPAND)
+        self.SetSizer(grid)
+        self.SetMinSize((424, 424))
+        self.Bind(wx.EVT_CHAR_HOOK, self._on_key_down)
+        self.Bind(wx.EVT_KEY_UP, self._on_key_up)
+        self.set_position(self._board.fen())
+
+    @staticmethod
+    def _square_name(square):
+        return chess.square_name(square)
+
+    def _square_at(self, row, column):
+        rank = row if self._flipped else 7 - row
+        file_index = 7 - column if self._flipped else column
+        return chess.square(file_index, rank)
+
+    def set_position(self, fen, last_move=None):
+        previous_board = self._board
+        previous_fen = previous_board.fen()
+        self._board = chess.Board(fen)
+        if (self._position_initialized and fen != previous_fen and last_move is not None
+                and last_move in previous_board.legal_moves):
+            _play_chess_move_sound(
+                self._board, last_move, previous_board.is_capture(last_move)
+            )
+        self._position_initialized = True
+        self._last_move = last_move
+        for row in range(8):
+            for column in range(8):
+                square = self._square_at(row, column)
+                button = self.squares[square]
+                piece = self._board.piece_at(square)
+                square_name = chess.square_name(square)
+                if piece:
+                    color = "White" if piece.color == chess.WHITE else "Black"
+                    piece_name = f"{color} {chess.piece_name(piece.piece_type)}"
+                    glyph = self._GLYPHS[(piece.color, piece.piece_type)]
+                    label = f"{glyph}\n{square_name}"
+                else:
+                    piece_name = "empty"
+                    label = f"\n{square_name}"
+                hint_text = self._engine_hint_description(square)
+                accessible_name = f"{square_name}, {piece_name}" + (f". {hint_text}" if hint_text else "")
+                button.SetName(accessible_name)
+                button.SetLabel(label)
+                button.SetToolTip(accessible_name)
+                button.SetBackgroundColour(self._square_background(square))
+                button.SetForegroundColour("#202020")
+        self.Layout()
+
+    def _square_background(self, square):
+        if self._engine_hint_move and square in {
+            self._engine_hint_move.from_square, self._engine_hint_move.to_square
+        }:
+            if self._engine_hint_visible:
+                return "#F7A94A" if square == self._engine_hint_move.from_square else "#E97637"
+        if square == self._cursor_square:
+            return "#F7EC6E"
+        if self._last_move and square in {self._last_move.from_square, self._last_move.to_square}:
+            return "#CDD26A"
+        light_square = (chess.square_file(square) + chess.square_rank(square)) % 2 == 1
+        return "#F0D9B5" if light_square else "#769656"
+
+    def _engine_hint_description(self, square):
+        move = getattr(self, "_engine_hint_move", None)
+        if move is None or square not in {move.from_square, move.to_square}:
+            return ""
+        source, destination = chess.square_name(move.from_square), chess.square_name(move.to_square)
+        role = "arrow starts here" if square == move.from_square else "arrow points here"
+        line = getattr(self, "_engine_hint_line", "")
+        return f"Stockfish arrow {source} to {destination}; {role}. {line}".strip()
+
+    def set_engine_hint(self, move=None, line=""):
+        self._engine_hint_move = move
+        self._engine_hint_line = line
+        self._engine_hint_visible = True
+        self.set_position(self._board.fen(), self._last_move)
+
+    def toggle_engine_hint_flash(self):
+        if self._engine_hint_move is None:
+            return
+        self._engine_hint_visible = not self._engine_hint_visible
+        for square in {self._engine_hint_move.from_square, self._engine_hint_move.to_square}:
+            button = self.squares[square]
+            button.SetBackgroundColour(self._square_background(square))
+            button.Refresh()
+
+    def clear_engine_hint(self):
+        if getattr(self, "_engine_hint_move", None) is None:
+            return
+        self._engine_hint_move = None
+        self._engine_hint_line = ""
+        self._engine_hint_visible = False
+        self.set_position(self._board.fen(), self._last_move)
+
+    def _announce_square(self, square, *, activate=False):
+        square_name = chess.square_name(square)
+        piece = self._board.piece_at(square)
+        if piece:
+            color = "White" if piece.color == chess.WHITE else "Black"
+            description = f"{square_name}: {color} {chess.piece_name(piece.piece_type)}."
+            legal_moves = [move for move in self._board.legal_moves if move.from_square == square]
+            if legal_moves:
+                destinations = [chess.square_name(move.to_square) for move in legal_moves]
+                description += " Legal destinations: " + ", ".join(destinations) + "."
+        else:
+            side = "White" if self._board.turn == chess.WHITE else "Black"
+            description = f"{square_name}: empty. {side} to move."
+        if activate and self._square_selected:
+            self._square_selected(square, description)
+        elif self._announce:
+            self._announce(description)
+
+    def _on_square_button(self, square):
+        self._cursor_square = square
+        self.set_position(self._board.fen(), self._last_move)
+        self._announce_square(square, activate=True)
+
+    def _move_cursor(self, key):
+        file_index = chess.square_file(self._cursor_square)
+        rank = chess.square_rank(self._cursor_square)
+        if key == wx.WXK_LEFT:
+            file_index += 1 if self._flipped else -1
+        elif key == wx.WXK_RIGHT:
+            file_index += -1 if self._flipped else 1
+        elif key == wx.WXK_UP:
+            rank += -1 if self._flipped else 1
+        elif key == wx.WXK_DOWN:
+            rank += 1 if self._flipped else -1
+        if not (0 <= file_index < 8 and 0 <= rank < 8):
+            _play_ui_sound("GenericNotify")
+            if self._announce:
+                self._announce("Edge of board.")
+            return
+        previous = self._cursor_square
+        self._cursor_square = chess.square(file_index, rank)
+        self.squares[previous].SetBackgroundColour(self._square_background(previous))
+        self.squares[previous].Refresh()
+        self.squares[self._cursor_square].SetBackgroundColour(self._square_background(self._cursor_square))
+        self.squares[self._cursor_square].Refresh()
+        self.squares[self._cursor_square].SetFocus()
+        # Some wx/MSAA combinations announce a button's accessible name only
+        # inconsistently on focus changes. Speak the square contents directly
+        # so board navigation is reliable with NVDA.
+        self._announce_square(self._cursor_square)
+
+    def _on_key_down(self, event):
+        key = event.GetKeyCode()
+        if key in self._held_keys:
+            return
+        self._held_keys.add(key)
+        # Let modified cursor keys reach replay actions such as switching PGN
+        # branches before the board consumes the arrow for square navigation.
+        if (key in (wx.WXK_LEFT, wx.WXK_RIGHT, wx.WXK_UP, wx.WXK_DOWN)
+                and (event.ShiftDown() or event.ControlDown() or event.AltDown())
+                and self._shortcut_pressed and self._shortcut_pressed(event)):
+            return
+        if key in (wx.WXK_LEFT, wx.WXK_RIGHT, wx.WXK_UP, wx.WXK_DOWN):
+            self._move_cursor(key)
+            return
+        if key in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER, wx.WXK_SPACE):
+            self._on_square_button(self._cursor_square)
+            return
+        if self._shortcut_pressed and self._shortcut_pressed(event):
+            return
+        event.Skip()
+
+    def _on_key_up(self, event):
+        self._held_keys.discard(event.GetKeyCode())
+        event.Skip()
+
+    def flip(self):
+        self._flipped = not self._flipped
+        self.set_position(self._board.fen(), self._last_move)
+        self.squares[self._cursor_square].SetFocus()
+
+
+class GameViewerDialog(AccessibleDialog):
+    """Move-by-move replay with a visual and screen-reader chessboard."""
+
+    def __init__(self, parent, game, moves, database):
+        white, black = game.get("white") or "Unknown", game.get("black") or "Unknown"
+        super().__init__(parent, title=f"Game: {white} versus {black}", size=(1060, 820))
+        self._game = game
+        self._closing = False
+        try:
+            self._pgn_root = chess.pgn.read_game(StringIO(game.get("pgn") or ""))
+        except (ValueError, UnicodeError):
+            self._pgn_root = None
+        if self._pgn_root is None:
+            self._pgn_root = chess.pgn.Game()
+            initial_board = chess.Board(game["initial_fen"])
+            if initial_board.fen() != chess.STARTING_FEN:
+                self._pgn_root.setup(initial_board)
+            for header, key in (("White", "white"), ("Black", "black"), ("Result", "result"),
+                                ("Date", "date"), ("Opening", "opening"), ("ECO", "eco")):
+                value = game.get(key)
+                if value:
+                    self._pgn_root.headers[header] = str(value)
+            fallback_board = self._pgn_root.board()
+            node = self._pgn_root
+            for item in moves:
+                try:
+                    move = fallback_board.parse_san(item["san"])
+                except (ValueError, KeyError):
+                    break
+                node = node.add_variation(move)
+                fallback_board.push(move)
+        self._active_line_nodes = []
+        self._current_node = self._pgn_root
+        # These are consumed by the board's announce-evaluation and best-move
+        # shortcuts before (or without) an analysis having run.
+        self._last_analysis = None
+        self._last_candidates = []
+        self._analysis_on_mainline = False
+        self._auto_analysis_started = False
+        self._live_analysis_cancel = None
+        self._live_analysis_handle = None
+        self._moves = []
+        self._positions = []
+        if not self._pgn_root.variations and moves:
+            # Some imported games have a valid PGN header but no move text;
+            # reconstruct its main line from the normalized database index.
+            replay = self._pgn_root.board()
+            node = self._pgn_root
+            for item in moves:
+                try:
+                    move = replay.parse_san(item["san"])
+                except (ValueError, KeyError):
+                    break
+                node = node.add_variation(move)
+                replay.push(move)
+        self._original_mainline_nodes = [self._pgn_root, *self._pgn_root.mainline()]
+        self._set_active_line(self._original_mainline_nodes[-1])
+        self.database = database
+        self._variation_from_square = None
+        panel = wx.Panel(self)
+        root = wx.BoxSizer(wx.VERTICAL)
+        metadata = f"{white} versus {black}. {game.get('result', '*')}. {game.get('date') or 'Date unknown'}. {game.get('opening') or 'Opening unknown'}."
+        root.Add(wx.StaticText(panel, label=metadata), 0, wx.ALL | wx.EXPAND, 8)
+        body = wx.BoxSizer(wx.HORIZONTAL)
+        self.move_list = wx.ListBox(panel, choices=self._move_labels(), style=wx.LB_SINGLE)
+        self.move_list.SetName("Game positions and moves")
+        self.move_list.Bind(wx.EVT_LISTBOX, self._select_position)
+        body.Add(self.move_list, 1, wx.ALL | wx.EXPAND, 8)
+        details = wx.BoxSizer(wx.VERTICAL)
+        self.board = ChessBoardPanel(
+            panel, announce=self._speak_gesture_text, square_selected=self._select_variation_square,
+            shortcut_pressed=self._dispatch_board_shortcut,
+        )
+        self.board.SetName("Chessboard. Enter a piece square, then Enter its destination to add a PGN variation.")
+        details.Add(self.board, 3, wx.ALL | wx.EXPAND, 8)
+        self.position = wx.TextCtrl(panel, style=wx.TE_MULTILINE | wx.TE_READONLY | wx.TE_WORDWRAP)
+        self.position.SetName("Spoken chess position")
+        details.Add(self.position, 1, wx.ALL | wx.EXPAND, 8)
+        body.Add(details, 3, wx.ALL | wx.EXPAND, 4)
+        root.Add(body, 1, wx.EXPAND)
+        self.live_analysis_output = wx.TextCtrl(
+            panel, style=wx.TE_MULTILINE | wx.TE_READONLY | wx.TE_WORDWRAP
+        )
+        self.live_analysis_output.SetName("Read-only Stockfish analysis results and live updates")
+        self.live_analysis_output.SetMinSize((-1, 100))
+        root.Add(self.live_analysis_output, 0, wx.EXPAND | wx.LEFT | wx.RIGHT, 8)
+        controls = wx.WrapSizer(wx.HORIZONTAL)
+        self.analyze_button = wx.Button(panel, label="Analyze position")
+        self.analyze_button.SetName("Analyze selected chess position")
+        self.analyze_button.Bind(wx.EVT_BUTTON, self._analyze_position)
+        controls.Add(self.analyze_button, 0, wx.ALL, 4)
+        self.live_interval = wx.Choice(panel, choices=["0.5 seconds", "1 second", "2 seconds"])
+        self.live_interval.SetName("Live Stockfish update interval")
+        interval_values = (0.5, 1.0, 2.0)
+        try:
+            saved_interval = float(database.get_setting("engine.live_update_interval", "1.0"))
+        except ValueError:
+            saved_interval = 1.0
+        selected_interval = min(range(len(interval_values)), key=lambda i: abs(interval_values[i] - saved_interval))
+        self.live_interval.SetSelection(selected_interval)
+        self.live_interval.Bind(wx.EVT_CHOICE, self._save_live_interval)
+        controls.Add(self.live_interval, 0, wx.ALL | wx.ALIGN_CENTER_VERTICAL, 4)
+        self.live_analysis_button = wx.Button(panel, label="Start live analysis")
+        self.live_analysis_button.SetName("Start Stockfish live analysis of selected local position")
+        self.live_analysis_button.SetToolTip("Runs Stockfish on this saved position only. It does not connect to or interact with an online game.")
+        self.live_analysis_button.Bind(wx.EVT_BUTTON, self._start_live_analysis)
+        controls.Add(self.live_analysis_button, 0, wx.ALL, 4)
+        self.stop_live_analysis_button = wx.Button(panel, label="Stop live analysis")
+        self.stop_live_analysis_button.SetName("Stop Stockfish live analysis")
+        self.stop_live_analysis_button.Disable()
+        self.stop_live_analysis_button.Bind(wx.EVT_BUTTON, self._stop_live_analysis)
+        controls.Add(self.stop_live_analysis_button, 0, wx.ALL, 4)
+        self.coach_button = wx.Button(panel, label="Ask AI coach…")
+        self.coach_button.SetName("Ask AI coach about selected position")
+        self.coach_button.Bind(wx.EVT_BUTTON, self._ask_coach)
+        controls.Add(self.coach_button, 0, wx.ALL, 4)
+        self.whole_game_button = wx.Button(panel, label="Analyze whole game")
+        self.whole_game_button.SetName("Analyze every position in the saved game")
+        self.whole_game_button.Bind(wx.EVT_BUTTON, self._analyze_whole_game)
+        controls.Add(self.whole_game_button, 0, wx.ALL, 4)
+        self.game_review_button = wx.Button(panel, label="Whole-game review")
+        self.game_review_button.SetName("Read the saved whole-game engine review")
+        self.game_review_button.Bind(wx.EVT_BUTTON, self._show_game_review)
+        controls.Add(self.game_review_button, 0, wx.ALL, 4)
+        self.variation_browser_button = wx.Button(panel, label="Browse PGN variations")
+        self.variation_browser_button.SetName("Browse alternate PGN move variations")
+        self.variation_browser_button.Bind(wx.EVT_BUTTON, self._browse_pgn_variations)
+        controls.Add(self.variation_browser_button, 0, wx.ALL, 4)
+        shortcuts_button = wx.Button(panel, label="Keyboard shortcuts…")
+        shortcuts_button.SetName("View and configure shared chessboard shortcuts")
+        shortcuts_button.Bind(wx.EVT_BUTTON, lambda _event: _show_board_shortcuts(
+            self, self.database, self._speak_gesture_text
+        ))
+        controls.Add(shortcuts_button, 0, wx.ALL, 4)
+        mainline_button = wx.Button(panel, label="Return to original main line")
+        mainline_button.SetName("Switch the chessboard replay back to the original PGN main line")
+        mainline_button.Bind(wx.EVT_BUTTON, self._show_original_mainline)
+        controls.Add(mainline_button, 0, wx.ALL, 4)
+        self.repertoire_button = wx.Button(panel, label="Save opening line…")
+        self.repertoire_button.SetName("Save moves through selected position to my repertoire")
+        self.repertoire_button.Bind(wx.EVT_BUTTON, self._save_repertoire_line)
+        controls.Add(self.repertoire_button, 0, wx.ALL, 4)
+        self.legal_moves_button = wx.Button(panel, label="List legal moves")
+        self.legal_moves_button.SetName("Read legal moves for the selected game position")
+        self.legal_moves_button.Bind(wx.EVT_BUTTON, self._show_legal_moves)
+        controls.Add(self.legal_moves_button, 0, wx.ALL, 4)
+        self.cancel_review_button = wx.Button(panel, label="Cancel game analysis")
+        self.cancel_review_button.Disable()
+        self.cancel_review_button.Bind(wx.EVT_BUTTON, self._cancel_whole_game_analysis)
+        controls.Add(self.cancel_review_button, 0, wx.ALL, 4)
+        history_button = wx.Button(panel, label="Coaching history")
+        history_button.Bind(wx.EVT_BUTTON, self._show_coaching_history)
+        controls.Add(history_button, 0, wx.ALL, 4)
+        analysis_button = wx.Button(panel, label="Saved engine results")
+        analysis_button.Bind(wx.EVT_BUTTON, self._show_saved_analysis)
+        controls.Add(analysis_button, 0, wx.ALL, 4)
+        for label, target in (("First", 0), ("Previous", -1), ("Next", 1), ("Last", len(self._positions) - 1)):
+            button = wx.Button(panel, label=label)
+            button.Bind(wx.EVT_BUTTON, lambda _event, value=target: self._go(value))
+            controls.Add(button, 0, wx.ALL, 4)
+        close_button = wx.Button(panel, wx.ID_OK, "Close")
+        close_button.Bind(wx.EVT_BUTTON, self._close_dialog)
+        controls.Add(close_button, 0, wx.ALL, 4)
+        root.Add(controls, 0, wx.EXPAND | wx.ALL, 6)
+        panel.SetSizer(root)
+        self.move_list.SetSelection(0)
+        self._announce_position(0)
+        self.board.squares[self.board._cursor_square].SetFocus()
+        self.Bind(wx.EVT_CLOSE, self._mark_closing)
+        self.Bind(wx.EVT_CHAR_HOOK, self._on_board_shortcut)
+        wx.CallAfter(self._auto_analyze_loaded_game)
+
+    def _auto_analyze_loaded_game(self):
+        if self._closing or self._auto_analysis_started:
+            return
+        self._auto_analysis_started = True
+        reviews = self.database.get_game_review(self._game["id"])
+        if reviews:
+            self._display_game_review(reviews)
+            self._speak_gesture_text("Loaded the saved Stockfish game analysis.")
+            return
+        if not self.database.get_setting("engine.path", ""):
+            message = "Automatic game analysis is ready, but Stockfish is not configured. Set the engine in the File menu."
+            self.live_analysis_output.ChangeValue(message)
+            self._speak_gesture_text(message)
+            return
+        self._speak_gesture_text("Game loaded. Starting automatic Stockfish review.")
+        self._analyze_whole_game(None)
+
+    def _set_active_line(self, end_node):
+        path = []
+        node = end_node
+        while node.parent is not None:
+            path.append(node)
+            node = node.parent
+        path.reverse()
+        self._active_line_nodes = [self._pgn_root, *path]
+        self._current_node = end_node
+        board = self._pgn_root.board()
+        self._positions = [board.fen()]
+        self._moves = []
+        for child in path:
+            san = board.san(child.move)
+            board.push(child.move)
+            self._moves.append({"san": san, "fen": board.fen()})
+            self._positions.append(board.fen())
+
+    def _position_is_original_mainline(self, ply):
+        return (0 <= ply < len(self._original_mainline_nodes)
+                and ply < len(self._active_line_nodes)
+                and self._active_line_nodes[ply] is self._original_mainline_nodes[ply])
+
+    def _select_variation_square(self, square, description):
+        board = self.board._board
+        piece = board.piece_at(square)
+        if self._variation_from_square is None:
+            if piece is None or piece.color != board.turn:
+                self._speak_gesture_text(description + " Choose a piece belonging to the side to move.")
+                return
+            self._variation_from_square = square
+            self._speak_gesture_text(description + " Selected. Choose a destination and press Enter.")
+            return
+        moves = [move for move in board.legal_moves
+                 if move.from_square == self._variation_from_square and move.to_square == square]
+        if not moves:
+            if piece is not None and piece.color == board.turn:
+                self._variation_from_square = square
+                self._speak_gesture_text(description + " Selected as the new source square.")
+            else:
+                self._variation_from_square = None
+                self._speak_gesture_text(description + " That is not a legal destination. Selection cleared.")
+            return
+        move = next((candidate for candidate in moves if candidate.promotion == chess.QUEEN), moves[0])
+        san = board.san(move)
+        parent = self._current_node
+        child = next((candidate for candidate in parent.variations if candidate.move == move), None)
+        added = child is None
+        if added:
+            child = parent.add_variation(move)
+        self._variation_from_square = None
+        self._set_active_line(child)
+        self.move_list.Set(self._move_labels())
+        target_ply = len(self._moves)
+        self.move_list.SetSelection(target_ply)
+        self._announce_position(target_ply)
+        self.board._cursor_square = move.to_square
+        self.board.set_position(self._positions[target_ply], move)
+        self.board.squares[move.to_square].SetFocus()
+        if added:
+            try:
+                pgn_text = self._pgn_root.accept(
+                    chess.pgn.StringExporter(headers=True, variations=True, comments=True)
+                )
+                parsed = parse_pgn(pgn_text)
+                self.database.update_game_pgn(self._game["id"], parsed.pgn)
+                self._game["pgn"] = parsed.pgn
+            except (ChessDataError, ValueError, KeyError, sqlite3.Error) as exc:
+                log.exception("Could not save an exploratory PGN variation")
+                self._speak_gesture_text(
+                    f"{_spoken_move(self.database, san)} was added in this review, but could not be saved: {exc}"
+                )
+                return
+            self._speak_gesture_text(
+                f"Added {_spoken_move(self.database, san)} as a PGN variation. The original game line is preserved."
+            )
+        else:
+            self._speak_gesture_text(f"Following saved variation {_spoken_move(self.database, san)}.")
+
+    def _switch_variation_branch(self, direction):
+        """Cycle a PGN branch at or immediately before the selected position."""
+        ply = self.move_list.GetSelection()
+        if ply < 0:
+            ply = 0
+        branch_parent = self._active_line_nodes[ply]
+        branches = list(branch_parent.variations)
+        current_branch = self._active_line_nodes[ply + 1] if ply + 1 < len(self._active_line_nodes) else None
+        target_ply = ply + 1
+        if len(branches) < 2 and ply > 0:
+            branch_parent = self._active_line_nodes[ply].parent
+            branches = list(branch_parent.variations) if branch_parent is not None else []
+            current_branch = self._active_line_nodes[ply]
+            target_ply = ply
+        if len(branches) < 2 or current_branch not in branches:
+            self._speak_gesture_text("There are no alternate PGN branches at this position.")
+            return
+        branch_index = branches.index(current_branch)
+        selected = branches[(branch_index + direction) % len(branches)]
+        end_node = selected
+        while end_node.variations:
+            end_node = end_node.variations[0]
+        self._variation_from_square = None
+        self._set_active_line(end_node)
+        self.move_list.Set(self._move_labels())
+        target_ply = min(target_ply, len(self._positions) - 1)
+        self.move_list.SetSelection(target_ply)
+        self._announce_position(target_ply)
+        self.board.squares[self.board._cursor_square].SetFocus()
+        last_move = _spoken_move(self.database, self._moves[target_ply - 1]["san"]) if target_ply else "Starting position"
+        self._speak_gesture_text(
+            f"Switched to PGN branch {branch_index + 1} of {len(branches)}. "
+            f"Position {target_ply}. {last_move}."
+        )
+
+    def _show_original_mainline(self, _event=None):
+        self._variation_from_square = None
+        self._set_active_line(self._original_mainline_nodes[-1])
+        self.move_list.Set(self._move_labels())
+        self.move_list.SetSelection(0)
+        self._announce_position(0)
+        self.board.squares[self.board._cursor_square].SetFocus()
+        self._speak_gesture_text("Returned to the original PGN main line.")
+
+
+    def _mark_closing(self, event):
+        self._closing = True
+        self._request_live_analysis_stop()
+        if getattr(self, "_game_analysis_cancel", None) is not None:
+            self._game_analysis_cancel.set()
+        event.Skip()
+
+    def _close_dialog(self, _event):
+        self._closing = True
+        self._request_live_analysis_stop()
+        if getattr(self, "_game_analysis_cancel", None) is not None:
+            self._game_analysis_cancel.set()
+        self.EndModal(wx.ID_OK)
+
+    def _selected_live_interval(self):
+        return (0.5, 1.0, 2.0)[max(0, self.live_interval.GetSelection())]
+
+    def _save_live_interval(self, _event):
+        self.database.set_setting("engine.live_update_interval", str(self._selected_live_interval()))
+
+    def _start_live_analysis(self, _event):
+        if self._live_analysis_cancel is not None:
+            return
+        if not self.analyze_button.IsEnabled() or not self.whole_game_button.IsEnabled():
+            wx.MessageBox("Wait for the current Stockfish analysis to finish first.",
+                          "Stockfish is busy", wx.OK | wx.ICON_INFORMATION, self)
+            return
+        engine_path = self.database.get_setting("engine.path")
+        if not engine_path:
+            wx.MessageBox("Set the Stockfish executable from the File menu first.",
+                          "Stockfish not configured", wx.OK | wx.ICON_INFORMATION, self)
+            return
+        try:
+            multipv = int(self.database.get_setting("engine.multipv", "3"))
+            threads = int(self.database.get_setting("engine.threads", "1"))
+            hash_mb = int(self.database.get_setting("engine.hash_mb", "128"))
+            interval = self._selected_live_interval()
+        except ValueError as exc:
+            wx.MessageBox(str(exc), "Invalid engine settings", wx.OK | wx.ICON_ERROR, self)
+            return
+        ply = max(0, self.move_list.GetSelection())
+        fen = self._positions[ply]
+        perspective = self._player_color()
+        cancel = threading.Event()
+        self._live_analysis_cancel = cancel
+        self._live_analysis_handle = None
+        self.analyze_button.Disable()
+        self.whole_game_button.Disable()
+        self.live_analysis_button.Disable()
+        self.stop_live_analysis_button.Enable()
+        self.live_analysis_output.ChangeValue(
+            f"Starting live Stockfish analysis for the selected local position (ply {ply}). Updates every {interval:g} seconds."
+        )
+
+        def work():
+            try:
+                with Stockfish(engine_path, threads=threads, hash_mb=hash_mb) as engine:
+                    candidates = engine.analyse_live(
+                        fen,
+                        multipv=multipv,
+                        perspective=chess.WHITE if perspective is None else perspective,
+                        cancel=cancel,
+                        update_interval=interval,
+                        progress=lambda values: wx.CallAfter(self._update_live_analysis, values, ply, perspective is None),
+                        on_started=lambda handle: wx.CallAfter(self._set_live_analysis_handle, handle),
+                    )
+                result = (candidates, None)
+            except Exception as exc:
+                log.exception("Live Stockfish analysis failed")
+                result = (None, str(exc))
+            wx.CallAfter(self._finish_live_analysis, result, cancel.is_set())
+
+        threading.Thread(target=work, name="stockfish-live-analysis", daemon=True).start()
+
+    def _set_live_analysis_handle(self, handle):
+        if self._closing or self._live_analysis_cancel is None or self._live_analysis_cancel.is_set():
+            handle.stop()
+        else:
+            self._live_analysis_handle = handle
+
+    def _update_live_analysis(self, candidates, ply, perspective_unconfirmed):
+        if self._closing:
+            return
+        lines = [f"Live Stockfish analysis for selected ply {ply}."]
+        if perspective_unconfirmed:
+            lines.append("Your color is not confirmed; scores use White's perspective.")
+        for rank, candidate in enumerate(candidates, 1):
+            lines.append(
+                f"Candidate {rank}: {_spoken_move(self.database, candidate.san)}. {candidate.score}. "
+                f"Line: {_spoken_line(self.database, candidate.pv) or 'No continuation supplied.'}"
+            )
+        self.live_analysis_output.ChangeValue("\n".join(lines))
+
+    def _request_live_analysis_stop(self):
+        if self._live_analysis_cancel is not None:
+            self._live_analysis_cancel.set()
+        if self._live_analysis_handle is not None:
+            self._live_analysis_handle.stop()
+
+    def _stop_live_analysis(self, _event=None):
+        if self._live_analysis_cancel is None:
+            return
+        self._request_live_analysis_stop()
+        self.stop_live_analysis_button.Disable()
+        self.live_analysis_output.AppendText("\nStopping live analysis…")
+
+    def _finish_live_analysis(self, result, was_cancelled):
+        if self._closing:
+            return
+        candidates, error = result
+        self._live_analysis_cancel = None
+        self._live_analysis_handle = None
+        self.analyze_button.Enable()
+        self.whole_game_button.Enable()
+        self.live_analysis_button.Enable()
+        self.stop_live_analysis_button.Disable()
+        if error:
+            self.live_analysis_output.AppendText(f"\nLive analysis failed: {error}")
+            return
+        if was_cancelled:
+            self.live_analysis_output.AppendText("\nLive analysis stopped.")
+        elif not candidates:
+            self.live_analysis_output.AppendText("\nThe engine returned no legal candidates.")
+
+    def _save_repertoire_line(self, _event):
+        ply = max(0, self.move_list.GetSelection())
+        if ply == 0:
+            wx.MessageBox("Move to a position after at least one move, then save the opening line.",
+                          "Opening line is empty", wx.OK | wx.ICON_INFORMATION, self)
+            return
+        username_color = self._player_color()
+        default_color = "white" if username_color is True else ("black" if username_color is False else None)
+        dialog = SaveRepertoireLineDialog(self, self._game, default_color)
+        if dialog.ShowModal() != wx.ID_OK:
+            dialog.Destroy()
+            return
+        values = dialog.get_values()
+        dialog.Destroy()
+
+        try:
+            entry_id = self.database.save_repertoire_line(
+                values["name"], values["color"], [move["san"] for move in self._moves[:ply]],
+                eco=values["eco"], source_game_id=self._game["id"],
+            )
+        except ValueError as exc:
+            wx.MessageBox(str(exc), "Could not save opening line", wx.OK | wx.ICON_ERROR, self)
+            return
+        wx.MessageBox(f"Saved repertoire line {values['name']} (ID {entry_id}).", "Opening line saved",
+                      wx.OK | wx.ICON_INFORMATION, self)
+
+    def _analyze_position(self, _event):
+        if self._live_analysis_cancel is not None or not self.whole_game_button.IsEnabled():
+            return
+        engine_path = self.database.get_setting("engine.path")
+        if not engine_path:
+            wx.MessageBox("Set the Stockfish executable from the File menu first.", "Stockfish not configured", wx.OK | wx.ICON_INFORMATION, self)
+            return
+        index = self.move_list.GetSelection()
+        fen = self._positions[max(0, index)]
+        try:
+            limit_mode = self.database.get_setting("engine.limit_mode", "depth")
+            if limit_mode not in {"depth", "time"}:
+                raise ValueError("Position analysis limit mode must be depth or time.")
+            depth = int(self.database.get_setting("engine.depth", "16")) if limit_mode == "depth" else None
+            time_limit = float(self.database.get_setting("engine.time_limit", "2.0")) if limit_mode == "time" else None
+            multipv = int(self.database.get_setting("engine.multipv", "3"))
+            threads = int(self.database.get_setting("engine.threads", "1"))
+            hash_mb = int(self.database.get_setting("engine.hash_mb", "128"))
+            perspective = self._player_color()
+        except ValueError as exc:
+            wx.MessageBox(str(exc), "Invalid engine settings", wx.OK | wx.ICON_ERROR, self)
+            return
+        self.analyze_button.Disable()
+        self.whole_game_button.Disable()
+        self.live_analysis_button.Disable()
+        self.SetTitle("Analyzing position…")
+        self._analysis_perspective = perspective
+        self._analysis_fen = fen
+        self._analysis_ply = index
+        self._analysis_on_mainline = self._position_is_original_mainline(index)
+        self._analysis_depth = depth
+        self._analysis_time_limit = time_limit
+
+        def work():
+            try:
+                with Stockfish(engine_path,
+                    threads=threads, hash_mb=hash_mb) as engine:
+                    candidates = engine.analyse(
+                        fen, depth=depth, multipv=multipv,
+                        perspective=chess.WHITE if perspective is None else perspective,
+                        time_limit=time_limit,
+                    )
+                result = (candidates, None)
+            except Exception as exc:
+                log.exception("Stockfish analysis failed")
+                result = (None, str(exc))
+            wx.CallAfter(self._finish_analysis, result, fen, index)
+
+        threading.Thread(target=work, name="stockfish-analysis", daemon=True).start()
+
+    def _player_color(self):
+        username = self.database.get_setting("lichess.username", "divine-9552")
+        if username:
+            if (self._game_player("white") or "").casefold() == username.casefold():
+                return True
+            if (self._game_player("black") or "").casefold() == username.casefold():
+                return False
+        return None
+
+    def _game_player(self, color):
+        return self._game.get(color)
+
+    def _finish_analysis(self, result, fen, ply):
+        if self._closing:
+            return
+        self.analyze_button.Enable()
+        self.whole_game_button.Enable()
+        self.live_analysis_button.Enable()
+        self.SetTitle(f"Game: {self._game.get('white') or 'Unknown'} versus {self._game.get('black') or 'Unknown'}")
+        candidates, error = result
+        if error:
+            if getattr(self, "_play_best_after_analysis", None) == (fen, ply):
+                self._play_best_after_analysis = None
+            self.live_analysis_output.ChangeValue(f"Stockfish analysis failed: {error}")
+            self._speak_gesture_text(f"Stockfish analysis failed: {error}")
+            return
+        try:
+            actual_depth = candidates[0].depth if candidates and candidates[0].depth else self._analysis_depth
+            if actual_depth is not None and self._analysis_on_mainline:
+                self.database.save_analysis(self._game["id"], ply, actual_depth, candidates)
+        except Exception:
+            log.exception("Could not save Stockfish analysis")
+        self._last_candidates = candidates
+        perspective = self._analysis_perspective
+        color = "White" if perspective is not False else "Black"
+        if perspective is None:
+            lines = ["Your color was not confirmed. Evaluation is from White's perspective."]
+        else:
+            lines = [f"Evaluation from your color, {color}."]
+        if self._analysis_depth is not None:
+            lines.append(f"Search completed at depth {self._analysis_depth}.")
+        else:
+            lines.append(f"Search used a {self._analysis_time_limit:g} second time limit.")
+        if not candidates:
+            lines.append("The engine returned no legal candidate moves.")
+        for index, candidate in enumerate(candidates, 1):
+            lines.append(f"Candidate {index}: {_spoken_move(self.database, candidate.san)}. {candidate.score}. "
+                         f"Depth {candidate.depth or 'unknown'}. Line: "
+                         f"{_spoken_line(self.database, candidate.pv) or 'No continuation supplied.'}")
+        self._last_analysis = (fen, "\n".join(lines))
+        # Keep analysis in the replay window's read-only text area. A modal
+        # message box interrupts board navigation and is awkward to review
+        # with a screen reader. Focus the output for immediate keyboard access
+        # and send a concise completion message through NVDA.
+        self.live_analysis_output.SetValue("\n".join(lines))
+        self.live_analysis_output.SetInsertionPoint(0)
+        self.live_analysis_output.SetFocus()
+        summary = "Stockfish analysis complete. "
+        if candidates:
+            summary += f"Best candidate: {_spoken_move(self.database, candidates[0].san)}, {candidates[0].score}. "
+        summary += "Full candidate lines are in the read-only analysis results field."
+        self._speak_gesture_text(summary)
+        pending_play = getattr(self, "_play_best_after_analysis", None)
+        self._play_best_after_analysis = None
+        selected_ply = max(0, self.move_list.GetSelection())
+        if pending_play == (fen, ply) and candidates and self._positions[selected_ply] == fen:
+            self._apply_engine_move_as_variation(candidates[0].san)
+
+    def _analyze_whole_game(self, _event):
+        if self._live_analysis_cancel is not None or not self.analyze_button.IsEnabled():
+            return
+        engine_path = self.database.get_setting("engine.path")
+        if not engine_path:
+            message = "Set the Stockfish executable from the File menu before analyzing this game."
+            self.live_analysis_output.ChangeValue(message)
+            self._speak_gesture_text(message)
+            return
+        try:
+            depth = int(self.database.get_setting("engine.game_depth", "14"))
+            threads = int(self.database.get_setting("engine.threads", "1"))
+            hash_mb = int(self.database.get_setting("engine.hash_mb", "128"))
+            inaccuracy_cp = int(self.database.get_setting("analysis.inaccuracy_cp", "50"))
+            mistake_cp = int(self.database.get_setting("analysis.mistake_cp", "100"))
+            blunder_cp = int(self.database.get_setting("analysis.blunder_cp", "300"))
+            if not 1 <= depth <= 99:
+                raise ValueError("Whole-game analysis depth must be between 1 and 99.")
+            if not 0 <= inaccuracy_cp < mistake_cp < blunder_cp:
+                raise ValueError("Thresholds must satisfy 0 <= inaccuracy < mistake < blunder.")
+        except ValueError as exc:
+            self.live_analysis_output.ChangeValue(f"Invalid whole-game analysis settings: {exc}")
+            self._speak_gesture_text(f"Invalid whole-game analysis settings: {exc}")
+            return
+
+        cancel = threading.Event()
+        self._game_analysis_cancel = cancel
+        self.whole_game_button.Disable()
+        self.analyze_button.Disable()
+        self.live_analysis_button.Disable()
+        self.cancel_review_button.Enable()
+        self.SetTitle("Analyzing whole game…")
+        moves = list(self._moves)
+
+        def work():
+            try:
+                with Stockfish(engine_path, threads=threads, hash_mb=hash_mb) as engine:
+                    reviews = analyze_game(
+                        engine,
+                        self._game["initial_fen"],
+                        moves,
+                        depth=depth,
+                        inaccuracy_cp=inaccuracy_cp,
+                        mistake_cp=mistake_cp,
+                        blunder_cp=blunder_cp,
+                        cancel=cancel,
+                        progress=lambda done, total: wx.CallAfter(self._update_game_review_progress, done, total),
+                    )
+                self.database.save_game_review(self._game["id"], depth, reviews)
+                result = ([asdict(review) for review in reviews], None)
+            except AnalysisCancelled:
+                result = (None, "cancelled")
+            except Exception as exc:  # noqa: BLE001 - UCI provider errors vary by engine and platform.
+                log.exception("Whole-game analysis failed")
+                result = (None, str(exc))
+            wx.CallAfter(self._finish_whole_game_analysis, result, depth)
+
+        threading.Thread(target=work, name="stockfish-game-analysis", daemon=True).start()
+
+    def _update_game_review_progress(self, done, total):
+        if not self._closing:
+            self.SetTitle(f"Analyzing game positions: {done} of {total}")
+
+    def _cancel_whole_game_analysis(self, _event):
+        if getattr(self, "_game_analysis_cancel", None):
+            self._game_analysis_cancel.set()
+            self.cancel_review_button.Disable()
+            self.SetTitle("Cancelling whole-game analysis after the current position…")
+
+    def _finish_whole_game_analysis(self, result, depth):
+        if self._closing:
+            return
+        self.whole_game_button.Enable()
+        self.analyze_button.Enable()
+        self.live_analysis_button.Enable()
+        self.cancel_review_button.Disable()
+        self.SetTitle(f"Game: {self._game.get('white') or 'Unknown'} versus {self._game.get('black') or 'Unknown'}")
+        reviews, error = result
+        if error == "cancelled":
+            message = "Analysis was cancelled. No partial review was saved."
+            self.live_analysis_output.ChangeValue(message)
+            self._speak_gesture_text(message)
+            return
+        if error:
+            self.live_analysis_output.ChangeValue(f"Whole-game analysis failed: {error}")
+            self._speak_gesture_text(f"Whole-game analysis failed: {error}")
+            return
+        self._display_game_review(reviews)
+
+    def _show_game_review(self, _event):
+        reviews = self.database.get_game_review(self._game["id"])
+        if not reviews:
+            message = "No whole-game review is saved yet. Choose Analyze whole game."
+            self.live_analysis_output.ChangeValue(message)
+            self._speak_gesture_text(message)
+            return
+        self._display_game_review(reviews)
+
+    def _browse_pgn_variations(self, _event):
+        try:
+            variations, truncated = read_pgn_variations(self._game.get("pgn") or "")
+        except ChessDataError as exc:
+            wx.MessageBox(str(exc), "Could not read PGN variations", wx.OK | wx.ICON_ERROR, self)
+            return
+        if not variations:
+            wx.MessageBox("This saved PGN contains no alternate move variations.", "No PGN variations", wx.OK | wx.ICON_INFORMATION, self)
+            return
+        dialog = PGNVariationDialog(self, variations, truncated)
+        dialog.ShowModal()
+        dialog.Destroy()
+
+    def _display_game_review(self, reviews):
+        counts = {label: sum(item["classification"] == label for item in reviews) for label in (
+            "Blunder threshold", "Mistake threshold", "Inaccuracy threshold", "Below threshold",
+            "Excellent move", "Good move", "Missed winning opportunity",
+            "Mate evaluation worsened", "Mate evaluation held or improved",
+        )}
+        lines = [
+            f"Fixed-depth Stockfish review. {len(reviews)} moves reviewed.",
+            "Evaluation loss compares each player's best-position score before the move with the evaluated position after it.",
+            "Threshold labels are configurable and are engine estimates, not proof that a move is objectively wrong.",
+            "",
+            (f"Blunder threshold: {counts['Blunder threshold']}; mistake threshold: {counts['Mistake threshold']}; "
+             f"inaccuracy threshold: {counts['Inaccuracy threshold']}; "
+             f"excellent: {counts['Excellent move']}; good: {counts['Good move']}; "
+             f"missed winning opportunities: {counts['Missed winning opportunity']}."),
+            "",
+            format_evaluation_timeline(reviews),
+            "",
+        ]
+        for item in reviews:
+            loss = f"{item['loss_cp']} centipawns estimated loss" if item["loss_cp"] is not None else "mate score changed"
+            lines.append(
+                f"Ply {item['ply']}, {item['mover']} played {item['san']}. {item['classification']}; {loss}. "
+                f"Engine choice: {item['best_move']}. Before: {item['score_before']}; after: {item['score_after']}. "
+                f"Line: {item['principal_variation'] or 'No continuation supplied.'}"
+            )
+        self.live_analysis_output.ChangeValue("\n".join(lines))
+        self.live_analysis_output.SetInsertionPoint(0)
+        self._speak_gesture_text(f"Stockfish review available: {len(reviews)} moves reviewed. Read the analysis results field.")
+
+    def _ask_coach(self, _event):
+        dialog = AICoachPromptDialog(
+            self, "Ask about the selected position.",
+            self.database.get_setting("ai.prompt_preset", "coach"),
+        )
+        if dialog.ShowModal() != wx.ID_OK:
+            dialog.Destroy()
+            return
+        question, prompt_preset = dialog.get_values()
+        dialog.Destroy()
+        if not question:
+            return
+        self.database.set_setting("ai.prompt_preset", prompt_preset)
+        model = (self.database.get_setting("ai.model", "") or "").strip()
+        if not model:
+            wx.MessageBox("Set an AI model in File → Configure AI coach first.", "AI coach not configured", wx.OK | wx.ICON_INFORMATION, self)
+            return
+        index = max(0, self.move_list.GetSelection())
+        fen = self._positions[index]
+        color = self._player_color()
+        username = self.database.get_setting("lichess.username", "divine-9552") or ""
+        history = self.database.historical_summary(username) if username else None
+        engine_summary = self._last_analysis[1] if getattr(self, "_last_analysis", None) and self._last_analysis[0] == fen else None
+        from .ai_coach import CoachContext
+        context = CoachContext(
+            fen=fen,
+            player_color="white" if color is True else ("black" if color is False else None),
+            pgn=self._game.get("pgn"),
+            opening=self._game.get("opening"),
+            engine_summary=engine_summary,
+            historical_context=history,
+        )
+        try:
+            settings = {
+                "model": model,
+                "base_url": self.database.get_setting("ai.endpoint", "") or None,
+                "timeout": int(self.database.get_setting("ai.timeout", "30")),
+                "temperature": self._optional_float(self.database.get_setting("ai.temperature", "")),
+                "max_output_tokens": int(self.database.get_setting("ai.max_output_tokens", "600")),
+                "streaming": self.database.get_setting("ai.streaming", "false").casefold() == "true",
+                "custom_instructions": self.database.get_setting("ai.instructions", "") or "",
+                "prompt_preset": prompt_preset,
+            }
+        except ValueError as exc:
+            wx.MessageBox(f"AI settings are invalid: {exc}", "AI coach settings", wx.OK | wx.ICON_ERROR, self)
+            return
+        self.coach_button.Disable()
+        self.SetTitle("Asking AI coach…")
+        answer_dialog = CoachAnswerDialog(self, "")
+        answer_dialog.set_generating()
+
+        def work():
+            try:
+                api_key = CredentialStore().get("openai_api_key")
+                if not api_key:
+                    raise RuntimeError("Save an API key in File → Configure AI coach first.")
+                from .ai_coach import AICoach
+                coach = AICoach(api_key=api_key, **settings)
+                answer = coach.ask(
+                    question, context,
+                    on_chunk=lambda chunk: wx.CallAfter(answer_dialog.append_chunk, chunk),
+                )
+                result = (answer, None)
+            except Exception as exc:  # noqa: BLE001 - SDK/network errors vary by provider and version.
+                log.error("AI coaching request failed (%s): %s", type(exc).__name__, _safe_error_message(exc))
+                result = (None, str(exc))
+            wx.CallAfter(self._finish_coaching, question, context, index, answer_dialog, result)
+
+        threading.Thread(target=work, name="ai-coaching-request", daemon=True).start()
+        answer_dialog.ShowModal()
+        answer_dialog.Destroy()
+
+    @staticmethod
+    def _optional_float(value):
+        return float(value) if value and value.strip() else None
+
+    def _finish_coaching(self, question, context, ply, answer_dialog, result):
+        if self._closing:
+            return
+        self.coach_button.Enable()
+        self.SetTitle(f"Game: {self._game.get('white') or 'Unknown'} versus {self._game.get('black') or 'Unknown'}")
+        answer, error = result
+        if error:
+            answer_dialog.finish(f"AI coaching failed: {error}")
+            self._speak_gesture_text("AI coaching request failed. The response window contains the error.")
+            return
+        try:
+            self.database.save_coaching_session(self._game["id"], ply, question, answer, asdict(context))
+        except Exception as exc:
+            log.exception("Could not save AI coaching session")
+            wx.MessageBox(f"The answer was received but could not be saved: {exc}", "AI coach", wx.OK | wx.ICON_WARNING, self)
+        answer_dialog.finish(answer)
+        self._speak_gesture_text("AI coaching response is complete. Read the response window and close it when finished.")
+
+    def _show_coaching_history(self, _event):
+        sessions = self.database.get_coaching_sessions(self._game["id"])
+        if not sessions:
+            wx.MessageBox("There are no saved coaching sessions for this game.", "Coaching history", wx.OK | wx.ICON_INFORMATION, self)
+            return
+        body = "\n\n".join(
+            f"{session['created_at']}. Position after ply {session['ply']}.\nQuestion: {session['question']}\nAI response: {session['answer']}"
+            for session in sessions
+        )
+        dialog = TextDisplayDialog(self, "Saved coaching sessions", body)
+        dialog.ShowModal()
+        dialog.Destroy()
+
+    def _show_saved_analysis(self, _event):
+        ply = max(0, self.move_list.GetSelection())
+        if not self._position_is_original_mainline(ply):
+            self._speak_gesture_text(
+                "Saved analysis is indexed for the original main line. Analyze this variation to get a current evaluation."
+            )
+            return
+        rows = self.database.get_analysis_candidates(self._game["id"], ply)
+        if not rows:
+            wx.MessageBox("There are no saved Stockfish results for this position.", "Saved engine results", wx.OK | wx.ICON_INFORMATION, self)
+            return
+        lines = []
+        for row in rows:
+            score = f"mate in {row['mate_plies']}" if row["mate_plies"] is not None else f"{(row['score_cp'] or 0) / 100:+.2f} pawns"
+            lines.append(f"Depth {row['depth']}, candidate {row['rank']}: {row['san']}; {score}; line {row['principal_variation']}")
+        body = "\n".join(lines)
+        dialog = TextDisplayDialog(self, "Saved Stockfish analysis", body)
+        dialog.ShowModal()
+        dialog.Destroy()
+
+    def _show_legal_moves(self, _event):
+        index = max(0, self.move_list.GetSelection())
+        choices = list(legal_moves_san(self._positions[index]))
+        text = "Legal moves: " + (", ".join(choices) if choices else "none; this position is terminal.")
+        dialog = TextDisplayDialog(self, "Legal moves", text)
+        dialog.ShowModal()
+        dialog.Destroy()
+
+    def _move_labels(self):
+        labels = ["Starting position"]
+        for index, move in enumerate(self._moves):
+            move_no = index // 2 + 1
+            prefix = f"{move_no}. " if index % 2 == 0 else f"{move_no}... "
+            if (index + 1 < len(self._active_line_nodes)
+                    and self._active_line_nodes[index + 1].parent.variations[0]
+                    is not self._active_line_nodes[index + 1]):
+                prefix += "(variation) "
+            labels.append(prefix + move["san"])
+        return labels
+
+    def _select_position(self, event):
+        self._variation_from_square = None
+        if self._live_analysis_cancel is not None and not self._live_analysis_cancel.is_set():
+            self._stop_live_analysis()
+        self._announce_position(event.GetSelection())
+
+    def _announce_position(self, index):
+        style = self.database.get_setting("chess.position_announcement_style", "full")
+        self.position.SetValue(describe_position(self._positions[index], style=style))
+        self._current_node = self._active_line_nodes[index]
+        last_move = self._current_node.move if index > 0 else None
+        self.board.set_position(self._positions[index], last_move)
+
+    def _speak_gesture_text(self, text):
+        parent = self.GetParent()
+        announce = getattr(parent, "announce_to_screen_reader", None)
+        if callable(announce):
+            announce(text)
+            return
+        speak = getattr(parent, "nvda_announce", None)
+        if callable(speak):
+            speak(text)
+
+    def _gesture_announce_position(self, _event=None):
+        index = max(0, self.move_list.GetSelection())
+        self._announce_position(index)
+        self._speak_gesture_text(self.position.GetValue())
+
+    def _gesture_announce_evaluation(self, _event=None):
+        index = max(0, self.move_list.GetSelection())
+        fen = self._positions[index]
+        if self._last_analysis and self._last_analysis[0] == fen:
+            self._speak_gesture_text(self._last_analysis[1])
+            return
+        if not self._position_is_original_mainline(index):
+            self._speak_gesture_text("No saved main-line analysis applies to this variation. Choose Analyze position.")
+            return
+        rows = self.database.get_analysis_candidates(self._game["id"], index)
+        if rows:
+            text = ". ".join(
+                f"Candidate {rank}: {_spoken_move(self.database, row['san'])}, {row['score_cp'] / 100:+.2f} pawns"
+                if row["score_cp"] is not None else f"Candidate {rank}: {_spoken_move(self.database, row['san'])}, mate in {row['mate_plies']}"
+                for rank, row in enumerate(rows, 1)
+            )
+        else:
+            text = "No Stockfish evaluation is saved for this position. Choose Analyze position first."
+        self._speak_gesture_text(text)
+
+    def _gesture_announce_best_move(self, _event=None):
+        index = max(0, self.move_list.GetSelection())
+        fen = self._positions[index]
+        if self._last_analysis and self._last_analysis[0] == fen:
+            candidates = getattr(self, "_last_candidates", [])
+            text = (f"Top Stockfish candidate: {_spoken_move(self.database, candidates[0].san)}. {candidates[0].score}."
+                    if candidates else "The engine returned no candidate move.")
+        else:
+            rows = (self.database.get_analysis_candidates(self._game["id"], index)
+                    if self._position_is_original_mainline(index) else [])
+            text = (f"Top saved Stockfish candidate: {_spoken_move(self.database, rows[0]['san'])}." if rows
+                    else "No Stockfish candidate is saved for this position.")
+        self._speak_gesture_text(text)
+
+    def _play_best_move(self, _event=None):
+        ply = max(0, self.move_list.GetSelection())
+        fen = self._positions[ply]
+        if self._last_analysis and self._last_analysis[0] == fen and getattr(self, "_last_candidates", None):
+            self._apply_engine_move_as_variation(self._last_candidates[0].san)
+            return
+        rows = (self.database.get_analysis_candidates(self._game["id"], ply)
+                if self._position_is_original_mainline(ply) else [])
+        if rows:
+            self._apply_engine_move_as_variation(rows[0]["san"])
+            return
+        if self._live_analysis_cancel is not None or not self.analyze_button.IsEnabled():
+            self._speak_gesture_text("Stockfish is already analyzing. Wait for it to finish before playing the best move.")
+            return
+        if not self.database.get_setting("engine.path"):
+            message = "Set the Stockfish executable from the File menu before playing the best move."
+            self.live_analysis_output.ChangeValue(message)
+            self._speak_gesture_text(message)
+            _play_ui_sound("Error")
+            return
+        self._play_best_after_analysis = (fen, ply)
+        self._speak_gesture_text("Analyzing this position, then adding Stockfish's best move as a PGN variation.")
+        self._analyze_position(None)
+
+    def _apply_engine_move_as_variation(self, san):
+        move = self.board._board.parse_san(san)
+        self._variation_from_square = move.from_square
+        self._select_variation_square(move.to_square, f"Playing Stockfish's best move {_spoken_move(self.database, san)}.")
+
+    def _gesture_announce_opening(self, _event=None):
+        index = max(0, self.move_list.GetSelection())
+        match = recognize_position(self._positions[index])
+        if match:
+            text = (f"Verified opening theory from the bundled Lichess CC0 database: {match.name}, "
+                    f"ECO {match.eco}, matched through {match.matched_ply} plies.")
+            self._speak_gesture_text(text)
+            return
+        name = (self._game.get("opening") or "").strip()
+        eco = (self._game.get("eco") or "").strip()
+        if name in {"", "-", "?"}:
+            text = "No opening matched this position in the bundled database, and this game's PGN has no opening tag."
+        else:
+            text = f"No opening matched this position in the bundled database. This game's PGN header labels it {name}." + (f" ECO {eco}." if eco and eco not in {"-", "?"} else "")
+        self._speak_gesture_text(text)
+
+    def _gesture_announce_game_status(self, _event=None):
+        color = self._player_color()
+        color_label = "White" if color is True else "Black" if color is False else "unknown"
+        self._speak_gesture_text(
+            f"{self._game.get('white') or 'Unknown'} as White versus "
+            f"{self._game.get('black') or 'Unknown'} as Black. "
+            f"Result {self._game.get('result') or 'unknown'}. Your color: {color_label}."
+        )
+
+    def _go(self, target):
+        self._variation_from_square = None
+        current = self.move_list.GetSelection()
+        if target == -1:
+            target = max(0, current - 1)
+        elif target == 1:
+            target = min(len(self._positions) - 1, current + 1)
+        else:
+            target = min(max(0, target), len(self._positions) - 1)
+        self.move_list.SetSelection(target)
+        self._announce_position(target)
+        move = self._moves[target - 1]["san"] if target > 0 else "Starting position"
+        if target > 0:
+            move = _spoken_move(self.database, move)
+        self._speak_gesture_text(f"Position {target} of {len(self._moves)}. {move}.")
+
+    def _on_board_shortcut(self, event):
+        key_code = event.GetKeyCode()
+        if key_code == wx.WXK_ESCAPE:
+            self._close_dialog(None)
+            return
+        held = getattr(self, "_held_dialog_keys", set())
+        if key_code in held:
+            return
+        if self._dispatch_board_shortcut(event):
+            return
+        event.Skip()
+
+    def _dispatch_board_shortcut(self, event):
+        key_code = event.GetKeyCode()
+        held = getattr(self, "_held_dialog_keys", set())
+        if key_code in held:
+            return True
+        key = _event_shortcut(event)
+        bindings = {
+            "previous": lambda: self._go(-1), "next": lambda: self._go(1),
+            "first": lambda: self._go(0), "last": lambda: self._go(len(self._positions) - 1),
+            "analyze": lambda: self._analyze_position(None),
+            "best": lambda: self._gesture_announce_best_move(None),
+            "play_best": self._play_best_move,
+            "evaluation": lambda: self._gesture_announce_evaluation(None),
+            "candidates": lambda: self._gesture_announce_evaluation(None),
+            "legal": lambda: self._show_legal_moves(None),
+            "position": lambda: self._gesture_announce_position(None),
+            "opening": lambda: self._gesture_announce_opening(None),
+            "status": lambda: self._gesture_announce_game_status(None),
+            "coach": lambda: self._ask_coach(None),
+            "flip": self._flip_board,
+            "variations": lambda: self._browse_pgn_variations(None),
+            "previous_branch": lambda: self._switch_variation_branch(-1),
+            "next_branch": lambda: self._switch_variation_branch(1),
+        }
+        for action, callback in bindings.items():
+            saved = self.database.get_setting(f"keyboard.board.{action}", BOARD_SHORTCUT_DEFAULTS[action])
+            try:
+                saved = _normalize_shortcut(saved)
+            except ValueError:
+                saved = BOARD_SHORTCUT_DEFAULTS[action]
+            if key and key == saved:
+                held.add(key_code)
+                callback()
+                return True
+        return False
+
+    def _flip_board(self):
+        self.board.flip()
+        self._speak_gesture_text("Board orientation flipped." if self.board._flipped else "Board orientation reset.")
+
+
+class StockfishGameConfigurationDialog(AccessibleDialog):
+    """Choose the local game's side and search strength before the board opens."""
+
+    def __init__(self, parent, database):
+        super().__init__(parent, title="Stockfish game configuration", size=(540, 360))
+        self.database = database
+        panel = wx.Panel(self)
+        root = wx.BoxSizer(wx.VERTICAL)
+        root.Add(wx.StaticText(panel, label="Set up this local game before the chessboard opens."),
+                 0, wx.ALL | wx.EXPAND, 12)
+        self.side_choice = wx.RadioBox(panel, label="Play as", choices=["White", "Black"],
+                                       majorDimension=2, style=wx.RA_SPECIFY_COLS)
+        self.side_choice.SetName("Choose to play White or Black against Stockfish")
+        color = (database.get_setting("engine.game_player_color", "white") or "white").casefold()
+        self.side_choice.SetSelection(0 if color != "black" else 1)
+        root.Add(self.side_choice, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 12)
+        self.depth = wx.SpinCtrl(panel, min=1, max=99)
+        self.depth.SetName("Stockfish move search depth for this game")
+        try:
+            self.depth.SetValue(int(database.get_setting("engine.play_depth", database.get_setting("engine.depth", "16"))))
+        except ValueError:
+            self.depth.SetValue(16)
+        row = wx.BoxSizer(wx.HORIZONTAL)
+        row.Add(wx.StaticText(panel, label="Stockfish search depth"), 1, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 8)
+        row.Add(self.depth, 0)
+        root.Add(row, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 12)
+        details = (f"Engine resources: {database.get_setting('engine.threads', '1')} thread(s), "
+                   f"{database.get_setting('engine.hash_mb', '128')} MB hash. "
+                   "Change these in File → Stockfish analysis settings.")
+        root.Add(wx.StaticText(panel, label=details), 0, wx.ALL | wx.EXPAND, 12)
+        buttons = wx.StdDialogButtonSizer()
+        start = wx.Button(panel, wx.ID_OK, "Start game")
+        start.SetDefault()
+        start.SetName("Save game configuration and start playing")
+        buttons.AddButton(start)
+        buttons.AddButton(wx.Button(panel, wx.ID_CANCEL, "Cancel"))
+        buttons.Realize()
+        root.Add(buttons, 0, wx.ALIGN_RIGHT | wx.ALL, 10)
+        panel.SetSizer(root)
+        self.side_choice.SetFocus()
+
+    def get_configuration(self):
+        color = chess.WHITE if self.side_choice.GetSelection() == 0 else chess.BLACK
+        return color, int(self.depth.GetValue())
+
+
+class PlayStockfishFrame(AccessibleFrame):
+    """Non-modal keyboard board for a game against the Stockfish subprocess."""
+
+    def __init__(self, parent, database, engine_path, *, human_color=chess.WHITE):
+        super().__init__(parent, title="Play against Stockfish", size=(660, 690))
+        self.database = database
+        self.engine_path = engine_path
+        self.board_state = chess.Board()
+        self.human_color = human_color
+        self.moves = []
+        self._selected_square = None
+        self._thinking = False
+        self._engine_cancel = None
+        self._analysis_cancel = None
+        self._closing = False
+        panel = wx.Panel(self)
+        root = wx.BoxSizer(wx.VERTICAL)
+        self.config_summary = wx.StaticText(panel, label="")
+        self.config_summary.SetName("Current Stockfish game configuration")
+        root.Add(self.config_summary, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 8)
+        self.board = ChessBoardPanel(
+            panel, announce=self._announce, square_selected=self._select_square,
+            shortcut_pressed=self._dispatch_play_shortcut,
+        )
+        self.board.SetName("Board for local Stockfish game. Use arrows to explore squares; Enter selects squares.")
+        root.Add(self.board, 0, wx.ALIGN_CENTER | wx.ALL, 8)
+        self.status = wx.StaticText(panel, label="Your move. Explore the board with arrows, then press Enter on a source and destination square.")
+        self.status.SetName("Stockfish game status and spoken move list")
+        root.Add(self.status, 0, wx.EXPAND | wx.ALL, 8)
+        buttons = wx.BoxSizer(wx.HORIZONTAL)
+        self.undo_button = wx.Button(panel, label="Undo last turn")
+        self.undo_button.SetName("Undo the last Stockfish game turn")
+        self.undo_button.Bind(wx.EVT_BUTTON, self._undo)
+        buttons.Add(self.undo_button, 0, wx.ALL, 4)
+        self.save_button = wx.Button(panel, label="Save game")
+        self.save_button.SetName("Save this Stockfish game to the library")
+        self.save_button.Bind(wx.EVT_BUTTON, self._save_game)
+        buttons.Add(self.save_button, 0, wx.ALL, 4)
+        shortcut_button = wx.Button(panel, label="Keyboard shortcuts…")
+        shortcut_button.SetName("View and configure shared chessboard shortcuts")
+        shortcut_button.Bind(wx.EVT_BUTTON, lambda _event: _show_board_shortcuts(self, self.database, self._announce))
+        buttons.Add(shortcut_button, 0, wx.ALL, 4)
+        self.new_button = wx.Button(panel, label="New game")
+        self.new_button.SetName("Start a new Stockfish game")
+        self.new_button.Bind(wx.EVT_BUTTON, self._new_game)
+        buttons.Add(self.new_button, 0, wx.ALL, 4)
+        close_button = wx.Button(panel, wx.ID_CLOSE, "Close")
+        close_button.Bind(wx.EVT_BUTTON, self._close)
+        buttons.Add(close_button, 0, wx.ALL, 4)
+        root.Add(buttons, 0, wx.ALIGN_CENTER | wx.ALL, 4)
+        analysis_buttons = wx.BoxSizer(wx.HORIZONTAL)
+        for label, name, action in (
+            ("Analyze position", "Analyze current position", "analysis"),
+            ("Best move", "Announce the current best move", "best"),
+            ("Play best move", "Play Stockfish's best move on this local board", "best_play"),
+            ("Evaluation", "Announce evaluation from both sides", "evaluation"),
+            ("Candidates", "Announce Stockfish candidate lines", "candidates"),
+        ):
+            button = wx.Button(panel, label=label)
+            button.SetName(name)
+            button.Bind(wx.EVT_BUTTON, lambda _event, selected=action: self._request_play_analysis(selected))
+            analysis_buttons.Add(button, 0, wx.ALL, 3)
+        root.Add(analysis_buttons, 0, wx.ALIGN_CENTER | wx.ALL, 2)
+        panel.SetSizer(root)
+        self._thinking_flash_timer = wx.Timer(self)
+        self.Bind(wx.EVT_TIMER, self._toggle_thinking_flash, self._thinking_flash_timer)
+        self._announced_thinking_move = None
+        self.Bind(wx.EVT_CLOSE, self._mark_closing)
+        self.Bind(wx.EVT_CHAR_HOOK, self._on_key)
+        self.board.squares[chess.E4].SetFocus()
+        self._new_game(None)
+
+    def _announce(self, text):
+        parent = self.GetParent()
+        announce = getattr(parent, "announce_to_screen_reader", None)
+        if callable(announce):
+            announce(text)
+
+    def _refresh(self, message):
+        self._selected_square = None
+        last_move = self.board_state.peek() if self.board_state.move_stack else None
+        self.board.set_position(self.board_state.fen(), last_move)
+        san_moves = []
+        replay = chess.Board()
+        for move in self.moves:
+            san_moves.append(replay.san(move))
+            replay.push(move)
+        self.status.SetLabel(f"{message} Moves: {' '.join(san_moves) if san_moves else 'none'}")
+        self._announce(message)
+
+    def _game_configuration(self):
+        color = "White" if self.human_color == chess.WHITE else "Black"
+        try:
+            depth = int(self.database.get_setting("engine.play_depth", self.database.get_setting("engine.depth", "16")))
+            threads = int(self.database.get_setting("engine.threads", "1"))
+            hash_mb = int(self.database.get_setting("engine.hash_mb", "128"))
+        except ValueError:
+            return f"You play {color}. Stockfish settings need correction in File → Stockfish analysis settings."
+        return f"You play {color}. Stockfish search: depth {depth}, {threads} thread(s), {hash_mb} MB hash."
+
+    def _new_game(self, _event):
+        if self._thinking:
+            message = "Stockfish is thinking; the current game will continue."
+            self.status.SetLabel(message)
+            self._announce(message)
+            return
+        self.config_summary.SetLabel(self._game_configuration())
+        self.board_state = chess.Board()
+        self.moves.clear()
+        self._refresh("New game. You are " + ("White." if self.human_color else "Black."))
+        if self.board_state.turn != self.human_color:
+            self._request_engine_move()
+
+    def _select_square(self, square, description):
+        if self._thinking or self.board_state.is_game_over(claim_draw=True):
+            self._announce("The game is over or Stockfish is moving.")
+            return
+        if self.board_state.turn != self.human_color:
+            self._announce("Wait for Stockfish to move.")
+            return
+        piece = self.board_state.piece_at(square)
+        if self._selected_square is None:
+            if piece is None or piece.color != self.human_color:
+                self._announce(f"{description} Choose one of your own pieces first.")
+                return
+            self._selected_square = square
+            self._announce(description + " Choose a legal destination square.")
+            return
+        candidates = [move for move in self.board_state.legal_moves
+                      if move.from_square == self._selected_square and move.to_square == square]
+        if not candidates:
+            if piece is not None and piece.color == self.human_color:
+                self._selected_square = square
+                self._announce(description + " Selected as the new source square.")
+            else:
+                self._announce(description + " That is not a legal destination. Selection cleared.")
+                self._selected_square = None
+            return
+        move = next((candidate for candidate in candidates if candidate.promotion == chess.QUEEN), candidates[0])
+        san = self.board_state.san(move)
+        spoken_move = _spoken_move(self.database, san)
+        self.board_state.push(move)
+        self.moves.append(move)
+        self.board._cursor_square = move.to_square
+        self._refresh(f"You played {spoken_move}.")
+        self.board.squares[move.to_square].SetFocus()
+        if self.board_state.is_game_over(claim_draw=True):
+            self._announce("Game over. " + self.board_state.result(claim_draw=True))
+        else:
+            self._request_engine_move()
+
+    def _request_engine_move(self):
+        if self._closing or self.board_state.is_game_over(claim_draw=True):
+            return
+        self._thinking = True
+        self.status.SetLabel("Stockfish is thinking…")
+        self._announced_thinking_move = None
+        self.board.clear_engine_hint()
+        self.board.Disable()
+        fen = self.board_state.fen()
+        engine_path = self.engine_path
+        cancel = threading.Event()
+        self._engine_cancel = cancel
+        try:
+            depth = int(self.database.get_setting("engine.play_depth", self.database.get_setting("engine.depth", "16")))
+            threads = int(self.database.get_setting("engine.threads", "1"))
+            hash_mb = int(self.database.get_setting("engine.hash_mb", "128"))
+        except ValueError as exc:
+            self._thinking = False
+            self.board.Enable()
+            self.status.SetLabel(f"Invalid Stockfish settings: {exc}")
+            self._announce(f"Invalid Stockfish settings: {exc}")
+            return
+
+        def work():
+            try:
+                with Stockfish(engine_path, threads=threads, hash_mb=hash_mb) as engine:
+                    result = engine.analyse(
+                        fen, depth=depth, multipv=1, cancel=cancel,
+                        progress=lambda candidates: wx.CallAfter(
+                            self._show_thinking_line, fen, candidates[0]
+                        ) if candidates else None,
+                    )
+                board = chess.Board(fen)
+                move = board.parse_san(result[0].san).uci() if result else None
+                payload = (move, result[0] if result else None, None)
+            except Exception as exc:
+                log.exception("Stockfish game move failed")
+                payload = (None, None, str(exc))
+            wx.CallAfter(self._finish_engine_move, payload)
+
+        threading.Thread(target=work, name="stockfish-game-move", daemon=True).start()
+
+    def _show_thinking_line(self, fen, candidate):
+        if (self._closing or not self._thinking or self.board_state.fen() != fen
+                or self.IsBeingDeleted()):
+            return
+        board = chess.Board(fen)
+        try:
+            move = board.parse_san(candidate.san)
+        except ValueError:
+            return
+        line = _spoken_line(self.database, candidate.pv) or _spoken_move(self.database, candidate.san)
+        self.board.set_engine_hint(move, line)
+        depth = candidate.depth or "searching"
+        self.status.SetLabel(
+            f"Stockfish thinking at depth {depth}. Arrow flashes from "
+            f"{chess.square_name(move.from_square)} to {chess.square_name(move.to_square)}. Line: {line}"
+        )
+        if candidate.san != self._announced_thinking_move:
+            self._announced_thinking_move = candidate.san
+            self._announce(
+                f"Stockfish is considering {_spoken_move(self.database, candidate.san)}. The board arrow shows "
+                f"{chess.square_name(move.from_square)} to {chess.square_name(move.to_square)}. {line}"
+            )
+        if not self._thinking_flash_timer.IsRunning():
+            self._thinking_flash_timer.Start(300)
+
+    def _toggle_thinking_flash(self, _event):
+        self.board.toggle_engine_hint_flash()
+
+    def _finish_engine_move(self, payload):
+        if self._closing or self.IsBeingDeleted():
+            return
+        self._thinking = False
+        self._engine_cancel = None
+        self._thinking_flash_timer.Stop()
+        self.board.clear_engine_hint()
+        self.board.Enable()
+        move_uci, _last_candidate, error = payload
+        if error:
+            _play_ui_sound("Error")
+            self._announce(f"Stockfish move failed: {error}")
+            return
+        if not move_uci:
+            _play_ui_sound("Error")
+            self._announce("Stockfish did not return a legal move.")
+            return
+        move = chess.Move.from_uci(move_uci)
+        if move not in self.board_state.legal_moves:
+            _play_ui_sound("Error")
+            self._announce("Stockfish returned an illegal move; the position was not changed.")
+            return
+        san = self.board_state.san(move)
+        spoken_move = _spoken_move(self.database, san)
+        self.board_state.push(move)
+        self.moves.append(move)
+        self.board._cursor_square = move.to_square
+        self._refresh(f"Stockfish played {spoken_move}.")
+        self.board.squares[move.to_square].SetFocus()
+        if self.board_state.is_game_over(claim_draw=True):
+            self._announce("Game over. " + self.board_state.result(claim_draw=True))
+
+    def _undo(self, _event):
+        if self._thinking:
+            self._announce("Wait until Stockfish finishes before undoing.")
+            return
+        if not self.moves:
+            self._announce("There are no moves to undo.")
+            return
+        count = 1 if self.board_state.turn != self.human_color else min(2, len(self.moves))
+        for _ in range(count):
+            self.board_state.pop()
+            self.moves.pop()
+        self._refresh("Last turn undone. Your move.")
+
+    def _save_game(self, _event):
+        game = chess.pgn.Game()
+        game.headers["Event"] = "NVDA Chess Assistant Stockfish game"
+        game.headers["White"] = "You" if self.human_color else "Stockfish"
+        game.headers["Black"] = "Stockfish" if self.human_color else "You"
+        for move in self.moves:
+            game.add_variation(move)
+        if self.board_state.is_game_over(claim_draw=True):
+            game.headers["Result"] = self.board_state.result(claim_draw=True)
+        try:
+            parsed = parse_pgn(game.accept(chess.pgn.StringExporter(headers=True, variations=False, comments=False)))
+            self.database.import_game(parsed, source="local_stockfish")
+        except (ChessDataError, ValueError, sqlite3.Error) as exc:
+            message = f"Could not save Stockfish game: {exc}"
+            self.status.SetLabel(message)
+            self._announce(message)
+            return
+        self._announce("Stockfish game saved to the game library.")
+        _play_ui_sound("GenericNotify")
+
+    def _on_key(self, event):
+        if event.GetKeyCode() == wx.WXK_ESCAPE:
+            self._close(None)
+            return
+        if self._dispatch_play_shortcut(event):
+            return
+        event.Skip()
+
+    def _dispatch_play_shortcut(self, event):
+        shortcut = _event_shortcut(event)
+        held = getattr(self, "_held_dialog_keys", set())
+        key = event.GetKeyCode()
+        if key in held:
+            return True
+        held.add(key)
+        actions = {
+            "undo": self._undo, "new_game": self._new_game, "save_game": self._save_game,
+            "analyze": lambda _event: self._request_play_analysis("analysis"),
+            "best": lambda _event: self._request_play_analysis("best"),
+            "play_best": lambda _event: self._request_play_analysis("best_play"),
+            "evaluation": lambda _event: self._request_play_analysis("evaluation"),
+            "candidates": lambda _event: self._request_play_analysis("candidates"),
+        }
+        for action, callback in actions.items():
+            saved = self.database.get_setting(f"keyboard.board.{action}", BOARD_SHORTCUT_DEFAULTS[action])
+            try:
+                saved = _normalize_shortcut(saved)
+            except ValueError:
+                saved = BOARD_SHORTCUT_DEFAULTS[action]
+            if shortcut == saved:
+                callback(None)
+                return True
+        return False
+
+    def _request_play_analysis(self, action):
+        if self._thinking:
+            self._announce("Wait for Stockfish to finish its move before analyzing.")
+            return
+        if self._analysis_cancel is not None:
+            self._announce("Stockfish analysis is already running.")
+            return
+        fen = self.board_state.fen()
+        cancel = threading.Event()
+        self._analysis_cancel = cancel
+        self._announce("Stockfish analysis started.")
+
+        def work():
+            try:
+                depth, time_limit, multipv = _spectator_search_settings(self.database)
+                with Stockfish(self.engine_path) as engine:
+                    candidates = engine.analyse(
+                        fen, depth=depth, time_limit=time_limit, multipv=multipv, cancel=cancel
+                    )
+                result = (candidates, None)
+            except Exception as exc:
+                result = (None, str(exc))
+            wx.CallAfter(self._finish_play_analysis, fen, action, result)
+
+        threading.Thread(target=work, name="stockfish-play-analysis", daemon=True).start()
+
+    def _finish_play_analysis(self, fen, action, result):
+        self._analysis_cancel = None
+        if self._closing or self.IsBeingDeleted():
+            return
+        candidates, error = result
+        if error:
+            _play_ui_sound("Error")
+            self._announce(f"Stockfish analysis failed: {error}")
+            return
+        if self.board_state.fen() != fen:
+            self._announce("The position changed; this analysis was discarded.")
+            return
+        if not candidates:
+            self._announce("Stockfish returned no candidate moves.")
+            return
+        best = candidates[0]
+        if action == "best_play":
+            board = chess.Board(fen)
+            try:
+                move = board.parse_san(best.san)
+            except ValueError as exc:
+                self._announce(f"Stockfish's best move could not be played: {exc}")
+                _play_ui_sound("Error")
+                return
+            if board.turn != self.human_color:
+                self._announce("It is not your turn. The best move was not played.")
+                return
+            spoken = _spoken_move(self.database, best.san)
+            self.board_state.push(move)
+            self.moves.append(move)
+            self.board._cursor_square = move.to_square
+            self._refresh(f"Played Stockfish's best move: {spoken}.")
+            self.board.squares[move.to_square].SetFocus()
+            if not self.board_state.is_game_over(claim_draw=True):
+                self._request_engine_move()
+            return
+        if action == "best":
+            message = f"Best move: {_spoken_move(self.database, best.san)}. {best.score}."
+        elif action == "evaluation":
+            if best.score_cp is None:
+                message = f"Evaluation: {best.score}."
+            else:
+                message = (f"Evaluation: White {best.score_cp / 100:+.2f}; "
+                           f"Black {-best.score_cp / 100:+.2f}.")
+        elif action == "candidates":
+            message = "Candidate moves: " + "; ".join(
+                f"{_spoken_move(self.database, candidate.san)}, {candidate.score}, "
+                f"{_spoken_line(self.database, candidate.pv)}" for candidate in candidates
+            )
+        else:
+            message = (f"Position analysis. Best move {_spoken_move(self.database, best.san)}; evaluation {best.score}. "
+                       + "; ".join(f"{_spoken_move(self.database, candidate.san)}: "
+                                    f"{_spoken_line(self.database, candidate.pv)}" for candidate in candidates))
+        self._announce(message)
+        _play_ui_sound("GenericNotify")
+
+    def _mark_closing(self, event):
+        self._closing = True
+        self._thinking_flash_timer.Stop()
+        if self._engine_cancel is not None:
+            self._engine_cancel.set()
+        if self._analysis_cancel is not None:
+            self._analysis_cancel.set()
+        parent = self.GetParent()
+        if parent is not None and getattr(parent, "_stockfish_game_frame", None) is self:
+            parent._stockfish_game_frame = None
+        event.Skip()
+
+    def _close(self, _event):
+        self.Close()
+
+
+class LichessMonitorDialog(AccessibleDialog):
+    """Choose a game and a read-only live position feed."""
+
+    def __init__(self, parent, current_mode, username="", *, engine_configured=False, board_api_available=False,
+                 spectator_analysis_enabled=False):
+        super().__init__(parent, title="Monitor Lichess game", size=(600, 480))
+        panel = wx.Panel(self)
+        root = wx.BoxSizer(wx.VERTICAL)
+        root.Add(wx.StaticText(panel, label=(
+            "This monitor reads and validates live positions and never submits moves. Verified spectator analysis "
+            "and own-game advice use separate settings. The public stream is delayed by three moves."
+        )),
+                 0, wx.ALL | wx.EXPAND, 10)
+        self.game = wx.TextCtrl(panel)
+        self.game.SetName("Lichess game URL, broadcast game URL, or ID; blank detects one active game")
+        self.game.SetHint("Paste a Lichess game or broadcast game URL or ID, or leave blank to detect one active game")
+        self._add_row(panel, root, "Game or broadcast URL/ID (blank detects one active game)", self.game)
+        self.realtime = wx.CheckBox(panel, label="Use authenticated real-time position stream (read-only)")
+        self.realtime.SetName("Use the authenticated real-time Lichess position stream")
+        self.realtime.SetValue(False)
+        self.realtime.Enable(board_api_available)
+        root.Add(self.realtime, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 10)
+        scope_note = (
+            "Real-time access needs a token with board:play scope. That scope can authorize Board API actions; "
+            "this app only makes GET requests and never submits moves or other actions."
+        )
+        if not board_api_available:
+            scope_note += " Configure a token in Lichess account settings to enable it."
+        root.Add(wx.StaticText(panel, label=scope_note), 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 10)
+        self.spectator_analysis = wx.CheckBox(
+            panel, label="Enable Stockfish for spectator views (never for my own live game)"
+        )
+        self.spectator_analysis.SetName("Enable Stockfish analysis for verified spectator positions")
+        self.spectator_analysis.SetValue(bool(spectator_analysis_enabled))
+        self.spectator_analysis.Enable(engine_configured)
+        root.Add(self.spectator_analysis, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 10)
+        self.frequency = wx.Choice(panel, choices=["Every verified move", "Every second verified move", "Game status changes only"])
+        self.frequency.SetName("Lichess move announcement frequency")
+        modes = ("every_move", "every_second_move", "status_only")
+        self.frequency.SetSelection(modes.index(current_mode) if current_mode in modes else 0)
+        self._add_row(panel, root, "Announcement frequency", self.frequency)
+        self.record_game = wx.CheckBox(panel, label="Record my complete game after it finishes")
+        self.record_game.SetName("Record my complete game after it finishes")
+        self.record_game.SetValue(False)
+        self.record_game.Enable(bool(username.strip()))
+        root.Add(self.record_game, 0, wx.ALL, 10)
+        self.record_broadcast_game = wx.CheckBox(panel, label="Record the selected broadcast game when its PGN is complete")
+        self.record_broadcast_game.SetName("Record selected broadcast game after its PGN is complete")
+        self.record_broadcast_game.SetValue(False)
+        root.Add(self.record_broadcast_game, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 10)
+        self.analyze_after_game = wx.CheckBox(panel, label="Review and summarize my game with Stockfish after it finishes")
+        self.analyze_after_game.SetName("Review my completed game with Stockfish after it finishes")
+        self.analyze_after_game.SetValue(False)
+        self.analyze_after_game.Enable(False)
+        self.record_game.Bind(wx.EVT_CHECKBOX, self._update_review_availability)
+        root.Add(self.analyze_after_game, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 10)
+        self._engine_configured = engine_configured
+        review_note = "Post-game review is available when Stockfish is configured." if engine_configured else (
+            "Set a Stockfish executable to enable automatic post-game review."
+        )
+        root.Add(wx.StaticText(panel, label=review_note), 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 10)
+        self.account = wx.StaticText(panel, label=(f"Matched against configured Lichess account: {username}" if username else
+                                                   "Set a Lichess username in Settings to enable recording."))
+        root.Add(self.account, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 10)
+        buttons = wx.StdDialogButtonSizer()
+        start = wx.Button(panel, wx.ID_OK, "Start monitoring")
+        start.SetDefault()
+        buttons.AddButton(start)
+        buttons.AddButton(wx.Button(panel, wx.ID_CANCEL, "Cancel"))
+        buttons.Realize()
+        root.Add(buttons, 0, wx.ALIGN_RIGHT | wx.ALL, 8)
+        panel.SetSizer(root)
+
+    @staticmethod
+    def _add_row(parent, sizer, label, control):
+        row = wx.BoxSizer(wx.HORIZONTAL)
+        row.Add(wx.StaticText(parent, label=label), 1, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 8)
+        row.Add(control, 2)
+        sizer.Add(row, 0, wx.EXPAND | wx.ALL, 8)
+
+    def get_values(self):
+        return (self.game.GetValue().strip(),
+                ("every_move", "every_second_move", "status_only")[self.frequency.GetSelection()],
+                self.record_game.GetValue(),
+                self.record_game.GetValue() and self.analyze_after_game.GetValue(),
+                self.realtime.GetValue(), self.spectator_analysis.GetValue(),
+                self.record_broadcast_game.GetValue())
+
+    def _update_review_availability(self, _event):
+        self.analyze_after_game.Enable(self.record_game.GetValue() and self._engine_configured)
+
+
+class SaveRepertoireLineDialog(AccessibleDialog):
+    """Name a validated opening line saved from game replay."""
+
+    def __init__(self, parent, game, default_color):
+        super().__init__(parent, title="Save opening line", size=(500, 300))
+        panel = wx.Panel(self)
+        root = wx.BoxSizer(wx.VERTICAL)
+        name = (game.get("opening") or "").strip()
+        if name in {"-", "?"}:
+            name = ""
+        self.name = wx.TextCtrl(panel, value=name)
+        self.name.SetName("Opening repertoire line name")
+        self._add_row(panel, root, "Opening name", self.name)
+        eco = (game.get("eco") or "").strip()
+        self.eco = wx.TextCtrl(panel, value=eco if eco not in {"-", "?"} else "")
+        self.eco.SetName("Optional ECO opening code")
+        self._add_row(panel, root, "ECO code (optional)", self.eco)
+        self.color = wx.Choice(panel, choices=["White repertoire", "Black repertoire"])
+        self.color.SetName("Choose which color this opening line belongs to")
+        self.color.SetSelection(1 if default_color == "black" else 0)
+        self._add_row(panel, root, "Repertoire color", self.color)
+        buttons = wx.StdDialogButtonSizer()
+        save = wx.Button(panel, wx.ID_OK, "Save line")
+        save.SetDefault()
+        buttons.AddButton(save)
+        buttons.AddButton(wx.Button(panel, wx.ID_CANCEL, "Cancel"))
+        buttons.Realize()
+        root.Add(buttons, 0, wx.ALIGN_RIGHT | wx.ALL, 8)
+        panel.SetSizer(root)
+
+    @staticmethod
+    def _add_row(parent, sizer, label, control):
+        row = wx.BoxSizer(wx.HORIZONTAL)
+        row.Add(wx.StaticText(parent, label=label), 1, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 8)
+        row.Add(control, 2)
+        sizer.Add(row, 0, wx.EXPAND | wx.ALL, 8)
+
+    def get_values(self):
+        return {
+            "name": self.name.GetValue().strip(),
+            "eco": self.eco.GetValue().strip() or None,
+            "color": ("white", "black")[self.color.GetSelection()],
+        }
+
+
+class OpeningRepertoireDialog(AccessibleDialog):
+    """Browse and remove the user's validated personal opening lines."""
+
+    def __init__(self, parent, database):
+        super().__init__(parent, title="My opening repertoire", size=(760, 520))
+        self.database = database
+        self._visible = []
+        panel = wx.Panel(self)
+        root = wx.BoxSizer(wx.VERTICAL)
+        root.Add(wx.StaticText(panel, label="Lines saved from your own games. Select a line to read its validated SAN sequence."),
+                 0, wx.ALL | wx.EXPAND, 8)
+        self.search = wx.TextCtrl(panel, style=wx.TE_PROCESS_ENTER)
+        self.search.SetName("Search repertoire by opening name or ECO")
+        self.search.Bind(wx.EVT_TEXT, self._refresh)
+        root.Add(self.search, 0, wx.ALL | wx.EXPAND, 8)
+        self.list = wx.ListCtrl(panel, style=wx.LC_REPORT | wx.LC_SINGLE_SEL)
+        self.list.SetName("My validated opening repertoire lines")
+        for index, (label, width) in enumerate((("Opening", 300), ("ECO", 80), ("Color", 100), ("Plies", 70))):
+            self.list.InsertColumn(index, label, width=width)
+        self.list.Bind(wx.EVT_LIST_ITEM_SELECTED, self._select)
+        root.Add(self.list, 1, wx.ALL | wx.EXPAND, 8)
+        self.details = wx.TextCtrl(panel, style=wx.TE_MULTILINE | wx.TE_READONLY | wx.TE_WORDWRAP)
+        self.details.SetName("Selected repertoire opening line")
+        self.details.SetMinSize((-1, 90))
+        root.Add(self.details, 0, wx.ALL | wx.EXPAND, 8)
+        self.tree = wx.TreeCtrl(panel, style=wx.TR_DEFAULT_STYLE | wx.TR_HIDE_ROOT)
+        self.tree.SetName("Browse saved repertoire move tree")
+        self.tree_root = self.tree.AddRoot("Saved repertoire")
+        root.Add(wx.StaticText(panel, label="Move tree for saved repertoire lines (expand a line to browse moves):"), 0, wx.LEFT | wx.RIGHT, 8)
+        root.Add(self.tree, 1, wx.ALL | wx.EXPAND, 8)
+        buttons = wx.BoxSizer(wx.HORIZONTAL)
+        self.delete_button = wx.Button(panel, label="Delete selected line")
+        self.delete_button.Bind(wx.EVT_BUTTON, self._delete_selected)
+        buttons.Add(self.delete_button, 0, wx.RIGHT, 8)
+        close = wx.Button(panel, wx.ID_OK, "Close")
+        close.Bind(wx.EVT_BUTTON, lambda _event: self.EndModal(wx.ID_OK))
+        buttons.Add(close, 0)
+        root.Add(buttons, 0, wx.ALIGN_RIGHT | wx.ALL, 8)
+        panel.SetSizer(root)
+        self._refresh()
+        self.search.SetFocus()
+
+    def _refresh(self, _event=None):
+        self._visible = self.database.get_repertoire_entries(self.search.GetValue())
+        self.list.DeleteAllItems()
+        self.details.SetValue(f"{len(self._visible)} saved repertoire line(s).")
+        self.delete_button.Enable(bool(self._visible))
+        for item in self._visible:
+            row = self.list.InsertItem(self.list.GetItemCount(), item["name"])
+            for column, value in enumerate((item["eco"] or "", item["color"].title(), str(len(item["moves_san"]))), 1):
+                self.list.SetItem(row, column, value)
+            self.list.SetItemData(row, item["id"])
+        self.tree.DeleteChildren(self.tree_root)
+        for item in self._visible:
+            line = self.tree.AppendItem(self.tree_root, f"{item['name']} ({item['color']}; ECO {item['eco'] or 'not recorded'})")
+            board = chess.Board()
+            parent = line
+            for san in item["moves_san"]:
+                move = board.parse_san(san)
+                parent = self.tree.AppendItem(parent, f"{board.fullmove_number}{'.' if board.turn else '...'} {san}")
+                board.push(move)
+            self.tree.Expand(line)
+
+    def _select(self, event):
+        index = event.GetIndex()
+        if not 0 <= index < len(self._visible):
+            return
+        item = self._visible[index]
+        turns = []
+        for ply in range(0, len(item["moves_san"]), 2):
+            fullmove = ply // 2 + 1
+            white_move = item["moves_san"][ply]
+            black_move = item["moves_san"][ply + 1] if ply + 1 < len(item["moves_san"]) else None
+            turns.append(f"{fullmove}. {white_move}" + (f" {black_move}" if black_move else ""))
+        self.details.SetValue(f"{item['name']} ({item['color']}; ECO {item['eco'] or 'not recorded'}). " + " ".join(turns))
+
+    def _delete_selected(self, _event):
+        index = self.list.GetFirstSelected()
+        if index == -1:
+            wx.MessageBox("Select a repertoire line first.", "No line selected", wx.OK | wx.ICON_INFORMATION, self)
+            return
+        item = self._visible[index]
+        if wx.MessageBox(f"Delete the saved {item['color']} line {item['name']}?", "Delete repertoire line",
+                         wx.YES_NO | wx.NO_DEFAULT | wx.ICON_WARNING, self) != wx.YES:
+            return
+        self.database.delete_repertoire_entry(item["id"])
+        self._refresh()
+
+
+class OpeningExplorerDialog(AccessibleDialog):
+    """Searchable, keyboard-accessible opening results from saved games."""
+
+    def __init__(self, parent, records, username):
+        super().__init__(parent, title="Opening explorer", size=(820, 560))
+        self.records = records
+        self._visible_records = []
+        panel = wx.Panel(self)
+        root = wx.BoxSizer(wx.VERTICAL)
+        root.Add(wx.StaticText(panel, label=f"Saved opening results for {username or 'configured player'}; grouped by color."),
+                 0, wx.ALL | wx.EXPAND, 8)
+        self.search = wx.TextCtrl(panel, style=wx.TE_PROCESS_ENTER)
+        self.search.SetName("Search openings by name or ECO code")
+        self.search.SetHint("Search opening name or ECO code")
+        self.search.Bind(wx.EVT_TEXT_ENTER, self._refresh)
+        self.search.Bind(wx.EVT_TEXT, self._refresh)
+        root.Add(self.search, 0, wx.ALL | wx.EXPAND, 8)
+        self.list = wx.ListCtrl(panel, style=wx.LC_REPORT | wx.LC_SINGLE_SEL)
+        self.list.SetName("Opening repertoire results")
+        for index, (label, width) in enumerate((("Opening", 260), ("ECO", 70), ("Color", 90), ("Games", 70), ("Score", 90), ("Last played", 110))):
+            self.list.InsertColumn(index, label, width=width)
+        self.list.Bind(wx.EVT_LIST_ITEM_SELECTED, self._select)
+        root.Add(self.list, 1, wx.ALL | wx.EXPAND, 8)
+        self.details = wx.TextCtrl(panel, style=wx.TE_MULTILINE | wx.TE_READONLY | wx.TE_WORDWRAP)
+        self.details.SetName("Selected opening results")
+        self.details.SetMinSize((-1, 100))
+        root.Add(self.details, 0, wx.ALL | wx.EXPAND, 8)
+        buttons = wx.BoxSizer(wx.HORIZONTAL)
+        browse_theory = wx.Button(panel, label="Browse theoretical opening database…")
+        browse_theory.SetName("Browse bundled theoretical openings")
+        browse_theory.Bind(wx.EVT_BUTTON, self._browse_theory)
+        buttons.Add(browse_theory, 0, wx.RIGHT, 8)
+        close = wx.Button(panel, wx.ID_OK, "Close")
+        close.Bind(wx.EVT_BUTTON, lambda _event: self.EndModal(wx.ID_OK))
+        buttons.Add(close, 0)
+        root.Add(buttons, 0, wx.ALIGN_RIGHT | wx.ALL, 8)
+        panel.SetSizer(root)
+        self._refresh()
+        self.search.SetFocus()
+
+    def _browse_theory(self, _event):
+        dialog = OpeningDatabaseDialog(self)
+        dialog.ShowModal()
+        dialog.Destroy()
+
+    def _refresh(self, _event=None):
+        term = self.search.GetValue().strip().casefold()
+        self._visible_records = [record for record in self.records
+                                 if not term or term in record["opening"].casefold()
+                                 or term in (record["eco"] or "").casefold()]
+        self.list.DeleteAllItems()
+        self.details.SetValue(f"{len(self._visible_records)} opening record(s). Select a row for results by outcome.")
+        for record in self._visible_records:
+            row = self.list.InsertItem(self.list.GetItemCount(), record["opening"])
+            score = "No completed games" if record["score_percent"] is None else f"{record['score_percent']:.1f}%"
+            values = (record["eco"] or "", record["color"].title(), str(record["games"]), score, record["last_played"] or "Unknown")
+            for column, value in enumerate(values, 1):
+                self.list.SetItem(row, column, value)
+            self.list.SetItemData(row, row)
+
+    def _select(self, event):
+        index = event.GetIndex()
+        if not 0 <= index < len(self._visible_records):
+            return
+        item = self._visible_records[index]
+        score = "unavailable: no completed games" if item["score_percent"] is None else f"{item['score_percent']:.1f}%"
+        self.details.SetValue(
+            f"{item['opening']}. ECO {item['eco'] or 'not recorded'}. Played as {item['color']}. "
+            f"{item['games']} games: {item['wins']} wins, {item['draws']} draws, "
+            f"{item['losses']} losses, {item['unfinished']} unfinished. Score: {score}. "
+            f"Last played: {item['last_played'] or 'date unknown'}."
+        )
+
+
+class OpeningDatabaseDialog(AccessibleDialog):
+    """Browse validated opening theory lines bundled with the application."""
+
+    def __init__(self, parent):
+        super().__init__(parent, title="Theoretical opening database", size=(1120, 760))
+        self._visible = []
+        self._selected_line = None
+        self._selected_ply = 0
+        panel = wx.Panel(self)
+        root = wx.BoxSizer(wx.VERTICAL)
+        root.Add(wx.StaticText(
+            panel,
+            label=("Search the bundled Lichess opening table by name or ECO. These reference lines are theory data; "
+                   "they are separate from your saved repertoire, previous results, and Stockfish choices."),
+        ), 0, wx.ALL | wx.EXPAND, 8)
+        self.search = wx.TextCtrl(panel, style=wx.TE_PROCESS_ENTER)
+        self.search.SetName("Search theoretical openings by name or ECO")
+        self.search.SetHint("Opening name or ECO code")
+        self.search.Bind(wx.EVT_TEXT_ENTER, self._refresh)
+        self.search.Bind(wx.EVT_TEXT, self._refresh)
+        root.Add(self.search, 0, wx.ALL | wx.EXPAND, 8)
+        self.more_button = wx.Button(panel, label="Show more openings")
+        self.more_button.SetName("Load the next page of theoretical openings")
+        self.more_button.Bind(wx.EVT_BUTTON, self._load_next_page)
+        root.Add(self.more_button, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
+        self.list = wx.ListCtrl(panel, style=wx.LC_REPORT | wx.LC_SINGLE_SEL)
+        self.list.SetName("Bundled theoretical opening lines")
+        for index, (label, width) in enumerate((("ECO", 70), ("Opening", 470), ("Plies", 70))):
+            self.list.InsertColumn(index, label, width=width)
+        self.list.Bind(wx.EVT_LIST_ITEM_SELECTED, self._select)
+        content = wx.BoxSizer(wx.HORIZONTAL)
+        content.Add(self.list, 1, wx.ALL | wx.EXPAND, 8)
+        board_column = wx.BoxSizer(wx.VERTICAL)
+        self.board = ChessBoardPanel(panel, announce=self._announce_board_square,
+                                     shortcut_pressed=self._handle_board_shortcut)
+        self.board.SetName("Theoretical opening replay board; use arrow keys to explore squares")
+        board_column.Add(self.board, 0, wx.ALL | wx.ALIGN_CENTER, 8)
+        navigation = wx.BoxSizer(wx.HORIZONTAL)
+        for label, name, handler in (
+            ("First", "Go to opening start", self._first),
+            ("Previous", "Previous opening move", self._previous),
+            ("Next", "Next opening move", self._next),
+            ("Last", "Go to opening end", self._last),
+        ):
+            button = wx.Button(panel, label=label)
+            button.SetName(name)
+            button.Bind(wx.EVT_BUTTON, handler)
+            navigation.Add(button, 0, wx.ALL, 3)
+        board_column.Add(navigation, 0, wx.ALIGN_CENTER | wx.BOTTOM, 6)
+        shortcuts = wx.Button(panel, label="Keyboard shortcuts…")
+        shortcuts.SetName("View and configure shared chessboard shortcuts")
+        shortcuts.Bind(wx.EVT_BUTTON, lambda _event: _show_board_shortcuts(
+            self, self.GetParent().database, self._announce_board_square
+        ))
+        board_column.Add(shortcuts, 0, wx.ALIGN_CENTER | wx.BOTTOM, 6)
+        content.Add(board_column, 0, wx.ALL | wx.ALIGN_CENTER_VERTICAL, 6)
+        root.Add(content, 1, wx.EXPAND)
+        self.details = wx.TextCtrl(panel, style=wx.TE_MULTILINE | wx.TE_READONLY | wx.TE_WORDWRAP)
+        self.details.SetName("Selected theoretical opening move line")
+        self.details.SetMinSize((-1, 110))
+        root.Add(self.details, 0, wx.ALL | wx.EXPAND, 8)
+        close = wx.Button(panel, wx.ID_OK, "Close")
+        close.SetDefault()
+        close.Bind(wx.EVT_BUTTON, lambda _event: self.EndModal(wx.ID_OK))
+        root.Add(close, 0, wx.ALIGN_RIGHT | wx.ALL, 8)
+        panel.SetSizer(root)
+        self._refresh()
+        self.search.SetFocus()
+
+    def _refresh(self, _event=None):
+        self._visible = []
+        self._offset = 0
+        self.list.DeleteAllItems()
+        self._load_page()
+
+    def _load_next_page(self, _event=None):
+        self._load_page()
+
+    def _load_page(self):
+        page = search_openings(self.search.GetValue(), limit=200, offset=self._offset)
+        self._visible.extend(page)
+        for line in page:
+            row = self.list.InsertItem(self.list.GetItemCount(), line.eco)
+            self.list.SetItem(row, 1, line.name)
+            self.list.SetItem(row, 2, str(len(line.moves_san)))
+            self.list.SetItemData(row, row)
+        self._offset += len(page)
+        self.more_button.Enable(len(page) == 200)
+        self.details.SetValue(
+            f"{len(self._visible)} bundled opening line(s) shown. "
+            f"{'Choose Show more openings for the next page. ' if len(page) == 200 else 'No more matching lines. ' }"
+            "Select a row to read its SAN moves. Source: Lichess chess-openings, CC0."
+        )
+
+    def _select(self, event):
+        index = event.GetIndex()
+        if not 0 <= index < len(self._visible):
+            return
+        line = self._visible[index]
+        self._selected_line = line
+        self._selected_ply = 0
+        self._show_ply(0)
+        turns = []
+        for ply in range(0, len(line.moves_san), 2):
+            move_number = ply // 2 + 1
+            white_move = line.moves_san[ply]
+            black_move = line.moves_san[ply + 1] if ply + 1 < len(line.moves_san) else None
+            turns.append(f"{move_number}. {white_move}" + (f" {move_number}... {black_move}" if black_move else ""))
+        line_text = " ".join(turns) if turns else "No moves are stored for this entry."
+        self.details.SetValue(
+            f"{line.name}. ECO {line.eco}. {len(line.moves_san)} plies. "
+            f"Theory line: {line_text} Source: Lichess chess-openings, CC0."
+        )
+
+    def _show_ply(self, ply):
+        line = self._selected_line
+        if line is None:
+            return
+        board = chess.Board()
+        last_move = None
+        for san in line.moves_san[:ply]:
+            last_move = board.parse_san(san)
+            board.push(last_move)
+        self._selected_ply = ply
+        self.board.set_position(board.fen(), last_move)
+        if ply and last_move is not None:
+            san = line.moves_san[ply - 1]
+            parent = self.GetParent()
+            move = _spoken_move(parent.database, san) if hasattr(parent, "database") else san
+            self._announce_board_square(f"Opening position {ply} of {len(line.moves_san)}. {move}.")
+        else:
+            self._announce_board_square(f"Opening starting position. {line.name}.")
+
+    def _announce_board_square(self, message):
+        announce = getattr(self.GetParent(), "announce_to_screen_reader", None)
+        if announce:
+            announce(message)
+
+    def _previous(self, _event=None):
+        if self._selected_line:
+            self._show_ply(max(0, self._selected_ply - 1))
+
+    def _next(self, _event=None):
+        if self._selected_line:
+            self._show_ply(min(len(self._selected_line.moves_san), self._selected_ply + 1))
+
+    def _first(self, _event=None):
+        self._show_ply(0)
+
+    def _last(self, _event=None):
+        if self._selected_line:
+            self._show_ply(len(self._selected_line.moves_san))
+
+    def _handle_board_shortcut(self, event):
+        callbacks = {"previous": self._previous, "next": self._next,
+                     "first": self._first, "last": self._last}
+        shortcut = _event_shortcut(event)
+        database = getattr(self.GetParent(), "database", None)
+        for action, callback in callbacks.items():
+            saved = (database.get_setting(f"keyboard.board.{action}", BOARD_SHORTCUT_DEFAULTS[action])
+                     if database else BOARD_SHORTCUT_DEFAULTS[action])
+            try:
+                saved = _normalize_shortcut(saved)
+            except ValueError:
+                saved = BOARD_SHORTCUT_DEFAULTS[action]
+            if shortcut == saved:
+                callback()
+                return True
+        return False
+
+
+class GameFiltersDialog(AccessibleDialog):
+    """Accessible result/date/rating filters and safe fixed sort choices."""
+
+    def __init__(self, parent, current):
+        super().__init__(parent, title="Filter saved games", size=(520, 520))
+        panel = wx.Panel(self)
+        root = wx.BoxSizer(wx.VERTICAL)
+        root.Add(wx.StaticText(panel, label="Ratings match either player. Date formats YYYY-MM-DD and YYYY.MM.DD are accepted."),
+                 0, wx.ALL | wx.EXPAND, 10)
+        self.result = wx.Choice(panel, choices=["All results", "White won", "Draw", "Black won", "Unfinished"])
+        result_values = (None, "1-0", "1/2-1/2", "0-1", "*")
+        result_value = current.get("result")
+        self.result.SetSelection(result_values.index(result_value) if result_value in result_values else 0)
+        self.result.SetName("Filter games by result")
+        self._add_row(panel, root, "Game result", self.result)
+        self.date_from = wx.TextCtrl(panel, value=current.get("date_from") or "")
+        self.date_from.SetName("Filter games on or after date")
+        self._add_row(panel, root, "Start date", self.date_from)
+        self.date_to = wx.TextCtrl(panel, value=current.get("date_to") or "")
+        self.date_to.SetName("Filter games on or before date")
+        self._add_row(panel, root, "End date", self.date_to)
+        self.min_rating = wx.TextCtrl(panel, value="" if current.get("min_rating") is None else str(current["min_rating"]))
+        self.min_rating.SetName("Minimum rating for either player")
+        self._add_row(panel, root, "Minimum rating", self.min_rating)
+        self.max_rating = wx.TextCtrl(panel, value="" if current.get("max_rating") is None else str(current["max_rating"]))
+        self.max_rating.SetName("Maximum rating for either player")
+        self._add_row(panel, root, "Maximum rating", self.max_rating)
+        self.time_control = wx.TextCtrl(panel, value=current.get("time_control") or "")
+        self.time_control.SetName("Filter by time control")
+        self._add_row(panel, root, "Time control contains", self.time_control)
+        self.player_color = wx.Choice(panel, choices=["Any color", "My games as White", "My games as Black"])
+        color_values = (None, "white", "black")
+        color_value = current.get("player_color")
+        self.player_color.SetSelection(color_values.index(color_value) if color_value in color_values else 0)
+        self.player_color.SetName("Filter by my color")
+        self._add_row(panel, root, "My color", self.player_color)
+        self.sort = wx.Choice(panel, choices=["Newest first", "Oldest first", "White player", "Black player", "Highest rating", "Result", "Opening"])
+        sort_values = ("date_desc", "date_asc", "white", "black", "rating_desc", "result", "opening")
+        self.sort.SetSelection(sort_values.index(current.get("sort_by", "date_desc")))
+        self.sort.SetName("Sort saved games")
+        self._add_row(panel, root, "Sort order", self.sort)
+        buttons = wx.StdDialogButtonSizer()
+        apply_button = wx.Button(panel, wx.ID_OK, "Apply filters")
+        apply_button.SetDefault()
+        buttons.AddButton(apply_button)
+        buttons.AddButton(wx.Button(panel, wx.ID_CANCEL, "Cancel"))
+        buttons.Realize()
+        root.Add(buttons, 0, wx.ALIGN_RIGHT | wx.ALL, 10)
+        panel.SetSizer(root)
+
+    @staticmethod
+    def _add_row(parent, sizer, label, control):
+        row = wx.BoxSizer(wx.HORIZONTAL)
+        row.Add(wx.StaticText(parent, label=label), 1, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 8)
+        row.Add(control, 2)
+        sizer.Add(row, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
+
+    def get_filters(self):
+        result_values = (None, "1-0", "1/2-1/2", "0-1", "*")
+        sort_values = ("date_desc", "date_asc", "white", "black", "rating_desc", "result", "opening")
+
+        def rating_value(control):
+            value = control.GetValue().strip()
+            if not value:
+                return None
+            try:
+                return int(value)
+            except ValueError as exc:
+                raise ValueError("Ratings must be whole numbers between 0 and 4000.") from exc
+
+        return {
+            "result": result_values[self.result.GetSelection()],
+            "date_from": self.date_from.GetValue().strip() or None,
+            "date_to": self.date_to.GetValue().strip() or None,
+            "min_rating": rating_value(self.min_rating),
+            "max_rating": rating_value(self.max_rating),
+            "time_control": self.time_control.GetValue().strip() or None,
+            "player_color": (None, "white", "black")[self.player_color.GetSelection()],
+            "sort_by": sort_values[self.sort.GetSelection()],
+        }
+
+
+class NewRecordingDialog(AccessibleDialog):
+    """Collect the two player labels before a manually recorded game starts."""
+
+    def __init__(self, parent):
+        super().__init__(parent, title="Start manual game recording", size=(460, 210))
+        panel = wx.Panel(self)
+        root = wx.BoxSizer(wx.VERTICAL)
+        self.white = wx.TextCtrl(panel, value="White player")
+        self.white.SetName("White player name")
+        self.black = wx.TextCtrl(panel, value="Black player")
+        self.black.SetName("Black player name")
+        for label, control in (("White player", self.white), ("Black player", self.black)):
+            row = wx.BoxSizer(wx.HORIZONTAL)
+            row.Add(wx.StaticText(panel, label=label), 1, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 8)
+            row.Add(control, 2)
+            root.Add(row, 0, wx.EXPAND | wx.ALL, 10)
+        buttons = wx.StdDialogButtonSizer()
+        start = wx.Button(panel, wx.ID_OK, "Start recording")
+        start.SetDefault()
+        buttons.AddButton(start)
+        buttons.AddButton(wx.Button(panel, wx.ID_CANCEL, "Cancel"))
+        buttons.Realize()
+        root.Add(buttons, 0, wx.ALIGN_RIGHT | wx.ALL, 10)
+        panel.SetSizer(root)
+        self.white.SetFocus()
+
+
+class ManualRecordingDialog(AccessibleDialog):
+    """Enter legal SAN moves, pause safely, and save the completed PGN."""
+
+    def __init__(self, parent, database, session_id):
+        session = database.get_recording(session_id)
+        if session is None:
+            raise KeyError(f"No recording session has ID {session_id}.")
+        super().__init__(parent, title=f"Recording: {session['white']} versus {session['black']}", size=(1020, 760))
+        self.database = database
+        self.session_id = session_id
+        self._session = session
+        self._view_ply = len(session["moves"])
+        panel = wx.Panel(self)
+        root = wx.BoxSizer(wx.VERTICAL)
+        root.Add(wx.StaticText(panel, label=f"{session['white']} versus {session['black']}. Enter moves in standard algebraic notation."),
+                 0, wx.ALL | wx.EXPAND, 10)
+        self.status = wx.StaticText(panel, label="Recording in progress." if session["status"] == "recording" else "Recording paused.")
+        self.status.SetName("Manual game recording status")
+        root.Add(self.status, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
+        body = wx.BoxSizer(wx.HORIZONTAL)
+        self.board = ChessBoardPanel(
+            panel, announce=self._announce, square_selected=self._select_board_square,
+            shortcut_pressed=self._dispatch_recording_shortcut,
+        )
+        self.board.SetName(
+            "Manual recording chessboard. Use arrow keys to explore; Enter on a source and destination to record a move."
+        )
+        body.Add(self.board, 2, wx.ALL | wx.EXPAND, 8)
+        details = wx.BoxSizer(wx.VERTICAL)
+        self.move_list = wx.ListBox(panel, choices=self._move_labels(), style=wx.LB_SINGLE)
+        self.move_list.SetName("Recorded moves in standard algebraic notation")
+        self.move_list.Bind(wx.EVT_LISTBOX, self._select_recorded_move)
+        details.Add(self.move_list, 2, wx.ALL | wx.EXPAND, 8)
+        self.position = wx.TextCtrl(panel, style=wx.TE_MULTILINE | wx.TE_READONLY | wx.TE_WORDWRAP)
+        self.position.SetName("Current position in manual recording")
+        details.Add(self.position, 1, wx.ALL | wx.EXPAND, 8)
+        body.Add(details, 1, wx.ALL | wx.EXPAND, 4)
+        root.Add(body, 1, wx.EXPAND)
+        entry_row = wx.BoxSizer(wx.HORIZONTAL)
+        self.san = wx.TextCtrl(panel, style=wx.TE_PROCESS_ENTER)
+        self.san.SetName("Enter next move in standard algebraic notation")
+        self.san.SetHint("For example: Nf3, exd5, or O-O")
+        self.san.Bind(wx.EVT_TEXT_ENTER, self._record_move)
+        self.record_button = wx.Button(panel, label="Record move")
+        self.record_button.SetName("Record this legal chess move")
+        self.record_button.Bind(wx.EVT_BUTTON, self._record_move)
+        entry_row.Add(self.san, 1, wx.RIGHT, 8)
+        entry_row.Add(self.record_button, 0)
+        root.Add(entry_row, 0, wx.EXPAND | wx.ALL, 10)
+        controls = wx.BoxSizer(wx.HORIZONTAL)
+        self.legal_moves_button = wx.Button(panel, label="List legal moves")
+        self.legal_moves_button.SetName("Read legal moves for the current recording position")
+        self.legal_moves_button.Bind(wx.EVT_BUTTON, self._show_legal_moves)
+        controls.Add(self.legal_moves_button, 0, wx.ALL, 4)
+        self.pause_button = wx.Button(panel, label="Pause recording" if session["status"] == "recording" else "Resume recording")
+        self.pause_button.SetName("Pause or resume this manual game recording")
+        self.pause_button.Bind(wx.EVT_BUTTON, self._toggle_pause)
+        controls.Add(self.pause_button, 0, wx.ALL, 4)
+        shortcut_button = wx.Button(panel, label="Keyboard shortcuts…")
+        shortcut_button.SetName("View and configure shared chessboard shortcuts")
+        shortcut_button.Bind(wx.EVT_BUTTON, lambda _event: _show_board_shortcuts(self, self.database, self._announce))
+        controls.Add(shortcut_button, 0, wx.ALL, 4)
+        self.result = wx.Choice(panel, choices=["Game unfinished", "White won", "Black won", "Draw"])
+        self.result.SetName("Game result when recording is finished")
+        self.result.SetSelection(0)
+        controls.Add(self.result, 0, wx.ALL | wx.ALIGN_CENTER_VERTICAL, 4)
+        finish = wx.Button(panel, label="Finish and save game")
+        finish.Bind(wx.EVT_BUTTON, self._finish)
+        controls.Add(finish, 0, wx.ALL, 4)
+        leave = wx.Button(panel, wx.ID_CANCEL, "Save and close")
+        leave.Bind(wx.EVT_BUTTON, self._leave)
+        controls.Add(leave, 0, wx.ALL, 4)
+        root.Add(controls, 0, wx.EXPAND | wx.ALL, 6)
+        panel.SetSizer(root)
+        self.Bind(wx.EVT_CLOSE, self._on_close)
+        self.Bind(wx.EVT_CHAR_HOOK, self._on_board_shortcut)
+        self._refresh_position()
+        self.board.squares[self.board._cursor_square].SetFocus()
+        if session["status"] == "paused":
+            self._set_move_controls(False)
+
+    def _move_labels(self):
+        return [f"Ply {move['ply']}: {move['san']}" for move in self._session["moves"]]
+
+    def _refresh_position(self):
+        self._session = self.database.get_recording(self.session_id)
+        self.board._selected_recording_square = None
+        self.move_list.Set(self._move_labels())
+        self._view_ply = min(max(0, self._view_ply), len(self._session["moves"]))
+        if self._view_ply:
+            self.move_list.SetSelection(self._view_ply - 1)
+        else:
+            self.move_list.SetSelection(wx.NOT_FOUND)
+        fen = self._session["initial_fen"] if self._view_ply == 0 else self._session["moves"][self._view_ply - 1]["fen"]
+        last_move = None
+        if self._view_ply:
+            try:
+                replay_board = chess.Board(self._session["initial_fen"])
+                for move in self._session["moves"][:self._view_ply]:
+                    last_move = replay_board.parse_san(move["san"])
+                    replay_board.push(last_move)
+                fen = replay_board.fen()
+            except (ValueError, KeyError):
+                last_move = None
+        self.board.set_position(fen, last_move)
+        style = self.database.get_setting("chess.position_announcement_style", "full")
+        self.position.SetValue(describe_position(fen, style=style))
+        side = "White" if chess.Board(fen).turn == chess.WHITE else "Black"
+        suffix = " Return to the last position to record the next move." if self._view_ply < len(self._session["moves"]) else ""
+        self.status.SetLabel(
+            f"{self._session['status'].capitalize()}. Viewing ply {self._view_ply} of {len(self._session['moves'])}. "
+            f"{side} to move.{suffix}"
+        )
+
+    def _announce(self, text):
+        announce = getattr(self.GetParent(), "announce_to_screen_reader", None)
+        if callable(announce):
+            announce(text)
+
+    def _select_recorded_move(self, _event):
+        selection = self.move_list.GetSelection()
+        if selection != wx.NOT_FOUND:
+            self._view_ply = selection + 1
+            self._refresh_position()
+
+    def _go_to_ply(self, ply):
+        self._view_ply = min(max(0, ply), len(self._session["moves"]))
+        self._refresh_position()
+        square = self.board.squares[self.board._cursor_square]
+        square.SetFocus()
+        self.board._announce_square(self.board._cursor_square)
+
+    def _on_board_shortcut(self, event):
+        if event.GetKeyCode() == wx.WXK_ESCAPE:
+            self._leave(None)
+            return
+        if wx.Window.FindFocus() not in self.board.squares.values():
+            event.Skip()
+            return
+        key = event.GetKeyCode()
+        if self._dispatch_recording_shortcut(event):
+            return
+        event.Skip()
+
+    def _dispatch_recording_shortcut(self, event):
+        key = event.GetKeyCode()
+        held = getattr(self, "_held_dialog_keys", set())
+        if key in held:
+            return True
+        shortcut = _event_shortcut(event)
+        actions = {
+            "previous": lambda: self._go_to_ply(self._view_ply - 1),
+            "next": lambda: self._go_to_ply(self._view_ply + 1),
+            "first": lambda: self._go_to_ply(0),
+            "last": lambda: self._go_to_ply(len(self._session["moves"])),
+            "position": lambda: self._announce(self.position.GetValue()),
+            "legal": lambda: self._show_legal_moves(None),
+            "status": lambda: self._announce(self.status.GetLabel()),
+            "flip": self._flip_board,
+        }
+        for action, callback in actions.items():
+            saved = self.database.get_setting(f"keyboard.board.{action}", BOARD_SHORTCUT_DEFAULTS[action])
+            try:
+                saved = _normalize_shortcut(saved)
+            except ValueError:
+                saved = BOARD_SHORTCUT_DEFAULTS[action]
+            if shortcut == saved:
+                held.add(key)
+                callback()
+                return True
+        return False
+
+    def _select_board_square(self, square, description):
+        if self._view_ply != len(self._session["moves"]):
+            self._announce(description + " Return to the last position before recording a move.")
+            return
+        if self._session["status"] != "recording":
+            self._announce("Resume recording before entering a move.")
+            return
+        board = chess.Board(self._session["current_fen"])
+        piece = board.piece_at(square)
+        if self.board._selected_recording_square is None:
+            if piece is None or piece.color != board.turn:
+                self._announce(description + " Choose a piece of the side to move first.")
+                return
+            self.board._selected_recording_square = square
+            self._announce(description + " Choose a legal destination square.")
+            return
+        source = self.board._selected_recording_square
+        choices = [move for move in board.legal_moves if move.from_square == source and move.to_square == square]
+        if not choices:
+            if piece is not None and piece.color == board.turn:
+                self.board._selected_recording_square = square
+                self._announce(description + " Selected as the new source square.")
+            else:
+                self.board._selected_recording_square = None
+                self._announce(description + " That is not a legal destination. Selection cleared.")
+            return
+        move = next((candidate for candidate in choices if candidate.promotion == chess.QUEEN), choices[0])
+        try:
+            self.database.append_recording_move(self.session_id, board.san(move))
+        except (ValueError, KeyError) as exc:
+            self._announce(f"Move not recorded: {exc}")
+            return
+        san = board.san(move)
+        self.board._selected_recording_square = None
+        self._view_ply = len(self._session["moves"]) + 1
+        self._refresh_position()
+        self._announce(f"Recorded {san}.")
+        self.board.squares[square].SetFocus()
+
+    def _set_move_controls(self, enabled):
+        self.san.Enable(enabled)
+        self.record_button.Enable(enabled)
+
+    def _record_move(self, _event):
+        if self._view_ply != len(self._session["moves"]):
+            wx.MessageBox("Return to the last position before recording the next move.",
+                          "Earlier position selected", wx.OK | wx.ICON_INFORMATION, self)
+            return
+        try:
+            self.database.append_recording_move(self.session_id, self.san.GetValue())
+        except (ValueError, KeyError) as exc:
+            wx.MessageBox(str(exc), "Move not recorded", wx.OK | wx.ICON_ERROR, self)
+            self.san.SetFocus()
+            return
+        self.san.SetValue("")
+        self._view_ply = len(self._session["moves"]) + 1
+        self._refresh_position()
+        self.board.squares[self.board._cursor_square].SetFocus()
+
+    def _toggle_pause(self, _event):
+        target = "paused" if self._session["status"] == "recording" else "recording"
+        self.database.set_recording_status(self.session_id, target)
+        self.pause_button.SetLabel("Resume recording" if target == "paused" else "Pause recording")
+        self._set_move_controls(target == "recording")
+        self._refresh_position()
+
+    def _flip_board(self):
+        self.board.flip()
+        self._announce("Board orientation flipped." if self.board._flipped else "Board orientation reset.")
+
+    def _show_legal_moves(self, _event):
+        board = chess.Board(self._session["initial_fen"])
+        for move in self._session["moves"][:self._view_ply]:
+            board.push_san(move["san"])
+        choices = list(legal_moves_san(board.fen()))
+        text = "Legal moves: " + (", ".join(choices) if choices else "none; this position is terminal.")
+        dialog = TextDisplayDialog(self, "Legal moves", text)
+        dialog.ShowModal()
+        dialog.Destroy()
+
+    def _finish(self, _event):
+        if not self._session["moves"]:
+            wx.MessageBox("Record at least one move before saving this game.", "No moves recorded", wx.OK | wx.ICON_INFORMATION, self)
+            return
+        result = ("*", "1-0", "0-1", "1/2-1/2")[self.result.GetSelection()]
+        try:
+            game_id = self.database.finish_recording(self.session_id, result)
+        except (ValueError, KeyError) as exc:
+            wx.MessageBox(str(exc), "Could not save recorded game", wx.OK | wx.ICON_ERROR, self)
+            return
+        self.EndModal(wx.ID_OK)
+        wx.MessageBox(f"Recorded game saved to the library as game {game_id}.", "Game saved", wx.OK | wx.ICON_INFORMATION, self.GetParent())
+
+    def _leave(self, _event):
+        if self._session["status"] == "recording":
+            self.database.set_recording_status(self.session_id, "paused")
+        self.EndModal(wx.ID_CANCEL)
+
+    def _on_close(self, event):
+        if self._session["status"] == "recording":
+            self.database.set_recording_status(self.session_id, "paused")
+        if event.CanVeto():
+            event.Veto()
+            self.EndModal(wx.ID_CANCEL)
+        else:
+            event.Skip()
+
+
+class MoveAnnouncementStyleDialog(AccessibleDialog):
+    """Choose whether chess moves are read as SAN, names, or both."""
+
+    _VALUES = ("san", "spoken", "both")
+    _LABELS = (
+        "Standard notation (Bc4, O-O, O-O-O)",
+        "Spoken piece names (bishop to c4, short castling, long castling)",
+        "Notation followed by spoken piece names",
+    )
+
+    def __init__(self, parent, current_style):
+        super().__init__(parent, title="Move announcement style", size=(600, 280))
+        panel = wx.Panel(self)
+        root = wx.BoxSizer(wx.VERTICAL)
+        root.Add(wx.StaticText(panel, label="Choose how moves are spoken during games and analysis."),
+                 0, wx.ALL | wx.EXPAND, 10)
+        self.style = wx.Choice(panel, choices=list(self._LABELS))
+        self.style.SetName("Chess move announcement style")
+        self.style.SetSelection(self._VALUES.index(current_style) if current_style in self._VALUES else 1)
+        root.Add(self.style, 0, wx.ALL | wx.EXPAND, 10)
+        root.Add(wx.StaticText(panel, label=(
+            "Examples: Bc4 → bishop to c4; O-O → short castling; O-O-O → long castling."
+        )), 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 10)
+        buttons = wx.StdDialogButtonSizer()
+        save = wx.Button(panel, wx.ID_OK, "Save")
+        save.SetDefault()
+        buttons.AddButton(save)
+        buttons.AddButton(wx.Button(panel, wx.ID_CANCEL, "Cancel"))
+        buttons.Realize()
+        root.Add(buttons, 0, wx.ALIGN_RIGHT | wx.ALL, 8)
+        panel.SetSizer(root)
+        self.style.SetFocus()
+
+    def get_value(self):
+        selection = self.style.GetSelection()
+        return self._VALUES[selection] if 0 <= selection < len(self._VALUES) else "spoken"
+
+
+class PositionAnnouncementStyleDialog(AccessibleDialog):
+    """Choose how much detail replay and recording positions speak."""
+
+    def __init__(self, parent, current_style):
+        super().__init__(parent, title="Position announcement style", size=(540, 270))
+        panel = wx.Panel(self)
+        root = wx.BoxSizer(wx.VERTICAL)
+        root.Add(wx.StaticText(panel, label="Choose how much detail to include when reading a position."),
+                 0, wx.ALL | wx.EXPAND, 10)
+        self._style_values = ("full", "summary", "ranks", "files", "threats")
+        self.style = wx.Choice(panel, choices=[
+            "Full piece list", "Compact side and piece-count summary", "Read rank by rank",
+            "Read file by file", "Attacked pieces, empty squares, and king safety",
+        ])
+        self.style.SetName("Position announcement detail")
+        self.style.SetSelection(self._style_values.index(current_style) if current_style in self._style_values else 0)
+        root.Add(self.style, 0, wx.ALL | wx.EXPAND, 10)
+        buttons = wx.StdDialogButtonSizer()
+        save = wx.Button(panel, wx.ID_OK, "Save")
+        save.SetDefault()
+        buttons.AddButton(save)
+        buttons.AddButton(wx.Button(panel, wx.ID_CANCEL, "Cancel"))
+        buttons.Realize()
+        root.Add(buttons, 0, wx.ALIGN_RIGHT | wx.ALL, 8)
+        panel.SetSizer(root)
+
+    def get_value(self):
+        selection = self.style.GetSelection()
+        return self._style_values[selection] if 0 <= selection < len(self._style_values) else "full"
+
+
+class BoardShortcutsDialog(AccessibleDialog):
+    """Edit unique direct keyboard bindings shared across chess boards."""
+
+    _LABELS: ClassVar[dict[str, str]] = {
+        "previous": "Previous move", "next": "Next move", "first": "First position", "last": "Last position",
+        "analyze": "Analyze position", "best": "Announce best move", "evaluation": "Announce evaluation",
+        "candidates": "Announce candidate lines", "legal": "List legal moves", "position": "Describe position",
+        "opening": "Announce opening", "status": "Announce game status", "coach": "Ask AI coach",
+        "flip": "Flip board", "variations": "Browse PGN variations",
+        "previous_branch": "Switch to previous PGN branch", "next_branch": "Switch to next PGN branch",
+        "play_best": "Play Stockfish best move (local/review boards only)",
+        "undo": "Undo local Stockfish turn", "new_game": "Start local Stockfish game",
+        "save_game": "Save local Stockfish game",
+    }
+
+    def __init__(self, parent, database):
+        super().__init__(parent, title="Board keyboard shortcuts", size=(680, 760))
+        self.database = database
+        panel = wx.Panel(self)
+        root = wx.BoxSizer(wx.VERTICAL)
+        root.Add(wx.StaticText(panel, label="Set a unique key or modifier+key for chess-board actions. Examples: a, shift+d, ctrl+home."),
+                 0, wx.ALL | wx.EXPAND, 10)
+        grid = wx.FlexGridSizer(cols=2, vgap=5, hgap=10)
+        grid.AddGrowableCol(1, 1)
+        self.controls = {}
+        for action, label in self._LABELS.items():
+            grid.Add(wx.StaticText(panel, label=label), 0, wx.ALIGN_CENTER_VERTICAL)
+            control = wx.TextCtrl(panel, value=database.get_setting(
+                f"keyboard.board.{action}", BOARD_SHORTCUT_DEFAULTS[action]
+            ))
+            control.SetName(f"Keyboard shortcut for {label}")
+            self.controls[action] = control
+            grid.Add(control, 1, wx.EXPAND)
+        root.Add(grid, 1, wx.LEFT | wx.RIGHT | wx.EXPAND, 12)
+        buttons = wx.StdDialogButtonSizer()
+        reset = wx.Button(panel, label="Restore defaults")
+        reset.Bind(wx.EVT_BUTTON, self._restore_defaults)
+        buttons.Add(reset, 0, wx.RIGHT, 8)
+        save = wx.Button(panel, wx.ID_OK, "Save")
+        save.SetDefault()
+        buttons.AddButton(save)
+        buttons.AddButton(wx.Button(panel, wx.ID_CANCEL, "Cancel"))
+        buttons.Realize()
+        root.Add(buttons, 0, wx.ALIGN_RIGHT | wx.ALL, 10)
+        panel.SetSizer(root)
+        self.controls["previous"].SetFocus()
+
+    def _restore_defaults(self, _event):
+        for action, value in BOARD_SHORTCUT_DEFAULTS.items():
+            self.controls[action].SetValue(value)
+
+    def save(self, database):
+        normalized = {action: _normalize_shortcut(control.GetValue())
+                      for action, control in self.controls.items()}
+        if len(set(normalized.values())) != len(normalized):
+            raise ValueError("Each board command must have a different shortcut.")
+        for action, value in normalized.items():
+            database.set_setting(f"keyboard.board.{action}", value)
+
+
+class GeneralSettingsDialog(AccessibleDialog):
+    """Persist startup destination and commonly used announcement preferences."""
+
+    def __init__(self, parent, database):
+        super().__init__(parent, title="General settings", size=(580, 390))
+        panel = wx.Panel(self)
+        root = wx.BoxSizer(wx.VERTICAL)
+        grid = wx.FlexGridSizer(cols=2, vgap=10, hgap=12)
+        grid.AddGrowableCol(1, 1)
+        grid.Add(wx.StaticText(panel, label="Language"), 0, wx.ALIGN_CENTER_VERTICAL)
+        self.language = wx.Choice(panel, choices=["English"])
+        self.language.SetName("Chess Assistant interface language")
+        self.language.SetSelection(0)
+        grid.Add(self.language, 1, wx.EXPAND)
+
+        grid.Add(wx.StaticText(panel, label="Startup view"), 0, wx.ALIGN_CENTER_VERTICAL)
+        self.startup_view = wx.Choice(panel, choices=["Game library", "Dashboard"])
+        self.startup_view.SetName("View shown when Chess Assistant opens")
+        saved_view = database.get_setting("general.startup_view", "library")
+        self.startup_view.SetSelection(1 if saved_view == "dashboard" else 0)
+        grid.Add(self.startup_view, 1, wx.EXPAND)
+
+        root.Add(grid, 0, wx.ALL | wx.EXPAND, 12)
+        self.position_style = wx.Choice(panel, choices=[
+            "Full piece list", "Compact side and piece-count summary", "Read rank by rank",
+            "Read file by file", "Attacked pieces, empty squares, and king safety",
+        ])
+        self.position_style.SetName("Default position announcement detail")
+        styles = ("full", "summary", "ranks", "files", "threats")
+        current_style = database.get_setting("chess.position_announcement_style", "full")
+        self.position_style.SetSelection(styles.index(current_style) if current_style in styles else 0)
+        style_row = wx.BoxSizer(wx.HORIZONTAL)
+        style_row.Add(wx.StaticText(panel, label="Position speech detail"), 1, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 10)
+        style_row.Add(self.position_style, 2)
+        root.Add(style_row, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 12)
+
+        self.live_announcements = wx.CheckBox(panel, label="Announce live game updates")
+        self.live_announcements.SetName("Announce live moves, status, and spectator analysis")
+        self.live_announcements.SetValue(_live_announcements_enabled(database))
+        root.Add(self.live_announcements, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 12)
+        self.announcement_priority = wx.Choice(panel, choices=[
+            "Normal", "Next (after the current utterance)", "Now (interrupt low-priority speech)",
+        ])
+        self.announcement_priority.SetName("NVDA speech priority for Chess Assistant announcements")
+        priorities = ("normal", "next", "now")
+        saved_priority = database.get_setting("accessibility.announcement_priority", "normal")
+        self.announcement_priority.SetSelection(priorities.index(saved_priority) if saved_priority in priorities else 0)
+        priority_row = wx.BoxSizer(wx.HORIZONTAL)
+        priority_row.Add(wx.StaticText(panel, label="NVDA announcement priority"), 1, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 10)
+        priority_row.Add(self.announcement_priority, 2)
+        root.Add(priority_row, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 12)
+        root.Add(wx.StaticText(panel, label=(
+            "English is currently the only interface language. "
+            "Remap NVDA shortcuts in Preferences → Input Gestures → Chess Assistant."
+        )), 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 12)
+        buttons = wx.StdDialogButtonSizer()
+        save = wx.Button(panel, wx.ID_OK, "Save")
+        save.SetDefault()
+        buttons.AddButton(save)
+        buttons.AddButton(wx.Button(panel, wx.ID_CANCEL, "Cancel"))
+        buttons.Realize()
+        root.Add(buttons, 0, wx.ALIGN_RIGHT | wx.ALL, 10)
+        panel.SetSizer(root)
+
+    def save(self, database):
+        database.set_setting("general.language", "en")
+        database.set_setting("general.startup_view", "dashboard" if self.startup_view.GetSelection() == 1 else "library")
+        styles = ("full", "summary", "ranks", "files", "threats")
+        selection = self.position_style.GetSelection()
+        database.set_setting("chess.position_announcement_style", styles[selection] if 0 <= selection < len(styles) else "full")
+        database.set_setting("live.announcements_enabled", str(self.live_announcements.GetValue()).lower())
+        priorities = ("normal", "next", "now")
+        selection = self.announcement_priority.GetSelection()
+        database.set_setting("accessibility.announcement_priority", priorities[selection] if 0 <= selection < len(priorities) else "normal")
+
+
+class SpeechSettingsDialog(AccessibleDialog):
+    """Choose whether Chess Assistant messages use speech, Braille, both, or neither."""
+
+    def __init__(self, parent, database):
+        super().__init__(parent, title="Speech and accessibility settings", size=(520, 240))
+        panel = wx.Panel(self)
+        root = wx.BoxSizer(wx.VERTICAL)
+        self.output_mode = wx.Choice(panel, choices=[
+            "Speech and Braille", "Speech only", "Braille only", "Silent (keep accessible status text)",
+        ])
+        self.output_mode.SetName("Chess Assistant speech and Braille output")
+        mode_values = ("both", "speech", "braille", "none")
+        current_mode = database.get_setting("accessibility.output_mode")
+        if current_mode not in mode_values:
+            legacy_enabled = database.get_setting("accessibility.speech_enabled", "true")
+            current_mode = "both" if (legacy_enabled or "true").casefold() == "true" else "none"
+        self.output_mode.SetSelection(mode_values.index(current_mode))
+        root.Add(self.output_mode, 0, wx.ALL | wx.EXPAND, 12)
+        root.Add(wx.StaticText(
+            panel,
+            label="Choose how NVDA presents announcements. Silent mode keeps status text and accessible controls available. Position detail is configured separately under Position announcement style.",
+        ), 0, wx.ALL | wx.EXPAND, 12)
+        buttons = wx.StdDialogButtonSizer()
+        save = wx.Button(panel, wx.ID_OK, "Save")
+        save.SetDefault()
+        buttons.AddButton(save)
+        buttons.AddButton(wx.Button(panel, wx.ID_CANCEL, "Cancel"))
+        buttons.Realize()
+        root.Add(buttons, 0, wx.ALIGN_RIGHT | wx.ALL, 8)
+        panel.SetSizer(root)
+
+    def save(self, database):
+        mode = ("both", "speech", "braille", "none")[self.output_mode.GetSelection()]
+        database.set_setting("accessibility.output_mode", mode)
+        database.set_setting("accessibility.speech_enabled", str(mode in {"both", "speech"}).lower())
+
+
+class LichessAccountSettingsDialog(AccessibleDialog):
+    """Username and optional API token form; token contents are never re-shown."""
+
+    def __init__(self, parent, database):
+        super().__init__(parent, title="Lichess account settings", size=(560, 320))
+        self.database = database
+        panel = wx.Panel(self)
+        root = wx.BoxSizer(wx.VERTICAL)
+        root.Add(wx.StaticText(panel, label=(
+            "The token is optional for public games and is stored in the credential vault. "
+            "Use board:play for real-time positions or study:read for live broadcasts. "
+            "These scopes permit API actions; this app only sends read requests."
+        )),
+                 0, wx.ALL | wx.EXPAND, 10)
+        username_label = wx.StaticText(panel, label="Lichess username")
+        self.username = wx.TextCtrl(panel, value=database.get_setting("lichess.username", "divine-9552") or "")
+        self.username.SetName("Lichess username")
+        self._add_row(panel, root, username_label, self.username)
+        token_label = wx.StaticText(panel, label="Personal API token (leave blank to keep current token)")
+        self.token = wx.TextCtrl(panel, style=wx.TE_PASSWORD)
+        self.token.SetName("Lichess personal API token")
+        self._add_row(panel, root, token_label, self.token)
+        self.remove_token = wx.CheckBox(panel, label="Remove the saved Lichess API token")
+        self.remove_token.SetName("Remove the saved Lichess API token")
+        root.Add(self.remove_token, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 12)
+        buttons = wx.StdDialogButtonSizer()
+        save = wx.Button(panel, wx.ID_OK, "Save")
+        save.SetDefault()
+        buttons.AddButton(save)
+        buttons.AddButton(wx.Button(panel, wx.ID_CANCEL, "Cancel"))
+        buttons.Realize()
+        root.Add(buttons, 0, wx.ALIGN_RIGHT | wx.ALL, 10)
+        panel.SetSizer(root)
+
+    @staticmethod
+    def _add_row(parent, sizer, label, control):
+        row = wx.BoxSizer(wx.HORIZONTAL)
+        row.Add(label, 1, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 8)
+        row.Add(control, 2)
+        sizer.Add(row, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 10)
+
+    def save(self):
+        username = self.username.GetValue().strip()
+        if not username:
+            raise ValueError("Enter a Lichess username.")
+        token = self.token.GetValue().strip()
+        if token and self.remove_token.GetValue():
+            raise ValueError("Enter a new token or choose to remove the saved token, not both.")
+        self.database.set_setting("lichess.username", username)
+        if token or self.remove_token.GetValue():
+            credentials = CredentialStore()
+            if token:
+                credentials.set("lichess_api_token", token)
+            else:
+                credentials.delete("lichess_api_token")
+        self.token.SetValue("")
+
+
+class StockfishSettingsDialog(AccessibleDialog):
+    """Accessible UCI resource and per-position search settings."""
+
+    def __init__(self, parent, database):
+        super().__init__(parent, title="Stockfish analysis settings", size=(560, 440))
+        self.database = database
+        panel = wx.Panel(self)
+        root = wx.BoxSizer(wx.VERTICAL)
+        root.Add(wx.StaticText(panel, label="Choose either fixed search depth or a time limit for position analysis."),
+                 0, wx.ALL | wx.EXPAND, 10)
+        grid = wx.FlexGridSizer(cols=2, vgap=8, hgap=10)
+        grid.AddGrowableCol(1, 1)
+        self.mode = wx.Choice(panel, choices=["Fixed depth", "Time limit"])
+        self.mode.SetName("Position analysis search limit mode")
+        self.mode.SetSelection(1 if database.get_setting("engine.limit_mode", "depth") == "time" else 0)
+        self.depth = wx.SpinCtrl(panel, min=1, max=99)
+        self.depth.SetName("Position analysis depth")
+        self.depth.SetValue(int(database.get_setting("engine.depth", "16")))
+        self.time_limit = wx.TextCtrl(panel, value=database.get_setting("engine.time_limit", "2.0"))
+        self.time_limit.SetName("Position analysis time limit in seconds")
+        self.threads = wx.SpinCtrl(panel, min=1, max=256)
+        self.threads.SetName("Stockfish engine threads")
+        self.threads.SetValue(int(database.get_setting("engine.threads", "1")))
+        self.hash_mb = wx.SpinCtrl(panel, min=16, max=65536)
+        self.hash_mb.SetName("Stockfish hash size in megabytes")
+        self.hash_mb.SetValue(int(database.get_setting("engine.hash_mb", "128")))
+        self.multipv = wx.SpinCtrl(panel, min=1, max=10)
+        self.multipv.SetName("Stockfish candidate move count")
+        self.multipv.SetValue(int(database.get_setting("engine.multipv", "3")))
+        self.live_interval = wx.Choice(panel, choices=["0.5 seconds", "1 second", "2 seconds"])
+        self.live_interval.SetName("Live analysis update interval")
+        try:
+            saved_interval = float(database.get_setting("engine.live_update_interval", "1.0"))
+        except ValueError:
+            saved_interval = 1.0
+        self.live_interval.SetSelection(min(range(3), key=lambda i: abs((0.5, 1.0, 2.0)[i] - saved_interval)))
+        for label, control in (
+            ("Search limit mode", self.mode), ("Depth (1 to 99)", self.depth),
+            ("Time limit (0.05 to 300 seconds)", self.time_limit), ("Threads (1 to 256)", self.threads),
+            ("Hash (16 to 65536 MB)", self.hash_mb), ("Candidate moves (1 to 10)", self.multipv),
+            ("Live update interval", self.live_interval),
+        ):
+            grid.Add(wx.StaticText(panel, label=label), 0, wx.ALIGN_CENTER_VERTICAL)
+            grid.Add(control, 1, wx.EXPAND)
+        root.Add(grid, 1, wx.ALL | wx.EXPAND, 12)
+        buttons = wx.StdDialogButtonSizer()
+        save = wx.Button(panel, wx.ID_OK, "Save")
+        save.SetDefault()
+        buttons.AddButton(save)
+        buttons.AddButton(wx.Button(panel, wx.ID_CANCEL, "Cancel"))
+        buttons.Realize()
+        root.Add(buttons, 0, wx.ALIGN_RIGHT | wx.ALL, 10)
+        panel.SetSizer(root)
+
+    def save(self):
+        try:
+            seconds = float(self.time_limit.GetValue())
+        except ValueError as exc:
+            raise ValueError("Enter a numeric time limit between 0.05 and 300 seconds.") from exc
+        if not 0.05 <= seconds <= 300:
+            raise ValueError("Time limit must be between 0.05 and 300 seconds.")
+        self.database.set_setting("engine.limit_mode", "time" if self.mode.GetSelection() == 1 else "depth")
+        self.database.set_setting("engine.depth", str(self.depth.GetValue()))
+        self.database.set_setting("engine.time_limit", str(seconds))
+        self.database.set_setting("engine.threads", str(self.threads.GetValue()))
+        self.database.set_setting("engine.hash_mb", str(self.hash_mb.GetValue()))
+        self.database.set_setting("engine.multipv", str(self.multipv.GetValue()))
+        self.database.set_setting("engine.live_update_interval", ("0.5", "1.0", "2.0")[self.live_interval.GetSelection()])
+
+
+class GameAnalysisSettingsDialog(AccessibleDialog):
+    """Accessible thresholds and fixed depth for whole-game evaluation reviews."""
+
+    def __init__(self, parent, database):
+        super().__init__(parent, title="Whole-game analysis settings", size=(440, 300))
+        self.database = database
+        panel = wx.Panel(self)
+        root = wx.BoxSizer(wx.VERTICAL)
+        self.depth = self._field(panel, root, "Engine depth per position", "engine.game_depth", "14", 1, 30)
+        self.inaccuracy = self._field(panel, root, "Inaccuracy threshold (centipawns)", "analysis.inaccuracy_cp", "50", 0, 3000)
+        self.mistake = self._field(panel, root, "Mistake threshold (centipawns)", "analysis.mistake_cp", "100", 1, 3000)
+        self.blunder = self._field(panel, root, "Blunder threshold (centipawns)", "analysis.blunder_cp", "300", 2, 3000)
+        buttons = wx.StdDialogButtonSizer()
+        save = wx.Button(panel, wx.ID_OK, "Save")
+        save.SetDefault()
+        buttons.AddButton(save)
+        buttons.AddButton(wx.Button(panel, wx.ID_CANCEL, "Cancel"))
+        buttons.Realize()
+        root.Add(buttons, 0, wx.ALIGN_RIGHT | wx.ALL, 10)
+        panel.SetSizer(root)
+
+    def _field(self, parent, sizer, label, key, default, minimum, maximum):
+        control = wx.SpinCtrl(parent, min=minimum, max=maximum)
+        control.SetName(label)
+        control.SetValue(int(self.database.get_setting(key, default)))
+        row = wx.BoxSizer(wx.HORIZONTAL)
+        row.Add(wx.StaticText(parent, label=label), 1, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 8)
+        row.Add(control, 0)
+        sizer.Add(row, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.TOP, 10)
+        return control
+
+    def save(self):
+        inaccuracy = self.inaccuracy.GetValue()
+        mistake = self.mistake.GetValue()
+        blunder = self.blunder.GetValue()
+        if not inaccuracy < mistake < blunder:
+            raise ValueError("Thresholds must satisfy inaccuracy < mistake < blunder.")
+        self.database.set_setting("engine.game_depth", str(self.depth.GetValue()))
+        self.database.set_setting("analysis.inaccuracy_cp", str(inaccuracy))
+        self.database.set_setting("analysis.mistake_cp", str(mistake))
+        self.database.set_setting("analysis.blunder_cp", str(blunder))
+
+
+class AICoachPromptDialog(AccessibleDialog):
+    """Choose an AI response style and enter an optional one-turn question."""
+
+    _VALUES = ("coach", "super_gm", "move_by_move", "commentator")
+    _LABELS = ("Coach", "Super GM analysis", "Move-by-move review", "Live commentator")
+
+    def __init__(self, parent, prompt, current_preset):
+        super().__init__(parent, title="Ask AI chess assistant", size=(620, 390))
+        panel = wx.Panel(self)
+        root = wx.BoxSizer(wx.VERTICAL)
+        root.Add(wx.StaticText(panel, label="Choose how the AI should analyze this position or game."),
+                 0, wx.ALL | wx.EXPAND, 10)
+        self.preset = wx.Choice(panel, choices=list(self._LABELS))
+        self.preset.SetName("AI response style preset")
+        self.preset.SetSelection(self._VALUES.index(current_preset) if current_preset in self._VALUES else 0)
+        root.Add(self.preset, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 10)
+        self.question = wx.TextCtrl(panel, value=prompt, style=wx.TE_MULTILINE | wx.TE_WORDWRAP, size=(-1, 150))
+        self.question.SetName("Question for AI chess assistant")
+        root.Add(self.question, 1, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 10)
+        root.Add(wx.StaticText(panel, label=(
+            "Move-by-move review uses the available game record. Live commentator gives commentary for the "
+            "current position; ask again after new moves for updated commentary."
+        )), 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 10)
+        buttons = wx.StdDialogButtonSizer()
+        ask = wx.Button(panel, wx.ID_OK, "Ask")
+        ask.SetDefault()
+        buttons.AddButton(ask)
+        buttons.AddButton(wx.Button(panel, wx.ID_CANCEL, "Cancel"))
+        buttons.Realize()
+        root.Add(buttons, 0, wx.ALIGN_RIGHT | wx.ALL, 8)
+        panel.SetSizer(root)
+        self.question.SetFocus()
+
+    def get_values(self):
+        index = self.preset.GetSelection()
+        preset = self._VALUES[index] if 0 <= index < len(self._VALUES) else "coach"
+        question = self.question.GetValue().strip()
+        if not question:
+            question = {
+                "coach": "Explain the key plans and the best practical continuation.",
+                "super_gm": "Analyze the position deeply: compare candidate moves, concrete lines, and the opponent's best reply.",
+                "move_by_move": "Review the available game move by move and explain the important turning points and improvements.",
+                "commentator": "Give concise live broadcast commentary on this position, the latest move, and both players' plans.",
+            }[preset]
+        return question, preset
+
+
+class AICoachSettingsDialog(AccessibleDialog):
+    """Accessible form for endpoint settings and a masked credential entry."""
+
+    def __init__(self, parent, database):
+        super().__init__(parent, title="AI coach settings", size=(620, 560))
+        self.database = database
+        panel = wx.Panel(self)
+        root = wx.BoxSizer(wx.VERTICAL)
+        grid = wx.FlexGridSizer(cols=2, vgap=8, hgap=10)
+        grid.AddGrowableCol(1, 1)
+        self.endpoint = wx.TextCtrl(panel, value=database.get_setting("ai.endpoint", "") or "")
+        self.model = wx.TextCtrl(panel, value=database.get_setting("ai.model", "") or "")
+        self.temperature = wx.TextCtrl(panel, value=database.get_setting("ai.temperature", "") or "")
+        self.max_tokens = wx.TextCtrl(panel, value=database.get_setting("ai.max_output_tokens", "600") or "600")
+        self.timeout = wx.TextCtrl(panel, value=database.get_setting("ai.timeout", "30") or "30")
+        self.api_key = wx.TextCtrl(panel, style=wx.TE_PASSWORD)
+        self.api_key.SetHint("Leave blank to keep the saved key")
+        self.instructions = wx.TextCtrl(panel, value=database.get_setting("ai.instructions", "") or "",
+                                        style=wx.TE_MULTILINE | wx.TE_WORDWRAP, size=(-1, 90))
+        for label, control in (("API endpoint (blank uses SDK default)", self.endpoint),
+                               ("Model name", self.model), ("Temperature (blank uses model default)", self.temperature),
+                               ("Maximum output tokens", self.max_tokens), ("Timeout in seconds", self.timeout),
+                               ("API key (stored securely)", self.api_key), ("Coaching instructions", self.instructions)):
+            control.SetName(label)
+            grid.Add(wx.StaticText(panel, label=label), 0, wx.ALIGN_CENTER_VERTICAL)
+            grid.Add(control, 1, wx.EXPAND)
+        root.Add(grid, 1, wx.ALL | wx.EXPAND, 12)
+        self.nvidia_preset = wx.Button(panel, label="Use NVIDIA hosted API endpoint")
+        self.nvidia_preset.SetName("Use NVIDIA hosted API endpoint https://integrate.api.nvidia.com/v1")
+        self.nvidia_preset.Bind(wx.EVT_BUTTON, self._use_nvidia_endpoint)
+        root.Add(self.nvidia_preset, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 12)
+        root.Add(wx.StaticText(panel, label=(
+            "Enter an NVIDIA model ID from its API catalog. The API key is stored in Windows Credential Manager; "
+            "the NVIDIA-compatible request uses max_tokens."
+        )), 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 12)
+        self.streaming = wx.CheckBox(panel, label="Use streamed API responses")
+        self.streaming.SetName("Use streamed API responses")
+        self.streaming.SetValue(database.get_setting("ai.streaming", "false").casefold() == "true")
+        self.remove_key = wx.CheckBox(panel, label="Remove the saved API key")
+        self.remove_key.SetName("Remove the saved AI API key")
+        root.Add(self.streaming, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 12)
+        root.Add(self.remove_key, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 12)
+        buttons = wx.StdDialogButtonSizer()
+        save = wx.Button(panel, wx.ID_OK, "Save")
+        save.SetDefault()
+        buttons.AddButton(save)
+        buttons.AddButton(wx.Button(panel, wx.ID_CANCEL, "Cancel"))
+        buttons.Realize()
+        root.Add(buttons, 0, wx.ALIGN_RIGHT | wx.ALL, 12)
+        panel.SetSizer(root)
+
+    def _use_nvidia_endpoint(self, _event):
+        self.endpoint.SetValue("https://integrate.api.nvidia.com/v1")
+
+    def save(self):
+        model = self.model.GetValue().strip()
+        if not model:
+            raise ValueError("Enter an AI model name.")
+        temperature = self.temperature.GetValue().strip()
+        if temperature:
+            parsed_temperature = float(temperature)
+            if not 0 <= parsed_temperature <= 2:
+                raise ValueError("Temperature must be between 0 and 2.")
+        max_tokens = int(self.max_tokens.GetValue())
+        timeout = int(self.timeout.GetValue())
+        if not 1 <= max_tokens <= 16000:
+            raise ValueError("Maximum output tokens must be between 1 and 16000.")
+        if not 1 <= timeout <= 600:
+            raise ValueError("Timeout must be between 1 and 600 seconds.")
+        secret = self.api_key.GetValue()
+        if secret and self.remove_key.GetValue():
+            raise ValueError("Enter a new key or choose to remove the saved key, not both.")
+        if secret or self.remove_key.GetValue():
+            credentials = CredentialStore()
+            if secret:
+                credentials.set("openai_api_key", secret)
+            else:
+                credentials.delete("openai_api_key")
+        values = {
+            "ai.endpoint": self.endpoint.GetValue().strip(),
+            "ai.model": model,
+            "ai.temperature": temperature,
+            "ai.max_output_tokens": str(max_tokens),
+            "ai.timeout": str(timeout),
+            "ai.streaming": str(self.streaming.GetValue()).lower(),
+            "ai.instructions": self.instructions.GetValue(),
+        }
+        for key, value in values.items():
+            self.database.set_setting(key, value)
+        self.api_key.SetValue("")
+
+
+class CoachAnswerDialog(AccessibleDialog):
+    """Large, selectable answer text for accessible review."""
+
+    def __init__(self, parent, answer):
+        super().__init__(parent, title="AI chess coach response", size=(700, 520))
+        self._destroyed = False
+        self.Bind(wx.EVT_WINDOW_DESTROY, self._on_destroy)
+        panel = wx.Panel(self)
+        root = wx.BoxSizer(wx.VERTICAL)
+        root.Add(wx.StaticText(panel, label="AI-generated coaching; this is not a Stockfish result."),
+                 0, wx.ALL | wx.EXPAND, 10)
+        self.answer = wx.TextCtrl(panel, value=answer, style=wx.TE_MULTILINE | wx.TE_READONLY | wx.TE_WORDWRAP)
+        self.answer.SetName("AI coach response")
+        root.Add(self.answer, 1, wx.ALL | wx.EXPAND, 10)
+        self.close_button = wx.Button(panel, wx.ID_OK, "Close")
+        self.close_button.Bind(wx.EVT_BUTTON, lambda _event: self.EndModal(wx.ID_OK))
+        root.Add(self.close_button, 0, wx.ALIGN_RIGHT | wx.ALL, 8)
+        panel.SetSizer(root)
+        self.answer.SetFocus()
+
+    def set_generating(self):
+        self._raw_answer = ""
+        self.answer.SetValue("Waiting for the AI coach. The response will appear here as it arrives.")
+        self.close_button.Disable()
+
+    def append_chunk(self, chunk):
+        if not self._destroyed:
+            self._raw_answer = getattr(self, "_raw_answer", "") + chunk
+            self.answer.SetValue(_markdown_to_plain_text(self._raw_answer))
+            self.answer.SetInsertionPointEnd()
+
+    def finish(self, answer):
+        if self._destroyed:
+            return
+        self.answer.SetValue(_markdown_to_plain_text(answer))
+        self.close_button.Enable()
+        self.close_button.SetFocus()
+
+    def _on_destroy(self, event):
+        if event.GetEventObject() is self:
+            self._destroyed = True
+        event.Skip()
+
+
+class DashboardDialog(AccessibleDialog):
+    """Keyboard-first snapshot of known connection, game, engine, and storage state."""
+
+    def __init__(self, parent, title, report, *, fen=None, live_frame=None):
+        self._watch_live = bool(
+            fen or (live_frame and (live_frame._lichess_monitor_stop is not None
+                                    or live_frame._uia_monitor_stop is not None))
+        )
+        super().__init__(parent, title=title, size=(820, 850 if self._watch_live else 600))
+        self._live_frame = live_frame
+        self._last_live_fen = None
+        panel = wx.Panel(self)
+        root = wx.BoxSizer(wx.VERTICAL)
+        if self._watch_live:
+            board = ChessBoardPanel(
+                panel, announce=getattr(parent, "announce_to_screen_reader", None),
+                shortcut_pressed=self._dispatch_live_shortcut,
+            )
+            board.SetName("Current monitored live chessboard; use arrow keys to explore squares")
+            board.set_position(fen or chess.STARTING_FEN)
+            root.Add(board, 0, wx.ALIGN_CENTER | wx.ALL, 8)
+            self._board = board
+            if live_frame is not None:
+                shortcut_button = wx.Button(panel, label="Keyboard shortcuts…")
+                shortcut_button.SetName("View and configure shared chessboard shortcuts")
+                shortcut_button.Bind(wx.EVT_BUTTON, lambda _event: _show_board_shortcuts(
+                    self, live_frame.database, live_frame.announce_to_screen_reader
+                ))
+                root.Add(shortcut_button, 0, wx.ALIGN_CENTER | wx.BOTTOM, 6)
+            self._live_status = wx.StaticText(panel, label="Live position is updating…")
+            self._live_status.SetName("Live game dashboard status, clocks, and engine analysis")
+            root.Add(self._live_status, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
+            self._last_live_fen = fen
+        self.report = wx.TextCtrl(panel, value=report,
+                                  style=wx.TE_MULTILINE | wx.TE_READONLY | wx.TE_WORDWRAP)
+        self.report.SetName("Chess assistant dashboard status report")
+        root.Add(self.report, 1, wx.ALL | wx.EXPAND, 10)
+        close = wx.Button(panel, wx.ID_OK, "Close")
+        close.SetDefault()
+        close.Bind(wx.EVT_BUTTON, lambda _event: self.EndModal(wx.ID_OK))
+        root.Add(close, 0, wx.ALIGN_RIGHT | wx.ALL, 8)
+        panel.SetSizer(root)
+        self.Bind(wx.EVT_WINDOW_DESTROY, self._on_destroy)
+        if self._watch_live:
+            board.squares[board._cursor_square].SetFocus()
+            self._timer = wx.Timer(self)
+            self.Bind(wx.EVT_TIMER, self._refresh_live_position, self._timer)
+            self._timer.Start(500)
+            self.Bind(wx.EVT_CHAR_HOOK, self._on_live_shortcut)
+            self._refresh_live_position(None)
+        else:
+            self.report.SetFocus()
+
+    def _refresh_live_position(self, _event):
+        frame = self._live_frame
+        if frame is None or frame.IsBeingDeleted():
+            return
+        snapshot = ((frame._live_game_snapshot if frame._lichess_monitor_stop is not None else None)
+                    or (frame._uia_live_snapshot if frame._uia_monitor_stop is not None else None))
+        if not snapshot or not snapshot.get("fen"):
+            self._live_status.SetLabel("Waiting for a verified live chess position.")
+            return
+        fen = snapshot["fen"]
+        if fen != self._last_live_fen:
+            move_uci = snapshot.get("last_move_uci")
+            try:
+                last_move = chess.Move.from_uci(move_uci) if move_uci else None
+            except ValueError:
+                last_move = None
+            self._board.set_position(fen, last_move)
+            self._last_live_fen = fen
+        board = chess.Board(fen)
+        clocks = []
+        for color, key in (("White", "white_clock_ms"), ("Black", "black_clock_ms")):
+            milliseconds = snapshot.get(key)
+            if isinstance(milliseconds, int) and milliseconds >= 0:
+                seconds = milliseconds // 1000
+                clocks.append(f"{color} {seconds // 60}:{seconds % 60:02d}")
+        pieces = [
+            f"{snapshot.get('white') or 'Unknown'} versus {snapshot.get('black') or 'Unknown'}",
+            f"{snapshot.get('status') or 'In progress'}; {'White' if board.turn else 'Black'} to move",
+            f"ply {snapshot.get('move_count', snapshot.get('ply', 0))}",
+        ]
+        if clocks:
+            pieces.append("clocks " + ", ".join(clocks))
+        analysis = snapshot.get("spectator_analysis") or {}
+        if analysis.get("fen") == fen:
+            pieces.extend((
+                f"White evaluation {analysis.get('white_eval', 'unavailable')}",
+                f"Black evaluation {analysis.get('black_eval', 'unavailable')}",
+                f"best move {analysis.get('best_move', 'unavailable')}",
+                f"candidate lines {analysis.get('candidate_lines') or 'unavailable'}",
+            ))
+        else:
+            pieces.append("Stockfish evaluation pending or disabled")
+        self._live_status.SetLabel(". ".join(pieces) + ".")
+
+    def _on_live_shortcut(self, event):
+        if self._dispatch_live_shortcut(event):
+            return
+        event.Skip()
+
+    def _dispatch_live_shortcut(self, event):
+        key_code = event.GetKeyCode()
+        held = getattr(self, "_held_dialog_keys", set())
+        if key_code in held:
+            return True
+        actions = {
+            "analyze": "_analyze_position", "best": "_gesture_announce_best_move",
+            "evaluation": "_gesture_announce_evaluation", "position": "_gesture_announce_position",
+            "candidates": "_gesture_announce_candidates", "status": "_gesture_announce_game_status",
+            "opening": "_gesture_announce_opening", "coach": "_ask_coach",
+        }
+        shortcut = _event_shortcut(event)
+        database = self._live_frame.database
+        for action_name, action in actions.items():
+            saved = database.get_setting(f"keyboard.board.{action_name}", BOARD_SHORTCUT_DEFAULTS[action_name])
+            try:
+                saved = _normalize_shortcut(saved)
+            except ValueError:
+                saved = BOARD_SHORTCUT_DEFAULTS[action_name]
+            if shortcut == saved:
+                held.add(key_code)
+                self._live_frame.dispatch_game_action(action)
+                return True
+        saved_flip = database.get_setting("keyboard.board.flip", BOARD_SHORTCUT_DEFAULTS["flip"])
+        try:
+            saved_flip = _normalize_shortcut(saved_flip)
+        except ValueError:
+            saved_flip = BOARD_SHORTCUT_DEFAULTS["flip"]
+        if shortcut == saved_flip:
+            held.add(key_code)
+            self._board.flip()
+            return True
+        return False
+
+    def _on_destroy(self, event):
+        if event.GetEventObject() is self and hasattr(self, "_timer"):
+            self._timer.Stop()
+        event.Skip()
+
+
+class TextDisplayDialog(AccessibleDialog):
+    """Read-only, selectable long-form text for history and reports."""
+
+    def __init__(self, parent, title, text):
+        super().__init__(parent, title=title, size=(700, 500))
+        panel = wx.Panel(self)
+        root = wx.BoxSizer(wx.VERTICAL)
+        self.content = wx.TextCtrl(panel, value=text, style=wx.TE_MULTILINE | wx.TE_READONLY | wx.TE_WORDWRAP)
+        self.content.SetName(title)
+        root.Add(self.content, 1, wx.ALL | wx.EXPAND, 10)
+        close = wx.Button(panel, wx.ID_OK, "Close")
+        close.Bind(wx.EVT_BUTTON, lambda _event: self.EndModal(wx.ID_OK))
+        root.Add(close, 0, wx.ALIGN_RIGHT | wx.ALL, 8)
+        panel.SetSizer(root)
+        self.content.SetFocus()
+
+
+class PGNVariationDialog(AccessibleDialog):
+    """Browse PGN branches as selectable SAN lines without changing replay state."""
+
+    def __init__(self, parent, variations: list[PGNVariation], truncated: bool = False):
+        super().__init__(parent, title="Saved PGN variations", size=(720, 460))
+        panel = wx.Panel(self)
+        root = wx.BoxSizer(wx.VERTICAL)
+        note = "Select an alternate branch to read its SAN continuation. Main-line replay and saved analysis are unchanged."
+        if truncated:
+            note += " Output was truncated at the configured safety limit."
+        root.Add(wx.StaticText(panel, label=note), 0, wx.ALL | wx.EXPAND, 8)
+        self.lines = variations
+        self.list = wx.ListBox(panel, choices=[line.label for line in variations], style=wx.LB_SINGLE)
+        self.list.SetName("Alternate PGN variations")
+        self.list.Bind(wx.EVT_LISTBOX, self._select)
+        root.Add(self.list, 1, wx.ALL | wx.EXPAND, 8)
+        self.details = wx.TextCtrl(panel, style=wx.TE_MULTILINE | wx.TE_READONLY | wx.TE_WORDWRAP)
+        self.details.SetName("Selected variation SAN continuation")
+        self.details.SetMinSize((-1, 100))
+        root.Add(self.details, 0, wx.ALL | wx.EXPAND, 8)
+        close = wx.Button(panel, wx.ID_OK, "Close")
+        close.SetDefault()
+        close.Bind(wx.EVT_BUTTON, lambda _event: self.EndModal(wx.ID_OK))
+        root.Add(close, 0, wx.ALIGN_RIGHT | wx.ALL, 8)
+        panel.SetSizer(root)
+        self.list.SetSelection(0)
+        self._select(None)
+        self.list.SetFocus()
+
+    def _select(self, _event):
+        index = self.list.GetSelection()
+        if 0 <= index < len(self.lines):
+            variation = self.lines[index]
+            self.details.SetValue(f"{variation.label}. SAN continuation: {variation.san_line}")
