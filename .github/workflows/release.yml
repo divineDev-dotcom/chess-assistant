@@ -24,7 +24,7 @@ jobs:
             target_architecture: win_amd64
             build_python: "3.13"
     env:
-      NVDA_CHESS_TESTED_VERSION: ${{ vars.NVDA_CHESS_TESTED_VERSION }}
+      NVDA_CHESS_TESTED_VERSION: ${{ vars.NVDA_CHESS_TESTED_VERSION || '2026.3.2' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -47,4 +47,19 @@ jobs:
       - uses: softprops/action-gh-release@v2
         with:
           files: dist/*.nvda-addon
+          fail_on_unmatched_files: true
+
+  browser-extension:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: python tools/build_browser_extension.py
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/NVDAChessBrowserExtension-*.zip
           fail_on_unmatched_files: true

@@ -43,7 +43,50 @@ An accessible, keyboard-first chess assistant for Windows and NVDA users. Versio
 - The NVDA test package can include an official portable Stockfish 19 Windows x86-64 universal engine, with its GPL license and exact source-release pointer; bundled engines are selected automatically.
 - Whole-game review uses fixed-depth evaluation loss estimates; the user can configure thresholds and cancel between position evaluations.
 
-Declared minimum compatibility is NVDA 2024.1. NVDA runtime testing is still required before setting a last-tested version or publishing a release. CI builds CPython 3.11 packages for 32- and 64-bit NVDA and CPython 3.13 packages for 64-bit NVDA.
+The add-on manifest declares minimum NVDA 2024.1 and last-tested NVDA 2026.3.2. CI builds CPython 3.11 packages for 32- and 64-bit NVDA and CPython 3.13 packages for 64-bit NVDA. The CI runtime-test packages deliberately mark their manifest as untested; release packages carry the declared last-tested version.
+
+## Install and configure
+
+### Install the NVDA add-on
+
+Download the `.nvda-addon` file from the GitHub release that matches NVDA's Python runtime and architecture:
+
+- NVDA 2024.x–2025.x: CPython 3.11 (`cp311`), 32-bit or 64-bit.
+- NVDA 2026.1–2026.3.2: CPython 3.13 (`cp313`), 64-bit.
+
+In NVDA, open **NVDA menu → Tools → Manage add-ons → Install from external source**, choose the downloaded file, confirm, and restart NVDA. Open Chess Assistant with **NVDA+Shift+Alt+C** or **NVDA menu → Tools → Chess Assistant**. The add-on includes the Stockfish engine and starts it as a background subprocess when needed.
+
+### Install the Chrome or Edge extension
+
+1. Install and restart the NVDA add-on first.
+2. Download the `NVDAChessBrowserExtension-<version>.zip` release asset and extract it to a permanent folder. The `manifest.json` file must be at the root of that folder.
+3. In Chess Assistant choose **File → Install browser extension**, select Chrome or Edge, then select the extracted extension folder. The assistant installs and registers the Native Messaging host for the selected browser and opens its extension page.
+4. On that page enable **Developer mode**, choose **Load unpacked**, and select the same extracted folder. Restart the browser after loading.
+5. Open a Lichess analysis/study page or a chess page. Activate the extension from the browser toolbar and choose **Send selected chess page**. In Chess Assistant choose **File → Import browser chess page**, then select the queued page to import it.
+
+The extension asks only for `activeTab`, `scripting`, and `nativeMessaging`. It reads page text only after you activate it; it does not watch tabs or interact with the game board. Lichess analysis/study pages use the official export. Other pages are accepted only when their visible text contains a valid PGN, a contiguous legal move list, or one unique FEN.
+
+### First run: engine, AI, and Lichess
+
+- **Stockfish:** The release add-on bundles Stockfish 19 and selects it automatically. Use **File → Set Stockfish executable** to select a different binary. **File → Stockfish analysis settings** configures fixed depth or time limit, threads, hash size, candidate count, and live update interval. **File → Game analysis thresholds** configures whole-game review depth and inaccuracy, mistake, and blunder thresholds. Press **F5** in the library to start a local game; choose your color and search depth at the start.
+- **NVIDIA AI:** Choose **File → Configure AI coach**, press **Use NVIDIA hosted API endpoint**, enter a model ID from NVIDIA's API catalog, and enter your API key. Save the form; Windows stores the key in Credential Manager. Optional settings include temperature, maximum output tokens, timeout, coaching instructions, and streamed responses. Ask AI from a selected position and choose a prompt preset such as Coach, Super GM, move-by-move, or commentator.
+- **Lichess:** Choose **File → Configure Lichess account** and enter your username. A token is optional for public game imports. Add `board:play` to read authenticated real-time positions in your own game, or `study:read` to monitor broadcast games. The assistant makes read requests only and never submits moves. Use **File → Import Lichess game by URL** for one game or broadcast, **Import Lichess game history** for account history, and **Monitor Lichess public game moves** for a live feed. In the monitor options choose the game URL/ID (or blank for one active game), announcement frequency, real-time positions, spectator Stockfish, completed-game recording, broadcast recording, and optional automatic post-game review. Own-game Stockfish advice is a separate File-menu switch and starts off.
+
+### File menu options
+
+The main window's **File** menu contains these workflows:
+
+- **Game input and play:** Import PGN, import PGN from clipboard, start or resume manual recording, import a Lichess game by URL, install the browser extension, import a browser page, play Stockfish (**F5**), and import a game from a selected accessible window.
+- **Lichess and live play:** Configure the account and token, import game history, start or stop monitoring, toggle spectator Stockfish, toggle own-game Stockfish advice, and toggle live announcements.
+- **Engine and coaching:** Set the Stockfish executable, configure engine searches and whole-game thresholds, configure the AI provider/model/key/prompts, read AI coaching history, and cancel automatic post-game review.
+- **Library:** Export selected PGNs, compare games, filter or clear filters, delete selected games, change the database location, back up or restore the library, and check or maintain the database.
+- **Chess reference:** Open historical statistics, the opening explorer, or your saved opening repertoire.
+- **Accessibility and speech:** Set position speech detail (full, summary, ranks, files, or threats), move speech style (SAN, spoken names, or both), speech/Braille output, startup view, English interface, live announcement preference, NVDA speech priority, and shared board shortcuts. **Inspect accessible window** provides a one-time snapshot of a selected window.
+- **Status and diagnostics:** Open the dashboard or run diagnostics.
+
+On all supported boards, use the arrow keys to explore squares and Enter on a source square then a legal destination to move. **File → Board keyboard shortcuts** or each board's **Keyboard shortcuts** button lists and configures shared actions. Defaults include **Shift+A/Shift+D** for previous/next position, **Ctrl+Home/Ctrl+End** for first/last, **A** analyze, **B** announce best move, **Shift+B** play Stockfish's best move on local/replay boards, **E** evaluation, **C** candidates, **P** position, **Q** AI coach, and **R** flip. Live Lichess boards remain read-only. See [keyboard shortcuts](docs/keyboard_shortcuts.md) for each board's complete key list.
+
+**General settings** also select the startup view, default position speech detail, live announcement switch, and NVDA announcement priority (Normal, Next, or Now). **Speech and accessibility settings** independently select speech and Braille, either one, or silent status-only output. Chess move, error, completion, button, and board-edge sounds are packaged with the add-on.
 
 ## Development setup
 
@@ -56,7 +99,7 @@ python -m pip install -e ".[dev,desktop,security,ai]"
 python -m pytest
 ```
 
-For a headless/core install, `python -m pip install -e .` is enough. `wxPython`, `keyring`, `openai`, and `pywinauto` are optional extras (`desktop`, `security`, `ai`, and `uia`). Install `.[uia]` to enable one-time Windows accessibility inspection. The NVDA add-on builder supports `--include-ai`, `--include-uia`, and `--include-stockfish`; the bundled Stockfish source archive is pinned in `vendor/stockfish/README.md`. Use `--target-python cp311` for NVDA 2024.x–2025.x or `cp313` for NVDA 2026.1–2026.3.1, and specify the matching `--target-architecture` when bundling Python binary dependencies. Recheck the ABI matrix when a newer NVDA release changes its Python runtime. See [installation](docs/installation.md) for packaging and required runtime checks.
+For a headless/core install, `python -m pip install -e .` is enough. `wxPython`, `keyring`, `openai`, and `pywinauto` are optional extras (`desktop`, `security`, `ai`, and `uia`). Install `.[uia]` to enable one-time Windows accessibility inspection. The NVDA add-on builder supports `--include-ai`, `--include-uia`, and `--include-stockfish`; the bundled Stockfish source archive is pinned in `vendor/stockfish/README.md`. Use `--target-python cp311` for NVDA 2024.x–2025.x or `cp313` for NVDA 2026.1–2026.3.2, and specify the matching `--target-architecture` when bundling Python binary dependencies. Recheck the ABI matrix when a newer NVDA release changes its Python runtime. See [installation](docs/installation.md) for packaging and required runtime checks.
 
 ## Launch
 

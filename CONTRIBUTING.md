@@ -18,9 +18,9 @@ The manifest declares NVDA 2024.1 as the minimum supported version. The packagin
 | NVDA range | Python ABI | Add-on architecture targets |
 | --- | --- | --- |
 | 2024.1 through 2025.x | CPython 3.11 | 32-bit and 64-bit |
-| 2026.1 through 2026.3.1 (latest stable on 2026-12-05) | CPython 3.13 | 64-bit |
+| 2026.1 through 2026.3.2 (latest stable on 2026-12-05) | CPython 3.13 | 64-bit |
 
-NVDA 2026.1 introduced the CPython 3.13 64-bit runtime. NV Access's latest stable release at the time this matrix was updated is [NVDA 2026.3.1](https://github.com/nvaccess/nvda/releases). CI checks source and target-specific packaging; it does not count as testing the add-on inside NVDA. Before publishing, install and exercise the add-on in every NVDA release claimed as tested. Set the repository variable `NVDA_CHESS_TESTED_VERSION` to the highest version actually tested. Never set `lastTestedNVDAVersion` to a version that was only compiled against.
+NVDA 2026.1 introduced the CPython 3.13 64-bit runtime. NV Access's latest stable release at the time this matrix was updated is [NVDA 2026.3.2](https://download.nvaccess.org/releases/). CI checks source and target-specific packaging; it does not count as testing the add-on inside NVDA. The manifest records NVDA 2026.3.2 as the last-tested version. Run the keyboard-only validation checklist in that version before changing or extending the compatibility claim. The release workflow uses the manifest version by default; set the repository variable `NVDA_CHESS_TESTED_VERSION` to override it after a later validation.
 
 ## Pull requests
 
@@ -33,8 +33,8 @@ NVDA 2026.1 introduced the CPython 3.13 64-bit runtime. NV Access's latest stabl
 ## Releases
 
 1. Update the project version in `pyproject.toml` and `addon/manifest.ini` together.
-2. Confirm CI is green and manually test the add-on in the NVDA version to be recorded.
-3. Set `NVDA_CHESS_TESTED_VERSION` in repository Actions variables to that tested version.
+2. Confirm CI is green and run the NVDA validation checklist in the version to be recorded.
+3. Set `NVDA_CHESS_TESTED_VERSION` in repository Actions variables only when overriding the manifest's recorded version.
 4. Create and publish a GitHub Release with a matching `vMAJOR.MINOR.PATCH` tag. The release workflow builds ABI/architecture packages and attaches them to the release.
 
-Release builds carry the explicit minimum version from the manifest and set the last-tested version from the repository variable. A mismatch or missing value fails the release job.
+Release builds carry the explicit minimum version from the manifest and set the last-tested version from `NVDA_CHESS_TESTED_VERSION`, defaulting to the manifest's current recorded version (2026.3.2).

@@ -13,7 +13,7 @@ In the desktop window, choose **File → Run diagnostics**. The selectable repor
 ## The NVDA menu item does not appear
 
 - Install the `.nvda-addon` through NVDA's Add-on Store or Add-on Manager, then restart NVDA.
-- The source manifest's tested-version value is a placeholder. The archive builder refuses to package until `NVDA_CHESS_TESTED_VERSION` names a release that was actually tested.
+- Runtime-test archives deliberately identify themselves as untested (`0.0.0`). Release archives use the manifest's recorded tested version, currently NVDA 2026.3.2, unless `NVDA_CHESS_TESTED_VERSION` overrides it.
 - Confirm the add-on is enabled in NVDA's Add-on Manager. Use **NVDA menu → Tools → Chess Assistant**.
 - Check NVDA's log viewer for an add-on load error. Optional AI and UI Automation dependencies are only present when the archive is built with `--include-ai` and/or `--include-uia`, targeting the matching NVDA Python ABI and architecture.
 
