@@ -26,7 +26,7 @@ Configure an OpenAI-compatible provider, model, and key under **File → Configu
 
 ## Voice input and speech
 
-Choose Piper English female (offline) under **File → Speech and accessibility settings**. It is bundled and runs locally when NVDA is not available. While NVDA is running, the app sends announcements to NVDA so its chosen voice is used. On a local Stockfish board, hold Ctrl+Alt+Shift+V, say a move by squares (for example, “e two to e four”), then release. The app validates the move against the current legal position, confirms it aloud, and plays it. Voice input does not operate online boards.
+Keep speech enabled under **File → Speech and accessibility settings**. Chess moves and interface messages use NVDA's configured voice while NVDA is running. AI commentary uses the bundled Piper LibriTTS high-quality English female voice (reader p3922), including when NVDA is running. For local Stockfish games and monitored Lichess streams, enable **File → AI commentary for every live move** or press Ctrl+Alt+Shift+J. For a saved game, press Shift+C while reviewing to comment on each selected move. Commentary uses the selected move's FEN and PGN history and appears in a read-only text field. On a local Stockfish board, hold Ctrl+Alt+Shift+V, say a move by squares (for example, “e two to e four”), then release. The app validates the move against the current legal position, confirms it aloud, and plays it. Voice input does not operate online boards.
 
 ## Settings
 

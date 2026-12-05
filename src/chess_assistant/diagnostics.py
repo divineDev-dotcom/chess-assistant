@@ -29,7 +29,7 @@ def collect_diagnostics(database: Any) -> str:
     lines.append(f"Piper importable: {_module_available('piper')}")
     lines.append(f"Vosk importable: {_module_available('vosk')}")
     from .accessibility import bundled_voice_asset
-    lines.append(f"Piper model available: {bundled_voice_asset('en_US-ljspeech-high.onnx').is_file()}")
+    lines.append(f"Piper model available: {bundled_voice_asset('en_US-libritts-high.onnx').is_file()}")
     lines.append(f"Voice input model available: {bundled_voice_asset('vosk-model-small-en-us-0.15', directory=True).is_dir()}")
     db_path: Path = database.path
     lines.append(f"Database file exists: {db_path.is_file()}")

@@ -17,9 +17,9 @@ ROOT = Path(__file__).resolve().parents[1]
 STOCKFISH_SHA256 = "3c8bf1f9ea66a09350a40df4f632288285ac206d99f33ab5842c408fc30b48a7"
 NVDA_CONTROLLER_CLIENT_SHA256 = "41160c1a1b2cf753d9fa51075eef9da0ca48415d59b1d0015affe5fcea42285c"
 VOICE_ASSET_SHA256 = {
-    "en_US-ljspeech-high.onnx": "5d4f08ba6a2a48c44592eed3ce56bf85e9de3dd4e20df90541ae68a8310c029a",
-    "en_US-ljspeech-high.onnx.json": "7e1f4634af596d83cca997fb7a931ba80b70f8a316a2655ee69c55365e0ace14",
-    "MODEL_CARD": "fbdb9c09bd33e73f6876ba48fc2eeea120b9984d07763bfa21b3c8192fd4ba86",
+    "en_US-libritts-high.onnx": "9127a559e11603f10b366d1a20ac7426826081dbc521de4c2420c57728d73f0f",
+    "en_US-libritts-high.onnx.json": "2efdc6d7f954588b8180132cbd9b8001933fdd00932c92bc92fd0d2028a9eb3d",
+    "MODEL_CARD": "c478d826aae8a6332f69509271a56083b9ece014a993e16fc79cb94968106a5f",
     "vosk-model-small-en-us-0.15.zip": "30f26242c4eb449f948e42cb302dd7a686cb29a3423a8367f99ff41780942498",
     "VOSK_COPYING.txt": "bb618af833c817ab01c1564bd3ec75ba4b4f9cf30910a4a2168e30a674ee8cc6",
 }
@@ -100,9 +100,9 @@ def _download(url: str, path: Path, expected_sha256: str = "") -> None:
 def _stage_voice_models(destination: Path) -> None:
     """Fetch pinned offline English female TTS and speech recognition assets."""
     cache = ROOT / "build" / "voice-cache"
-    piper_dir = cache / "piper"
-    piper_url = "https://huggingface.co/rhasspy/piper-voices/resolve/v1.0.0/en/en_US/ljspeech/high/"
-    for filename in ("en_US-ljspeech-high.onnx", "en_US-ljspeech-high.onnx.json", "MODEL_CARD"):
+    piper_dir = cache / "libritts"
+    piper_url = "https://huggingface.co/rhasspy/piper-voices/resolve/v1.0.0/en/en_US/libritts/high/"
+    for filename in ("en_US-libritts-high.onnx", "en_US-libritts-high.onnx.json", "MODEL_CARD"):
         _download(piper_url + filename, piper_dir / filename, VOICE_ASSET_SHA256[filename])
     vosk_zip = cache / "vosk-model-small-en-us-0.15.zip"
     _download("https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip", vosk_zip,
@@ -114,9 +114,17 @@ def _stage_voice_models(destination: Path) -> None:
         if archive.testzip() is not None or not any(name.endswith("/am/final.mdl") for name in archive.namelist()):
             raise SystemExit("The downloaded Vosk speech recognition model is corrupt or incomplete.")
         archive.extractall(destination)
-    shutil.copy2(piper_dir / "en_US-ljspeech-high.onnx", destination / "en_US-ljspeech-high.onnx")
-    shutil.copy2(piper_dir / "en_US-ljspeech-high.onnx.json", destination / "en_US-ljspeech-high.onnx.json")
-    shutil.copy2(piper_dir / "MODEL_CARD", destination / "PIPER_LJSPEECH_MODEL_CARD.txt")
+    shutil.copy2(piper_dir / "en_US-libritts-high.onnx", destination / "en_US-libritts-high.onnx")
+    shutil.copy2(piper_dir / "en_US-libritts-high.onnx.json", destination / "en_US-libritts-high.onnx.json")
+    shutil.copy2(piper_dir / "MODEL_CARD", destination / "PIPER_LIBRITTS_MODEL_CARD.txt")
+    (destination / "PIPER_LIBRITTS_ATTRIBUTION.txt").write_text(
+        "Piper English LibriTTS high-quality voice, model version v1.0.0.\n"
+        "Female speaker preset: Piper speaker ID 0 (LibriTTS reader p3922).\n"
+        "Training source: LibriTTS train-clean-360; licensed CC BY 4.0.\n"
+        "Attribution and license: https://creativecommons.org/licenses/by/4.0/\n"
+        "Model and source: https://huggingface.co/rhasspy/piper-voices/tree/v1.0.0/en/en_US/libritts/high\n",
+        encoding="utf-8",
+    )
     shutil.copy2(vosk_license, destination / "VOSK_COPYING.txt")
 
 

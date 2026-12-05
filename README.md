@@ -1,6 +1,6 @@
 # Chess Assistant
 
-Chess Assistant is a keyboard-first Windows desktop app for accessible chess study, local Stockfish play, game recording, Lichess import/live feeds, and AI coaching. Standard Windows controls expose the interface through accessibility APIs. When NVDA is running, announcements go through NVDA and use its configured voice; otherwise the bundled Piper voice speaks offline.
+Chess Assistant is a keyboard-first Windows desktop app for accessible chess study, local Stockfish play, game recording, Lichess import/live feeds, and AI coaching. Standard Windows controls expose the interface through accessibility APIs. Chess move and interface announcements use NVDA's configured voice when NVDA is running; AI move commentary is spoken with the bundled Piper LibriTTS high-quality English female voice (reader p3922).
 
 ## Features
 
@@ -12,11 +12,11 @@ Chess Assistant is a keyboard-first Windows desktop app for accessible chess stu
 - OpenAI-compatible coaching, NVIDIA endpoints, and prompt presets.
 - Configurable Windows-wide shortcuts while the app is running.
 - Hold-to-talk legal move input on the local Stockfish board, using offline English speech recognition.
-- Bundled offline Piper English female speech, plus optional move-by-move AI commentary for monitored games.
+- Bundled offline Piper LibriTTS high-quality English female speech, plus optional AI commentary for local Stockfish games, Lichess live streams, and saved-game review.
 
 ## Install
 
-Download `ChessAssistant-<version>-windows-x64.zip` from Releases, extract the complete folder, then run `ChessAssistant.exe`. The portable build includes Python dependencies, Stockfish, Piper speech, and Vosk speech recognition. Do not separate the executable from its `_internal` directory. Voice assets add roughly 150 MB to the ZIP and about 177 MB when extracted.
+Download `ChessAssistant-<version>-windows-x64.zip` from Releases, extract the complete folder, then run `ChessAssistant.exe`. The portable build includes Python dependencies, Stockfish, Piper speech, and Vosk speech recognition. Do not separate the executable from its `_internal` directory. The Piper LibriTTS high-quality voice model is about 137 MB; the complete package is larger because it also includes the app and offline recognition model.
 
 Settings and the default game library use the existing `%APPDATA%\NVDAChessAssistant` profile so current libraries and credentials remain available. Use **File → Change game library location** to select another database.
 
@@ -53,5 +53,5 @@ Build the portable folder with `python tools/build_standalone.py`. See [installa
 - API credentials stay outside the database in Windows Credential Manager.
 - Lichess features use read endpoints and never submit moves.
 - Stockfish runs as a hidden child process. Bundled engine licensing and source notices are shipped with the package.
-- The English female Piper LJSpeech voice is public domain; its model card and attribution ship with the app. The Piper engine is GPL-3.0-or-later. Vosk model/license notices are included with the offline speech model.
+- The bundled Piper LibriTTS high-quality voice uses female reader p3922 (speaker ID 0) and is licensed CC BY 4.0. The model card and attribution ship with the app in `VoiceModels`. The Piper engine is GPL-3.0-or-later. Vosk model/license notices are included with the offline speech model.
 - NV Access's x64 NVDA Controller Client is bundled under LGPL-2.1, with its license and upstream source information in the app's `Accessibility` folder.

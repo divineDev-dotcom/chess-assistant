@@ -171,6 +171,7 @@ BOARD_SHORTCUT_DEFAULTS = {
     "position": "p", "opening": "o", "status": "g", "coach": "q", "flip": "r",
     "variations": "v", "previous_branch": "shift+left", "next_branch": "shift+right",
     "play_best": "shift+b", "last_move": "shift+l", "undo": "u", "new_game": "n", "save_game": "s",
+    "review_commentary": "shift+c",
 }
 
 WINDOWS_SHORTCUT_DEFAULTS = {
@@ -857,25 +858,43 @@ class ChessFrame(wx.Frame):
                 wx.CallAfter(self._announce_live_commentary, payload, answer)
             except Exception as exc:
                 log.warning("Live AI commentary failed (%s)", type(exc).__name__)
-                wx.CallAfter(self._announce_live_commentary_error, str(exc))
+                wx.CallAfter(self._announce_live_commentary_error, payload, str(exc))
 
     def _announce_live_commentary(self, payload, text):
-        if (self._closing or not self._live_commentary_item.IsChecked()
-                or self.IsBeingDeleted()):
+        if self._closing or self.IsBeingDeleted():
+            return
+        review_frame = payload.get("review_frame")
+        if review_frame is not None:
+            if (review_frame._closing or review_frame.IsBeingDeleted()
+                    or not review_frame.review_commentary.GetValue()
+                    or review_frame.move_list.GetSelection() != payload.get("move_count")):
+                return
+        elif not self._live_commentary_item.IsChecked():
             return
         announcement = f"AI commentary after move {payload['move_count']}: {text}"
         snapshot = self._live_game_snapshot
         if snapshot and snapshot.get("fen") == payload.get("fen"):
             snapshot["last_ai_commentary"] = text
+        if review_frame is not None:
+            review_frame.ai_commentary_output.ChangeValue(announcement)
+            review_frame._speak_commentary_with_piper(announcement)
+            return
         local_frame = self._stockfish_game_frame
         if local_frame is not None and not local_frame._closing:
             local_frame.commentary_output.ChangeValue(announcement)
         self.status.SetLabel(announcement)
-        self.announce_to_screen_reader(
-            announcement, force=True
-        )
+        self._speak_commentary_with_piper(announcement)
 
-    def _announce_live_commentary_error(self, message):
+    def _announce_live_commentary_error(self, payload, message):
+        review_frame = payload.get("review_frame")
+        if review_frame is not None:
+            if (review_frame._closing or review_frame.IsBeingDeleted()
+                    or review_frame.move_list.GetSelection() != payload.get("move_count")):
+                return
+            error = f"AI commentary failed: {message}"
+            review_frame.ai_commentary_output.ChangeValue(error)
+            review_frame._speak_gesture_text(error)
+            return
         if not self._closing and self._live_commentary_item.IsChecked():
             self.status.SetLabel(f"Live AI commentary paused: {message}")
             local_frame = self._stockfish_game_frame
@@ -888,10 +907,24 @@ class ChessFrame(wx.Frame):
             self.database.set_setting("ai.live_commentary_enabled", "false")
 
     def _queue_ai_commentary(self, payload):
-        if (self._live_commentary_item.IsChecked() and not self._live_commentary_stop.is_set()):
+        enabled = payload.get("review_frame") is not None or self._live_commentary_item.IsChecked()
+        if enabled and not self._live_commentary_stop.is_set():
             self._live_commentary_queue.put_nowait(payload)
             return True
         return False
+
+    def _speak_commentary_with_piper(self, text):
+        mode = self.database.get_setting("accessibility.output_mode", "both")
+        if mode not in {"both", "speech"}:
+            return False
+        priority = self.database.get_setting("accessibility.announcement_priority", "normal")
+        if priority not in {"normal", "next", "now"}:
+            priority = "normal"
+        from .accessibility import bundled_voice_asset
+        voice_model = bundled_voice_asset("en_US-libritts-high.onnx")
+        return self._accessibility_output.announce_with_piper(
+            text, priority=priority, voice_model=str(voice_model) if voice_model.is_file() else None,
+        )
 
     def announce_to_screen_reader(self, text, *, force=False):
         """Send a non-blocking announcement through Windows accessibility output."""
@@ -912,7 +945,7 @@ class ChessFrame(wx.Frame):
             external_announce(text, priority=priority)
             return True
         from .accessibility import bundled_voice_asset
-        model_path = bundled_voice_asset("en_US-ljspeech-high.onnx")
+        model_path = bundled_voice_asset("en_US-libritts-high.onnx")
         tts_engine = "piper"
         return self._accessibility_output.announce(
             text, mode=mode, priority=priority, engine=tts_engine,
@@ -2740,6 +2773,7 @@ class GameViewerDialog(AccessibleDialog):
         super().__init__(parent, title=f"Game: {white} versus {black}", size=(1060, 820))
         self._game = game
         self._closing = False
+        self._review_commentary_requested = None
         try:
             self._pgn_root = chess.pgn.read_game(StringIO(game.get("pgn") or ""))
         except (ValueError, UnicodeError):
@@ -2818,6 +2852,13 @@ class GameViewerDialog(AccessibleDialog):
         self.live_analysis_output.SetName("Read-only Stockfish analysis results and live updates")
         self.live_analysis_output.SetMinSize((-1, 100))
         root.Add(self.live_analysis_output, 0, wx.EXPAND | wx.LEFT | wx.RIGHT, 8)
+        self.ai_commentary_output = wx.TextCtrl(
+            panel, value="AI move commentary is off. Turn it on to comment while navigating this game.",
+            style=wx.TE_MULTILINE | wx.TE_READONLY | wx.TE_WORDWRAP,
+        )
+        self.ai_commentary_output.SetName("AI commentary for the selected move in this game review")
+        self.ai_commentary_output.SetMinSize((-1, 62))
+        root.Add(self.ai_commentary_output, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.TOP, 8)
         controls = wx.WrapSizer(wx.HORIZONTAL)
         self.analyze_button = wx.Button(panel, label="Analyze position")
         self.analyze_button.SetName("Analyze selected chess position")
@@ -2848,6 +2889,13 @@ class GameViewerDialog(AccessibleDialog):
         self.coach_button.SetName("Ask AI coach about selected position")
         self.coach_button.Bind(wx.EVT_BUTTON, self._ask_coach)
         controls.Add(self.coach_button, 0, wx.ALL, 4)
+        self.review_commentary = wx.CheckBox(panel, label="AI commentary while reviewing")
+        self.review_commentary.SetName("Generate and speak AI commentary while moving through this game")
+        self.review_commentary.SetValue(
+            self.database.get_setting("ai.review_commentary_enabled", "false").casefold() == "true"
+        )
+        self.review_commentary.Bind(wx.EVT_CHECKBOX, self._toggle_review_commentary)
+        controls.Add(self.review_commentary, 0, wx.ALL | wx.ALIGN_CENTER_VERTICAL, 4)
         self.whole_game_button = wx.Button(panel, label="Analyze whole game")
         self.whole_game_button.SetName("Analyze every position in the saved game")
         self.whole_game_button.Bind(wx.EVT_BUTTON, self._analyze_whole_game)
@@ -3613,6 +3661,67 @@ class GameViewerDialog(AccessibleDialog):
         self._current_node = self._active_line_nodes[index]
         last_move = self._current_node.move if index > 0 else None
         self.board.set_position(self._positions[index], last_move)
+        self._queue_review_commentary(index)
+
+    def _toggle_review_commentary(self, _event=None):
+        if _event is None:
+            self.review_commentary.SetValue(not self.review_commentary.GetValue())
+        enabled = self.review_commentary.GetValue()
+        self.database.set_setting("ai.review_commentary_enabled", str(enabled).lower())
+        self._review_commentary_requested = None
+        if enabled:
+            self.ai_commentary_output.ChangeValue("AI commentary will be generated for the selected move.")
+            self._queue_review_commentary(max(0, self.move_list.GetSelection()))
+            self._speak_gesture_text("AI move commentary while reviewing enabled. Commentary will use the bundled Piper voice.")
+        else:
+            self.ai_commentary_output.ChangeValue("AI move commentary is off.")
+            self._speak_gesture_text("AI move commentary while reviewing disabled.")
+
+    def _queue_review_commentary(self, ply):
+        if not self.review_commentary.GetValue() or ply <= 0 or ply >= len(self._positions):
+            return
+        fen = self._positions[ply]
+        request_key = (ply, fen)
+        if request_key == self._review_commentary_requested:
+            return
+        self._review_commentary_requested = request_key
+        parent = self.GetParent()
+        enqueue = getattr(parent, "_queue_ai_commentary", None)
+        if not callable(enqueue):
+            self.ai_commentary_output.ChangeValue("AI commentary is unavailable from this game window.")
+            return
+        pgn_game = chess.pgn.Game()
+        pgn_game.headers.update(self._pgn_root.headers)
+        initial_board = self._pgn_root.board()
+        if initial_board.fen() != chess.STARTING_FEN:
+            pgn_game.setup(initial_board)
+        node = pgn_game
+        for active_node in self._active_line_nodes[1:ply + 1]:
+            node = node.add_variation(active_node.move)
+        before = self._pgn_root.board()
+        for active_node in self._active_line_nodes[1:ply]:
+            before.push(active_node.move)
+        san = self._moves[ply - 1]["san"]
+        mover = "White" if before.turn == chess.WHITE else "Black"
+        pgn = pgn_game.accept(
+            chess.pgn.StringExporter(headers=True, variations=False, comments=False)
+        )
+        color = self._player_color()
+        payload = {
+            "fen": fen, "pgn": pgn, "san": san, "mover": mover, "move_count": ply,
+            "player_color": "white" if color is True else "black" if color is False else None,
+            "review_frame": self,
+        }
+        if enqueue(payload):
+            self.ai_commentary_output.ChangeValue(
+                f"Generating Piper commentary for move {ply}: {_spoken_move(self.database, san)}."
+            )
+
+    def _speak_commentary_with_piper(self, text):
+        parent = self.GetParent()
+        speak = getattr(parent, "_speak_commentary_with_piper", None)
+        if callable(speak):
+            speak(text)
 
     def _speak_gesture_text(self, text):
         parent = self.GetParent()
@@ -3761,6 +3870,7 @@ class GameViewerDialog(AccessibleDialog):
             "opening": lambda: self._gesture_announce_opening(None),
             "status": lambda: self._gesture_announce_game_status(None),
             "coach": lambda: self._ask_coach(None),
+            "review_commentary": lambda: self._toggle_review_commentary(None),
             "flip": self._flip_board,
             "variations": lambda: self._browse_pgn_variations(None),
             "previous_branch": lambda: self._switch_variation_branch(-1),
@@ -5369,6 +5479,7 @@ class BoardShortcutsDialog(AccessibleDialog):
         "play_best": "Play Stockfish best move (local/review boards only)",
         "undo": "Undo local Stockfish turn", "new_game": "Start local Stockfish game",
         "save_game": "Save local Stockfish game", "last_move": "Speak last move",
+        "review_commentary": "Toggle AI commentary while reviewing",
     }
 
     def __init__(self, parent, database):
@@ -5510,13 +5621,13 @@ class SpeechSettingsDialog(AccessibleDialog):
         self.output_mode.SetSelection(mode_values.index(current_mode))
         root.Add(self.output_mode, 0, wx.ALL | wx.EXPAND, 12)
         root.Add(wx.StaticText(panel, label="Speech voice"), 0, wx.LEFT | wx.RIGHT | wx.TOP, 12)
-        self.tts_engine = wx.Choice(panel, choices=["Piper English female (offline)"])
+        self.tts_engine = wx.Choice(panel, choices=["Piper LibriTTS English female (high quality, offline)"])
         self.tts_engine.SetName("Speech voice engine")
         self.tts_engine.SetSelection(0)
         root.Add(self.tts_engine, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 12)
         root.Add(wx.StaticText(
             panel,
-            label="Piper runs locally with the bundled English female voice. When NVDA is running, announcements go directly to NVDA and use its configured voice. Standard controls expose names and roles through Windows accessibility APIs.",
+            label="Chess move and interface announcements use NVDA's configured voice while NVDA is running. AI move commentary uses bundled Piper LibriTTS high-quality English female speaker p3922. Turn speech off here to mute both. Chessboard squares expose names and roles through Windows accessibility APIs.",
         ), 0, wx.ALL | wx.EXPAND, 12)
         buttons = wx.StdDialogButtonSizer()
         save = wx.Button(panel, wx.ID_OK, "Save")

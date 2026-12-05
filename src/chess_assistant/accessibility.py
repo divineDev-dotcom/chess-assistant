@@ -150,6 +150,19 @@ class WindowsAccessibilityOutput:
             return True
         return False
 
+    def announce_with_piper(self, text: str, *, priority: str = "normal",
+                            voice_model: str | None = None) -> bool:
+        """Speak an explicitly requested utterance with the bundled Piper voice.
+
+        AI commentary uses this path even when NVDA is active; ordinary board
+        announcements continue to use NVDA's configured voice in that case.
+        """
+        text = str(text or "").strip()
+        if not text or os.name != "nt" or not voice_model or not Path(voice_model).is_file():
+            return False
+        self._enqueue_speech(text, priority, "piper", voice_model)
+        return True
+
     def _enqueue_speech(self, text: str, priority: str, engine: str, voice_model: str | None) -> None:
         if self._speech_thread is None or not self._speech_thread.is_alive():
             self._speech_thread = threading.Thread(
@@ -161,6 +174,7 @@ class WindowsAccessibilityOutput:
     def _speech_worker(self) -> None:
         try:
             piper_voice = None
+            piper_synthesis_config = None
             while True:
                 item = self._speech_queue.get()
                 if item is None:
@@ -170,13 +184,17 @@ class WindowsAccessibilityOutput:
                     try:
                         if piper_voice is None:
                             from piper.voice import PiperVoice
+                            from piper.config import SynthesisConfig
                             piper_voice = PiperVoice.load(voice_model)
+                            piper_synthesis_config = SynthesisConfig(speaker_id=0)
                         import winsound
                         with tempfile.NamedTemporaryFile(prefix="chess-voice-", suffix=".wav", delete=False) as temp:
                             wav_path = temp.name
                         try:
                             with wave.open(wav_path, "wb") as wav_file:
-                                piper_voice.synthesize_wav(text, wav_file)
+                                piper_voice.synthesize_wav(
+                                    text, wav_file, syn_config=piper_synthesis_config,
+                                )
                             if priority == "now":
                                 winsound.PlaySound(None, winsound.SND_PURGE)
                             winsound.PlaySound(wav_path, winsound.SND_FILENAME | winsound.SND_SYNC)

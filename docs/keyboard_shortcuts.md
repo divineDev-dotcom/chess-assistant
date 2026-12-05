@@ -18,6 +18,7 @@ Arrow keys explore squares. Press Enter on a source square, then on a legal dest
 | R | Flip board orientation |
 | Escape | Close the board or return to the library |
 | Shift+L | Speak the last move at the selected/current position |
+| Shift+C | Toggle AI commentary while reviewing a saved game; responses use the bundled Piper voice |
 
 Use **File → Board keyboard shortcuts** to view and customize board actions. Conflicting assignments are rejected.
 
@@ -43,7 +44,9 @@ Global shortcuts are registered while the app is running. Clear a binding to dis
 
 Voice input listens while the shortcut is held. Say source and destination squares (for example, “e two to e four”). The app validates and confirms the legal move before playing it. Voice input is local-board-only and never submits online moves. Recognition works offline.
 
-Live AI commentary is off by default. Toggle it with Ctrl+Alt+Shift+J or **File → AI commentary for every live move**. It comments on local Stockfish moves and monitored Lichess moves. Each request includes the current FEN and PGN history. Responses use the configured AI provider and speech voice; provider latency and costs may apply.
+Live AI commentary is off by default. Toggle it with Ctrl+Alt+Shift+J or **File → AI commentary for every live move**. It comments on local Stockfish moves and monitored Lichess moves. Each request includes the current FEN and PGN history. AI commentary is always spoken using the bundled Piper LibriTTS high-quality English female voice (reader p3922), even while NVDA is running; ordinary chess announcements continue using NVDA's voice. Provider latency and costs may apply.
+
+While reviewing a saved game, toggle **AI commentary while reviewing** or press Shift+C. The app comments on each selected move using that move's FEN and the PGN history up to it. Only the selected move is spoken if you move on before the AI responds. This review toggle is remembered in settings.
 
 ## Game library
 

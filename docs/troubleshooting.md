@@ -13,7 +13,7 @@
 - If a global shortcut cannot be registered, another application may own it. Change or clear the binding under **File → Windows global shortcuts**.
 - The portable app bundles NV Access's x64 NVDA Controller Client and uses it for announcements when NVDA is running. If NVDA is not running, the app uses Piper; inspect the log if Piper reports a model error.
 - On each chessboard, arrow keys announce the square, piece color and type, and legal destinations. Enter selects a source or destination square. If a screen reader does not announce focused square names, update the app to a build with the chessboard accessibility fix.
-- Live AI commentary requires an API endpoint, model, and key saved in **File → Configure AI coach**. Turn on **File → AI commentary for every live move** before starting or continuing a game; commentary appears in the live dashboard and is spoken after the provider responds. Provider errors are written to the status line and spoken.
+- AI commentary requires an API endpoint, model, and key saved in **File → Configure AI coach**. Live/local commentary is toggled with **File → AI commentary for every live move** or Ctrl+Alt+Shift+J. Saved-game review commentary is toggled with Shift+C. Responses are spoken with the bundled Piper voice and shown in the live dashboard or commentary text field. Provider errors are written to the status line and spoken.
 - Voice input needs a microphone and Windows microphone permission. Hold Ctrl+Alt+Shift+V while speaking a legal move such as “e two to e four”; release to process it.
 
 ## Stockfish is unavailable
