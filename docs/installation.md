@@ -21,10 +21,10 @@ Build the portable package with `python tools/build_standalone.py`. It verifies 
 
 ## Configure services
 
-- **Stockfish:** Bundled and selected automatically. Use **File → Set Stockfish executable** to choose another UCI engine.
+- **Stockfish:** Bundled and selected automatically. Use **File → Set Stockfish executable** to choose another UCI engine. F5 opens the game setup, where you can turn on a clock and choose starting minutes and increment; the live board has a clock enable/disable control.
 - **AI:** Configure an OpenAI-compatible endpoint, model, and key in **File → Configure AI coach**. Windows Credential Manager stores the key. NVIDIA hosted endpoints are supported.
 - **Speech:** Under **File → Speech and accessibility settings**, keep speech enabled. Chess move and interface announcements use NVDA's configured voice while NVDA runs; AI commentary always uses bundled Piper LibriTTS high-quality English female speech.
-- **Voice moves:** Hold Ctrl+Alt+Shift+V, say a move such as “e two to e four,” and release. This works in local Stockfish games only.
+- **Voice moves:** Hold Ctrl+Alt+Shift+V, say a move such as “e two to e four,” and release. Or use the accessible Start/Stop voice move button on a local Stockfish board. Voice input works in local games only.
 - **AI commentary:** Toggle **File → AI commentary for every live move** or Ctrl+Alt+Shift+J for local Stockfish and monitored Lichess games. In a saved-game replay, press Shift+C or enable **AI commentary while reviewing** to hear commentary for selected moves. Requests include the move's FEN and available PGN history.
 - **Lichess:** Configure a username and optional token in **File → Configure Lichess account**. Direct imports support games, study chapters, and broadcasts. Authenticated own-game live positions need a token with appropriate scopes.
 

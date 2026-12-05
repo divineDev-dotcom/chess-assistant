@@ -8,6 +8,7 @@ import queue
 import re
 import sqlite3
 import threading
+import time
 from dataclasses import asdict
 from io import StringIO
 from pathlib import Path
@@ -840,7 +841,7 @@ class ChessFrame(wx.Frame):
                     base_url=self.database.get_setting("ai.endpoint", "") or None,
                     timeout=int(self.database.get_setting("ai.timeout", "30")),
                     temperature=float(temperature) if temperature else None,
-                    max_output_tokens=min(220, int(self.database.get_setting("ai.max_output_tokens", "600"))),
+                    max_output_tokens=int(self.database.get_setting("ai.max_output_tokens", "600")),
                     prompt_preset="commentator",
                 )
                 context = CoachContext(
@@ -1132,13 +1133,20 @@ class ChessFrame(wx.Frame):
         try:
             if config.ShowModal() != wx.ID_OK:
                 return
-            human_color, play_depth = config.get_configuration()
+            human_color, play_depth, clock_enabled, clock_seconds, clock_increment = config.get_configuration()
         finally:
             config.Destroy()
             self._stockfish_setup_in_progress = False
         self.database.set_setting("engine.play_depth", str(play_depth))
         self.database.set_setting("engine.game_player_color", "white" if human_color == chess.WHITE else "black")
-        game = PlayStockfishFrame(self, self.database, engine_path, human_color=human_color)
+        self.database.set_setting("engine.clock_enabled", str(clock_enabled).lower())
+        self.database.set_setting("engine.clock_minutes", str(clock_seconds // 60))
+        self.database.set_setting("engine.clock_increment", str(clock_increment))
+        game = PlayStockfishFrame(
+            self, self.database, engine_path, human_color=human_color,
+            clock_enabled=clock_enabled, clock_seconds=clock_seconds,
+            clock_increment=clock_increment,
+        )
         self._stockfish_game_frame = game
         game.Show()
         self.status.SetLabel("Stockfish game started. The game is in its own window; Escape closes it.")
@@ -2853,7 +2861,7 @@ class GameViewerDialog(AccessibleDialog):
         self.live_analysis_output.SetMinSize((-1, 100))
         root.Add(self.live_analysis_output, 0, wx.EXPAND | wx.LEFT | wx.RIGHT, 8)
         self.ai_commentary_output = wx.TextCtrl(
-            panel, value="AI move commentary is off. Turn it on to comment while navigating this game.",
+            panel, value="Turn on AI commentary while reviewing, then select a move (not the starting position).",
             style=wx.TE_MULTILINE | wx.TE_READONLY | wx.TE_WORDWRAP,
         )
         self.ai_commentary_output.SetName("AI commentary for the selected move in this game review")
@@ -3672,13 +3680,18 @@ class GameViewerDialog(AccessibleDialog):
         if enabled:
             self.ai_commentary_output.ChangeValue("AI commentary will be generated for the selected move.")
             self._queue_review_commentary(max(0, self.move_list.GetSelection()))
-            self._speak_gesture_text("AI move commentary while reviewing enabled. Commentary will use the bundled Piper voice.")
+            self._speak_gesture_text("AI move commentary while reviewing enabled. Select a move after the starting position. Configure the AI model and key in File if commentary fails.")
         else:
             self.ai_commentary_output.ChangeValue("AI move commentary is off.")
             self._speak_gesture_text("AI move commentary while reviewing disabled.")
 
     def _queue_review_commentary(self, ply):
-        if not self.review_commentary.GetValue() or ply <= 0 or ply >= len(self._positions):
+        if not self.review_commentary.GetValue():
+            return
+        if ply <= 0 or ply >= len(self._positions):
+            self.ai_commentary_output.ChangeValue(
+                "Select a move after the starting position to request AI commentary."
+            )
             return
         fen = self._positions[ply]
         request_key = (ply, fen)
@@ -3714,7 +3727,11 @@ class GameViewerDialog(AccessibleDialog):
         }
         if enqueue(payload):
             self.ai_commentary_output.ChangeValue(
-                f"Generating Piper commentary for move {ply}: {_spoken_move(self.database, san)}."
+                f"Generating AI commentary for move {ply}: {_spoken_move(self.database, san)}. Check File → Configure AI coach for provider, model, and API key."
+            )
+        else:
+            self.ai_commentary_output.ChangeValue(
+                "AI commentary could not be queued. Close and reopen the game review, then try again."
             )
 
     def _speak_commentary_with_piper(self, text):
@@ -3906,7 +3923,7 @@ class StockfishGameConfigurationDialog(AccessibleDialog):
     """Choose the local game's side and search strength before the board opens."""
 
     def __init__(self, parent, database):
-        super().__init__(parent, title="Stockfish game configuration", size=(540, 360))
+        super().__init__(parent, title="Stockfish game configuration", size=(560, 490))
         self.database = database
         panel = wx.Panel(self)
         root = wx.BoxSizer(wx.VERTICAL)
@@ -3928,6 +3945,32 @@ class StockfishGameConfigurationDialog(AccessibleDialog):
         row.Add(wx.StaticText(panel, label="Stockfish search depth"), 1, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 8)
         row.Add(self.depth, 0)
         root.Add(row, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 12)
+        self.clock_enabled = wx.CheckBox(panel, label="Use a game clock")
+        self.clock_enabled.SetName("Enable or disable the chess clock for this Stockfish game")
+        self.clock_enabled.SetValue(
+            database.get_setting("engine.clock_enabled", "false").casefold() == "true"
+        )
+        root.Add(self.clock_enabled, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 12)
+        clock_row = wx.BoxSizer(wx.HORIZONTAL)
+        clock_row.Add(wx.StaticText(panel, label="Starting time (minutes)"), 1, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 8)
+        self.clock_minutes = wx.SpinCtrl(panel, min=1, max=180)
+        self.clock_minutes.SetName("Starting time per player in minutes")
+        try:
+            self.clock_minutes.SetValue(int(database.get_setting("engine.clock_minutes", "5")))
+        except ValueError:
+            self.clock_minutes.SetValue(5)
+        clock_row.Add(self.clock_minutes, 0, wx.RIGHT, 16)
+        clock_row.Add(wx.StaticText(panel, label="Increment (seconds per move)"), 1, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 8)
+        self.clock_increment = wx.SpinCtrl(panel, min=0, max=180)
+        self.clock_increment.SetName("Clock increment in seconds after each move")
+        try:
+            self.clock_increment.SetValue(int(database.get_setting("engine.clock_increment", "0")))
+        except ValueError:
+            self.clock_increment.SetValue(0)
+        clock_row.Add(self.clock_increment, 0)
+        root.Add(clock_row, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 12)
+        self.clock_enabled.Bind(wx.EVT_CHECKBOX, self._toggle_clock_fields)
+        self._toggle_clock_fields(None)
         details = (f"Engine resources: {database.get_setting('engine.threads', '1')} thread(s), "
                    f"{database.get_setting('engine.hash_mb', '128')} MB hash. "
                    "Change these in File → Stockfish analysis settings.")
@@ -3945,14 +3988,21 @@ class StockfishGameConfigurationDialog(AccessibleDialog):
 
     def get_configuration(self):
         color = chess.WHITE if self.side_choice.GetSelection() == 0 else chess.BLACK
-        return color, int(self.depth.GetValue())
+        return (color, int(self.depth.GetValue()), self.clock_enabled.GetValue(),
+                int(self.clock_minutes.GetValue()) * 60, int(self.clock_increment.GetValue()))
+
+    def _toggle_clock_fields(self, _event):
+        enabled = self.clock_enabled.GetValue()
+        self.clock_minutes.Enable(enabled)
+        self.clock_increment.Enable(enabled)
 
 
 class PlayStockfishFrame(AccessibleFrame):
     """Non-modal keyboard board for a game against the Stockfish subprocess."""
 
-    def __init__(self, parent, database, engine_path, *, human_color=chess.WHITE):
-        super().__init__(parent, title="Play against Stockfish", size=(660, 690))
+    def __init__(self, parent, database, engine_path, *, human_color=chess.WHITE,
+                 clock_enabled=False, clock_seconds=300, clock_increment=0):
+        super().__init__(parent, title="Play against Stockfish", size=(700, 760))
         self.database = database
         self.engine_path = engine_path
         self.board_state = chess.Board()
@@ -3964,11 +4014,29 @@ class PlayStockfishFrame(AccessibleFrame):
         self._analysis_cancel = None
         self._closing = False
         self._voice_listening = False
+        self._clock_enabled = bool(clock_enabled)
+        self._clock_initial_seconds = max(60, int(clock_seconds))
+        self._clock_increment_seconds = max(0, int(clock_increment))
+        self._clock_remaining = {chess.WHITE: float(self._clock_initial_seconds),
+                                 chess.BLACK: float(self._clock_initial_seconds)}
+        self._clock_running_color = None
+        self._clock_last_update = time.monotonic()
+        self._clock_expired_color = None
         panel = wx.Panel(self)
         root = wx.BoxSizer(wx.VERTICAL)
         self.config_summary = wx.StaticText(panel, label="")
         self.config_summary.SetName("Current Stockfish game configuration")
         root.Add(self.config_summary, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 8)
+        clock_controls = wx.BoxSizer(wx.HORIZONTAL)
+        self.clock_toggle = wx.CheckBox(panel, label="Clock enabled")
+        self.clock_toggle.SetName("Turn the Stockfish game clock on or off")
+        self.clock_toggle.SetValue(self._clock_enabled)
+        self.clock_toggle.Bind(wx.EVT_CHECKBOX, self._toggle_game_clock)
+        clock_controls.Add(self.clock_toggle, 0, wx.ALL | wx.ALIGN_CENTER_VERTICAL, 4)
+        self.clock_status = wx.StaticText(panel, label="White 05:00   Black 05:00" if self._clock_enabled else "Clock disabled")
+        self.clock_status.SetName("Accessible remaining time for White and Black")
+        clock_controls.Add(self.clock_status, 1, wx.ALL | wx.ALIGN_CENTER_VERTICAL, 4)
+        root.Add(clock_controls, 0, wx.EXPAND | wx.LEFT | wx.RIGHT, 8)
         self.board = ChessBoardPanel(
             panel, announce=self._announce, square_selected=self._select_square,
             shortcut_pressed=self._dispatch_play_shortcut,
@@ -4002,6 +4070,11 @@ class PlayStockfishFrame(AccessibleFrame):
         self.new_button.SetName("Start a new Stockfish game")
         self.new_button.Bind(wx.EVT_BUTTON, self._new_game)
         buttons.Add(self.new_button, 0, wx.ALL, 4)
+        self.voice_move_button = wx.Button(panel, label="Start voice move")
+        self.voice_move_button.SetName("Start and stop push-to-talk voice move input for this local game")
+        self.voice_move_button.SetToolTip("Click to listen, say a legal move, then click again to submit it. Ctrl+Alt+Shift+V also works as hold-to-talk.")
+        self.voice_move_button.Bind(wx.EVT_BUTTON, self._toggle_voice_move_listening)
+        buttons.Add(self.voice_move_button, 0, wx.ALL, 4)
         close_button = wx.Button(panel, wx.ID_CLOSE, "Close")
         close_button.Bind(wx.EVT_BUTTON, self._close)
         buttons.Add(close_button, 0, wx.ALL, 4)
@@ -4020,6 +4093,8 @@ class PlayStockfishFrame(AccessibleFrame):
             analysis_buttons.Add(button, 0, wx.ALL, 3)
         root.Add(analysis_buttons, 0, wx.ALIGN_CENTER | wx.ALL, 2)
         panel.SetSizer(root)
+        self._clock_timer = wx.Timer(self)
+        self.Bind(wx.EVT_TIMER, self._on_clock_timer, self._clock_timer)
         self._thinking_flash_timer = wx.Timer(self)
         self.Bind(wx.EVT_TIMER, self._toggle_thinking_flash, self._thinking_flash_timer)
         self._announced_thinking_move = None
@@ -4034,9 +4109,23 @@ class PlayStockfishFrame(AccessibleFrame):
         if callable(announce):
             announce(text)
 
-    def start_voice_move(self):
-        """Begin a hold-to-talk capture; process only against this local board."""
-        if (self._voice_listening or self._thinking or self.board_state.turn != self.human_color
+    def _toggle_voice_move_listening(self, _event=None):
+        """Button-operated push-to-talk for keyboard and mouse users."""
+        if self._voice_listening:
+            self._voice_release_event.set()
+            self.voice_move_button.SetLabel("Processing voice move…")
+            self.voice_move_button.Disable()
+            self._announce("Voice capture stopped. Checking the move.")
+            return
+        self.start_voice_move(until_key_release=False)
+
+    def start_voice_move(self, *, until_key_release=True):
+        """Listen for a legal move; the global shortcut stops on key release."""
+        if self._voice_listening:
+            self._voice_release_event.set()
+            self._announce("Voice capture stopped. Checking the move.")
+            return
+        if (self._thinking or self.board_state.turn != self.human_color
                 or self.board_state.is_game_over(claim_draw=True)):
             self._announce("Voice move input is unavailable while Stockfish is moving or the game has ended.")
             return
@@ -4048,10 +4137,16 @@ class PlayStockfishFrame(AccessibleFrame):
             self._announce(str(exc))
             return
         self._voice_listening = True
+        self.voice_move_button.SetLabel("Stop voice input")
+        self.voice_move_button.Enable()
         starting_fen = self.board_state.fen()
         released = threading.Event()
         self._voice_release_event = released
-        self._announce("Listening for a move. Release Ctrl Alt Shift V when you finish speaking.")
+        self._announce(
+            "Listening for a move. Click Stop voice input when you finish speaking."
+            if not until_key_release else
+            "Listening for a move. Release Ctrl Alt Shift V when you finish speaking."
+        )
         try:
             import ctypes
             key_code = self.GetParent()._windows_hotkey_parts(
@@ -4082,11 +4177,17 @@ class PlayStockfishFrame(AccessibleFrame):
                 released.wait(0.025)
 
         threading.Thread(target=work, name="voice-move-recognition", daemon=True).start()
-        threading.Thread(target=wait_for_release, name="voice-move-key-release", daemon=True).start()
+        if until_key_release:
+            threading.Thread(target=wait_for_release, name="voice-move-key-release", daemon=True).start()
 
     def _finish_voice_move(self, starting_fen, result):
         self._voice_listening = False
-        if self._closing or self.IsBeingDeleted() or self.board_state.fen() != starting_fen:
+        if self._closing or self.IsBeingDeleted():
+            return
+        if hasattr(self, "voice_move_button"):
+            self.voice_move_button.SetLabel("Start voice move")
+            self.voice_move_button.Enable()
+        if self._clock_expired_color is not None or self.board_state.fen() != starting_fen:
             return
         spoken, move, error = result
         if error:
@@ -4094,6 +4195,8 @@ class PlayStockfishFrame(AccessibleFrame):
             return
         if move is None:
             self._announce(f"I heard {spoken or 'no move'}, but could not match it to a legal move. Try saying e two to e four.")
+            return
+        if not self._finish_clock_move(self.board_state.turn):
             return
         source = chess.square_name(move.from_square)
         destination = chess.square_name(move.to_square)
@@ -4104,6 +4207,7 @@ class PlayStockfishFrame(AccessibleFrame):
         self.board._cursor_square = move.to_square
         self._refresh(f"Voice move confirmed: {_spoken_move(self.database, san)}.")
         self.board.squares[move.to_square].SetFocus()
+        self._start_clock_for_turn()
         if self.board_state.is_game_over(claim_draw=True):
             self._announce("Game over. " + self.board_state.result(claim_draw=True))
         else:
@@ -4119,7 +4223,96 @@ class PlayStockfishFrame(AccessibleFrame):
             san_moves.append(replay.san(move))
             replay.push(move)
         self.status.SetLabel(f"{message} Moves: {' '.join(san_moves) if san_moves else 'none'}")
+        self._refresh_clock_label()
         self._announce(message)
+
+    @staticmethod
+    def _clock_text(seconds):
+        remaining = max(0, int(seconds + 0.999))
+        minutes, seconds = divmod(remaining, 60)
+        return f"{minutes}:{seconds:02d}"
+
+    def _refresh_clock_label(self):
+        if not self._clock_enabled:
+            self.clock_status.SetLabel("Clock disabled")
+            return
+        white = self._clock_text(self._clock_remaining[chess.WHITE])
+        black = self._clock_text(self._clock_remaining[chess.BLACK])
+        self.clock_status.SetLabel(f"White {white}   Black {black}")
+
+    def _start_clock_for_turn(self):
+        if (not self._clock_enabled or self._clock_expired_color is not None
+                or self.board_state.is_game_over(claim_draw=True)):
+            self._clock_running_color = None
+            self._clock_timer.Stop()
+            self._refresh_clock_label()
+            return
+        self._clock_running_color = self.board_state.turn
+        self._clock_last_update = time.monotonic()
+        self._clock_timer.Start(250)
+        self._refresh_clock_label()
+
+    def _advance_clock(self):
+        if self._clock_expired_color is not None:
+            return False
+        color = self._clock_running_color
+        if not self._clock_enabled or color is None:
+            return True
+        now = time.monotonic()
+        elapsed = max(0.0, now - self._clock_last_update)
+        self._clock_last_update = now
+        self._clock_remaining[color] = max(0.0, self._clock_remaining[color] - elapsed)
+        if self._clock_remaining[color] <= 0:
+            self._clock_expired_color = color
+            self._clock_running_color = None
+            self._clock_timer.Stop()
+            if self._engine_cancel is not None:
+                self._engine_cancel.set()
+            if getattr(self, "_voice_release_event", None) is not None:
+                self._voice_release_event.set()
+            self.board.Disable()
+            loser = "White" if color == chess.WHITE else "Black"
+            winner = "Black" if color == chess.WHITE else "White"
+            self._refresh_clock_label()
+            self.status.SetLabel(f"{loser} ran out of time. {winner} wins on time.")
+            self._announce(self.status.GetLabel())
+            return False
+        self._refresh_clock_label()
+        return True
+
+    def _finish_clock_move(self, color):
+        if not self._advance_clock():
+            return False
+        if self._clock_enabled:
+            self._clock_remaining[color] += self._clock_increment_seconds
+            self._clock_running_color = None
+            self._clock_timer.Stop()
+            self._refresh_clock_label()
+        return True
+
+    def _on_clock_timer(self, _event):
+        self._advance_clock()
+
+    def _toggle_game_clock(self, _event):
+        self._clock_enabled = self.clock_toggle.GetValue()
+        self.database.set_setting("engine.clock_enabled", str(self._clock_enabled).lower())
+        if self._clock_enabled:
+            self._clock_remaining = {
+                chess.WHITE: float(self._clock_initial_seconds),
+                chess.BLACK: float(self._clock_initial_seconds),
+            }
+            self._clock_expired_color = None
+            self._start_clock_for_turn()
+            self._announce(
+                f"Game clock enabled: {self._clock_initial_seconds // 60} minutes per side, "
+                f"{self._clock_increment_seconds} second increment."
+            )
+        else:
+            self._advance_clock()
+            self._clock_running_color = None
+            self._clock_timer.Stop()
+            self._refresh_clock_label()
+            self._announce("Game clock disabled.")
 
     def _game_configuration(self):
         color = "White" if self.human_color == chess.WHITE else "Black"
@@ -4129,7 +4322,10 @@ class PlayStockfishFrame(AccessibleFrame):
             hash_mb = int(self.database.get_setting("engine.hash_mb", "128"))
         except ValueError:
             return f"You play {color}. Stockfish settings need correction in File → Stockfish analysis settings."
-        return f"You play {color}. Stockfish search: depth {depth}, {threads} thread(s), {hash_mb} MB hash."
+        clock = (f" Game clock: {self._clock_initial_seconds // 60} minutes per side, "
+                 f"{self._clock_increment_seconds} second increment."
+                 if self._clock_enabled else " Game clock disabled.")
+        return f"You play {color}. Stockfish search: depth {depth}, {threads} thread(s), {hash_mb} MB hash.{clock}"
 
     def _new_game(self, _event):
         if self._thinking:
@@ -4140,12 +4336,18 @@ class PlayStockfishFrame(AccessibleFrame):
         self.config_summary.SetLabel(self._game_configuration())
         self.board_state = chess.Board()
         self.moves.clear()
+        self._clock_expired_color = None
+        self._clock_remaining = {
+            chess.WHITE: float(self._clock_initial_seconds),
+            chess.BLACK: float(self._clock_initial_seconds),
+        }
+        self._start_clock_for_turn()
         self._refresh("New game. You are " + ("White." if self.human_color else "Black."))
         if self.board_state.turn != self.human_color:
             self._request_engine_move()
 
     def _select_square(self, square, description):
-        if self._thinking or self.board_state.is_game_over(claim_draw=True):
+        if self._thinking or self._clock_expired_color is not None or self.board_state.is_game_over(claim_draw=True):
             self._announce("The game is over or Stockfish is moving.")
             return
         if self.board_state.turn != self.human_color:
@@ -4170,6 +4372,8 @@ class PlayStockfishFrame(AccessibleFrame):
                 self._selected_square = None
             return
         move = next((candidate for candidate in candidates if candidate.promotion == chess.QUEEN), candidates[0])
+        if not self._finish_clock_move(self.board_state.turn):
+            return
         san = self.board_state.san(move)
         spoken_move = _spoken_move(self.database, san)
         self.board_state.push(move)
@@ -4177,6 +4381,7 @@ class PlayStockfishFrame(AccessibleFrame):
         self.board._cursor_square = move.to_square
         self._refresh(f"You played {spoken_move}.")
         self.board.squares[move.to_square].SetFocus()
+        self._start_clock_for_turn()
         self._queue_ai_commentary_for_local_move(san)
         if self.board_state.is_game_over(claim_draw=True):
             self._announce("Game over. " + self.board_state.result(claim_draw=True))
@@ -4184,7 +4389,7 @@ class PlayStockfishFrame(AccessibleFrame):
             self._request_engine_move()
 
     def _request_engine_move(self):
-        if self._closing or self.board_state.is_game_over(claim_draw=True):
+        if self._closing or self._clock_expired_color is not None or self.board_state.is_game_over(claim_draw=True):
             return
         self._thinking = True
         self.status.SetLabel("Stockfish is thinking…")
@@ -4261,6 +4466,9 @@ class PlayStockfishFrame(AccessibleFrame):
         self._thinking_flash_timer.Stop()
         self.board.clear_engine_hint()
         self.board.Enable()
+        if self._clock_expired_color is not None:
+            self.board.Disable()
+            return
         move_uci, _last_candidate, error = payload
         if error:
             _play_ui_sound("Error")
@@ -4275,6 +4483,8 @@ class PlayStockfishFrame(AccessibleFrame):
             _play_ui_sound("Error")
             self._announce("Stockfish returned an illegal move; the position was not changed.")
             return
+        if not self._finish_clock_move(self.board_state.turn):
+            return
         san = self.board_state.san(move)
         spoken_move = _spoken_move(self.database, san)
         self.board_state.push(move)
@@ -4282,6 +4492,7 @@ class PlayStockfishFrame(AccessibleFrame):
         self.board._cursor_square = move.to_square
         self._refresh(f"Stockfish played {spoken_move}.")
         self.board.squares[move.to_square].SetFocus()
+        self._start_clock_for_turn()
         self._queue_ai_commentary_for_local_move(san)
         if self.board_state.is_game_over(claim_draw=True):
             self._announce("Game over. " + self.board_state.result(claim_draw=True))
@@ -4298,15 +4509,21 @@ class PlayStockfishFrame(AccessibleFrame):
             self.board_state.pop()
             self.moves.pop()
         self._refresh("Last turn undone. Your move.")
+        self._start_clock_for_turn()
 
     def _save_game(self, _event):
         game = chess.pgn.Game()
         game.headers["Event"] = "Chess Assistant Stockfish game"
         game.headers["White"] = "You" if self.human_color else "Stockfish"
         game.headers["Black"] = "Stockfish" if self.human_color else "You"
+        if self._clock_enabled:
+            game.headers["TimeControl"] = f"{self._clock_initial_seconds}+{self._clock_increment_seconds}"
+        if self._clock_expired_color is not None:
+            game.headers["Result"] = "0-1" if self._clock_expired_color == chess.WHITE else "1-0"
+            game.headers["Termination"] = "Time forfeit"
         for move in self.moves:
             game.add_variation(move)
-        if self.board_state.is_game_over(claim_draw=True):
+        if self._clock_expired_color is None and self.board_state.is_game_over(claim_draw=True):
             game.headers["Result"] = self.board_state.result(claim_draw=True)
         try:
             parsed = parse_pgn(game.accept(chess.pgn.StringExporter(headers=True, variations=False, comments=False)))
@@ -4439,12 +4656,15 @@ class PlayStockfishFrame(AccessibleFrame):
             if board.turn != self.human_color:
                 self._announce("It is not your turn. The best move was not played.")
                 return
+            if not self._finish_clock_move(self.board_state.turn):
+                return
             spoken = _spoken_move(self.database, best.san)
             self.board_state.push(move)
             self.moves.append(move)
             self.board._cursor_square = move.to_square
             self._refresh(f"Played Stockfish's best move: {spoken}.")
             self.board.squares[move.to_square].SetFocus()
+            self._start_clock_for_turn()
             if not self.board_state.is_game_over(claim_draw=True):
                 self._request_engine_move()
             return
@@ -4471,6 +4691,9 @@ class PlayStockfishFrame(AccessibleFrame):
     def _mark_closing(self, event):
         self._closing = True
         self._thinking_flash_timer.Stop()
+        self._clock_timer.Stop()
+        if getattr(self, "_voice_release_event", None) is not None:
+            self._voice_release_event.set()
         if self._engine_cancel is not None:
             self._engine_cancel.set()
         if self._analysis_cancel is not None:

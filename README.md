@@ -11,7 +11,8 @@ Chess Assistant is a keyboard-first Windows desktop app for accessible chess stu
 - SQLite library with bulk PGN import, search, filters, backups, opening explorer, repertoire, and statistics.
 - OpenAI-compatible coaching, NVIDIA endpoints, and prompt presets.
 - Configurable Windows-wide shortcuts while the app is running.
-- Hold-to-talk legal move input on the local Stockfish board, using offline English speech recognition.
+- Push-to-talk legal move input on the local Stockfish board, using offline English speech recognition. Hold Ctrl+Alt+Shift+V or use the accessible Start/Stop voice move button.
+- Optional Stockfish game clocks with configurable starting time and increment; toggle the clock during a game.
 - Bundled offline Piper LibriTTS high-quality English female speech, plus optional AI commentary for local Stockfish games, Lichess live streams, and saved-game review.
 
 ## Install
@@ -22,7 +23,7 @@ Settings and the default game library use the existing `%APPDATA%\NVDAChessAssis
 
 ## First run
 
-- **Stockfish:** The app selects its bundled engine automatically. Configure searches in **File → Stockfish analysis settings** and start a local game with **F5**.
+- **Stockfish:** The app selects its bundled engine automatically. Configure searches in **File → Stockfish analysis settings** and start a local game with **F5**. The start screen lets you set a per-side clock and increment, or leave clocks off; the game board also has a clock toggle.
 - **AI:** In **File → Configure AI coach**, choose NVIDIA or another OpenAI-compatible endpoint, enter the model ID and API key, then select a prompt preset. Windows Credential Manager stores the key.
 - **Lichess:** Configure a username and optional API token under **File → Configure Lichess account**. Import a game, study chapter, or broadcast with **File → Import Lichess game by URL**. Authenticated own-game positions require the appropriate Lichess scopes.
 

@@ -42,7 +42,7 @@ Choose **File → Windows global shortcuts** to change or clear application-wide
 
 Global shortcuts are registered while the app is running. Clear a binding to disable it. Windows may reject shortcuts reserved by another program; conflicts are reported in the app status bar.
 
-Voice input listens while the shortcut is held. Say source and destination squares (for example, “e two to e four”). The app validates and confirms the legal move before playing it. Voice input is local-board-only and never submits online moves. Recognition works offline.
+Voice input listens while the shortcut is held. Say source and destination squares (for example, “e two to e four”). The app validates and confirms the legal move before playing it. The local Stockfish board also provides a Start/Stop voice move button for click-operated push to talk. Voice input is local-board-only and never submits online moves. Recognition works offline.
 
 Live AI commentary is off by default. Toggle it with Ctrl+Alt+Shift+J or **File → AI commentary for every live move**. It comments on local Stockfish moves and monitored Lichess moves. Each request includes the current FEN and PGN history. AI commentary is always spoken using the bundled Piper LibriTTS high-quality English female voice (reader p3922), even while NVDA is running; ordinary chess announcements continue using NVDA's voice. Provider latency and costs may apply.
 
