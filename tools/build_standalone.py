@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import argparse
 import os
 import re
 import shutil
@@ -178,10 +179,14 @@ def main() -> None:
     except ImportError as exc:
         raise SystemExit("Install the standalone extra first: python -m pip install -e '.[standalone]'") from exc
     version = _version()
+    parser = argparse.ArgumentParser(description="Build the portable Chess Assistant package.")
+    parser.add_argument("--output-dir", type=Path, default=ROOT / "dist",
+                        help="Output folder (defaults to the repository dist folder).")
+    args = parser.parse_args()
     release_tag = os.environ.get("GITHUB_REF_NAME", "")
     if release_tag and release_tag.removeprefix("v") != version:
         raise SystemExit(f"Release tag {release_tag!r} does not match project version {version!r}.")
-    output_dir = ROOT / "dist"
+    output_dir = args.output_dir.resolve()
     app_dir = output_dir / "ChessAssistant"
     output_dir.mkdir(exist_ok=True)
     shutil.rmtree(app_dir, ignore_errors=True)
