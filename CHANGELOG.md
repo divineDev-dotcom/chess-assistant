@@ -2,6 +2,10 @@
 
 Notable changes to Chess Assistant are recorded here.
 
+## 0.4.6
+
+- Remove the obsolete license classifier that caused modern setuptools to reject package installation in GitHub Actions.
+
 ## 0.4.5
 
 - Expose every form field's accessible name, role, and value directly through Windows MSAA/UI Automation, and use nearby labels as field descriptions.

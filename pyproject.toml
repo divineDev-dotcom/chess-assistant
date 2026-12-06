@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "chess-assistant"
-version = "0.4.5"
+version = "0.4.6"
 description = "Standalone keyboard-first accessible chess play, analysis, recording, and Lichess tools for Windows"
 license = "GPL-3.0-or-later"
 requires-python = ">=3.11"
@@ -12,7 +12,6 @@ readme = "README.md"
 keywords = ["accessible-chess", "screen-reader", "stockfish", "lichess", "windows"]
 classifiers = [
     "Intended Audience :: End Users/Desktop",
-    "License :: OSI Approved :: GNU General Public License v3 or later (GPLv3+)",
     "Operating System :: Microsoft :: Windows",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.11",
