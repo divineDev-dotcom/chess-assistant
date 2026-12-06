@@ -18,7 +18,7 @@ import chess
 
 from .chess_data import ParsedGame
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 STANDARD_FEN = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
 _T = TypeVar("_T")
 
@@ -310,6 +310,14 @@ class GameDatabase:
                 );
                 CREATE INDEX repertoire_practice_line_idx ON repertoire_practice_sessions(repertoire_id,practiced_at);
                 PRAGMA user_version = 8;
+                COMMIT;
+            """)
+            version = 8
+        if version == 8:
+            self.connection.executescript("""BEGIN IMMEDIATE;
+                CREATE INDEX games_white_nocase_idx ON games(white COLLATE NOCASE);
+                CREATE INDEX games_black_nocase_idx ON games(black COLLATE NOCASE);
+                PRAGMA user_version = 9;
                 COMMIT;
             """)
 
@@ -1601,6 +1609,78 @@ class GameDatabase:
             "integrity": str(self.connection.execute("PRAGMA quick_check").fetchone()[0]),
             "game_count": int(self.connection.execute("SELECT COUNT(*) FROM games").fetchone()[0]),
         }
+
+    @_database_locked
+    def get_workspace_metrics(self) -> dict[str, int]:
+        """Return compact counts used by the dashboard and game-library header."""
+        players = int(self.connection.execute("""
+            SELECT COUNT(*) FROM (
+                SELECT white COLLATE NOCASE AS name FROM games WHERE trim(COALESCE(white,''))<>''
+                UNION SELECT black COLLATE NOCASE AS name FROM games WHERE trim(COALESCE(black,''))<>''
+            )
+        """).fetchone()[0])
+        reviewed = int(self.connection.execute("SELECT COUNT(DISTINCT game_id) FROM move_reviews").fetchone()[0])
+        return {
+            "games": int(self.connection.execute("SELECT COUNT(*) FROM games").fetchone()[0]),
+            "players": players,
+            "reviewed_games": reviewed,
+            "opening_lines": int(self.connection.execute("SELECT COUNT(*) FROM repertoire_entries").fetchone()[0]),
+            "training_positions": int(self.connection.execute("SELECT COUNT(*) FROM training_positions").fetchone()[0]),
+            "tournaments": int(self.connection.execute("SELECT COUNT(*) FROM tournaments").fetchone()[0]),
+        }
+
+    @_database_locked
+    def compare_player_records(self, first_name: str, second_name: str) -> dict[str, Any]:
+        """Compare two players' imported records and head-to-head games."""
+        first_name, second_name = first_name.strip(), second_name.strip()
+        if not first_name or not second_name:
+            raise ValueError("Enter both player names.")
+        if first_name.casefold() == second_name.casefold():
+            raise ValueError("Choose two different player names.")
+
+        def summary(name: str) -> dict[str, Any]:
+            row = self.connection.execute("""
+                SELECT COUNT(*) AS games,
+                    SUM(CASE WHEN (white=? COLLATE NOCASE AND result='1-0') OR
+                                  (black=? COLLATE NOCASE AND result='0-1') THEN 1 ELSE 0 END) AS wins,
+                    SUM(CASE WHEN result='1/2-1/2' THEN 1 ELSE 0 END) AS draws,
+                    SUM(CASE WHEN (white=? COLLATE NOCASE AND result='0-1') OR
+                                  (black=? COLLATE NOCASE AND result='1-0') THEN 1 ELSE 0 END) AS losses,
+                    SUM(CASE WHEN (white=? COLLATE NOCASE AND white_elo IS NOT NULL) OR
+                                  (black=? COLLATE NOCASE AND black_elo IS NOT NULL) THEN 1 ELSE 0 END) AS rated_games,
+                    AVG(CASE WHEN white=? COLLATE NOCASE THEN white_elo ELSE black_elo END) AS average_rating
+                FROM games WHERE white=? COLLATE NOCASE OR black=? COLLATE NOCASE
+            """, (name,name,name,name,name,name,name,name,name)).fetchone()
+            openings = self.connection.execute("""
+                SELECT COALESCE(NULLIF(trim(opening),''),NULLIF(trim(eco),''),'Unknown opening') AS title,
+                       COUNT(*) AS games
+                FROM games WHERE white=? COLLATE NOCASE OR black=? COLLATE NOCASE
+                GROUP BY title ORDER BY games DESC,title COLLATE NOCASE LIMIT 8
+            """, (name,name)).fetchall()
+            games, wins, draws, losses = (int(row[key] or 0) for key in ("games","wins","draws","losses"))
+            rated_games = int(row["rated_games"] or 0)
+            return {"games":games,"wins":wins,"draws":draws,"losses":losses,
+                    "unfinished":max(0,games-wins-draws-losses),
+                    "average_rating":round(row["average_rating"]) if row["average_rating"] is not None else None,
+                    "rated_games":rated_games,"openings":[(item["title"],int(item["games"])) for item in openings]}
+
+        h2h_row = self.connection.execute("""
+            SELECT COUNT(*) AS games,
+                SUM(CASE WHEN result='1/2-1/2' THEN 1 ELSE 0 END) AS draws,
+                SUM(CASE WHEN ((white=? COLLATE NOCASE AND result='1-0') OR
+                                (black=? COLLATE NOCASE AND result='0-1')) THEN 1 ELSE 0 END) AS wins,
+                SUM(CASE WHEN ((white=? COLLATE NOCASE AND result='0-1') OR
+                                (black=? COLLATE NOCASE AND result='1-0')) THEN 1 ELSE 0 END) AS losses
+            FROM games WHERE (white=? COLLATE NOCASE AND black=? COLLATE NOCASE)
+                OR (white=? COLLATE NOCASE AND black=? COLLATE NOCASE)
+        """, (first_name,first_name,first_name,first_name,first_name,second_name,second_name,first_name)).fetchone()
+        first_h2h = {"wins":int(h2h_row["wins"] or 0),"draws":int(h2h_row["draws"] or 0),
+                     "losses":int(h2h_row["losses"] or 0),
+                     "unfinished":max(0,int(h2h_row["games"] or 0)-int(h2h_row["wins"] or 0)-
+                                      int(h2h_row["draws"] or 0)-int(h2h_row["losses"] or 0))}
+        return {"first": {"name":first_name,**summary(first_name)},
+                "second": {"name":second_name,**summary(second_name)},
+                "head_to_head": first_h2h, "head_to_head_games":int(h2h_row["games"] or 0)}
 
     @_database_locked
     def maintain(self) -> dict[str, Any]:

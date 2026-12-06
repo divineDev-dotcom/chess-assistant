@@ -2,6 +2,12 @@
 
 Chess Assistant combines a searchable game library, study repertoire, training exercises, event tracking, and personal coaching in one keyboard-operated desktop app. Main tools are in the **File** menu; game review and position-specific actions are also available on each saved-game board.
 
+## Dashboard and library
+
+The main workspace opens on the game library. Its overview cards show saved games, distinct players, reviewed games, saved repertoire lines, training exercises, and events. **Workspace dashboard** adds live connection and engine state with one-click access to import, repertoire, training, and tournament tools. The library search matches player names, opening names, and ECO codes; **Filters…** adds result, date, rating, time control, player color, tag, collection, tournament, and sort options. Use **Next 200 games** and **Previous 200 games** to move through large result sets. Select one or more rows to export/compare games, organize tags and collections, or open a game with Enter.
+
+Use **Compare players…** to choose or type two PGN player names. The report compares each player's imported results, average recorded rating, most frequent opening labels, and the direct head-to-head record. It reflects the games present in this library.
+
 ## Professional game review
 
 1. Import or select a game and open it on the board.
@@ -13,15 +19,14 @@ Reports identify the strongest engine moments, missed winning opportunities, and
 
 ## Opening preparation
 
-- **File → Opening explorer** summarizes results from the imported games and recognizes openings from their moves when PGN tags are absent.
-- **File → Saved opening lines and practice** searches saved repertoire lines, shows the SAN move tree, and exposes White/Black lines separately.
-- In a saved-game board, navigate to the position to prepare and choose **Save opening line**. Then add preparation plans with **Edit preparation notes**.
-- Select **Practice selected line**. Opponent moves in the saved line are replayed automatically; play your repertoire moves by navigating with arrows and pressing Enter on the source and destination squares. Wrong legal moves are counted. Completed and interrupted sessions, elapsed time, attempted moves, and errors are stored with the line.
+- **Opening performance from saved games…** summarizes your results from imported games and recognizes openings from their moves when PGN tags are absent.
+- **My saved repertoire** on the main workspace opens lines you have saved. To build one, open a saved game, navigate to the end of your prepared line, and choose **Save opening line** on the board; enter the line name and the side it prepares. Or choose **Add line by SAN…** in My saved repertoire and enter a legal move sequence from the standard starting position. Standard move numbers such as `1. e4 e5 2. Nf3` and attached forms such as `1.e4` are accepted; every move is validated before saving.
+- Search by opening name or ECO and filter to **White repertoire** or **Black repertoire**. Select a saved line to read its full SAN sequence, notes, and practice history. Choose **Edit preparation notes** to add plans, then **Practice selected line**. The board follows the opponent's saved moves automatically; play your moves using arrows and Enter on the source and destination squares. Wrong legal moves, completion, attempts, and elapsed time are tracked.
 - **Tournament preparation and rounds → Prepare for opponent** summarizes imported games, colors, results, ratings, opening choices, and common early moves. Tendencies describe the imported sample and do not predict an opponent's next move.
 
 ## Game library organization
 
-- Search by player/opening/ECO, then use **Filter saved games** for result, dates, rating range, time control, player color, tags, collections, tournament, and sort order. Pages show up to 200 games; use **Next 200 games** and **Previous 200 games** to continue through large libraries.
+- Search by player/opening/ECO, then use **Filters…** (or **File → Filter saved games**) for result, dates, rating range, time control, player color, tags, collections, tournament, and sort order. Pages show up to 200 games; use **Next 200 games** and **Previous 200 games** to continue through large libraries.
 - Select one or more games and choose **Tag and organize selected games**. Tags are searchable filters; collections provide named groups that can be filtered and exported by selecting their games.
 - Choose **Find and merge duplicate games** to scan in the background. A match requires the same players, date, result, initial position, and complete mainline. Review a group before merging. The oldest record is kept; tags, collections, engine reviews, annotations, training links, repertoire links, and event links are preserved where possible. This operation removes redundant game rows and asks before each merge.
 - Export selected games with **Export selected game(s) as PGN**. Use the normal library backup before large maintenance operations.

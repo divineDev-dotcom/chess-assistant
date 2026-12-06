@@ -9,6 +9,13 @@ Notable changes to Chess Assistant are recorded here.
 - Refresh the project README, add a branded banner and security policy, and improve repository metadata and Git hygiene.
 - Keep the application version and Lichess User-Agent aligned with the package version.
 
+## 0.4.1
+
+- Redesign the main workspace with a clearer library header, study tool shortcuts, and asynchronous library overview cards.
+- Add whole-library player record comparison alongside selected-game comparison and paged game search.
+- Clarify the saved repertoire workflow, support direct SAN line entry, and simplify the line details and practice view.
+- Update the professional workflows and user guides to match the dashboard, player comparison, and repertoire controls.
+
 ## 0.4.0
 
 - Add professional review controls with configurable engine depth, move-loss thresholds, game-phase summaries, and critical-moment explanations.

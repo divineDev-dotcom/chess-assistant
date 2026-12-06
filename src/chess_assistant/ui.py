@@ -421,7 +421,7 @@ def schedule_startup_view(frame: ChessFrame) -> None:
 
 class ChessFrame(wx.Frame):
     def __init__(self, database: GameDatabase):
-        super().__init__(None, title="Chess Assistant", size=(760, 520))
+        super().__init__(None, title="Chess Assistant — Chess Library", size=(1080, 760))
         self.database = database
         self._accessibility_output = WindowsAccessibilityOutput()
         self._accessibility_output.on_speech_error = self._on_piper_speech_error
@@ -454,11 +454,50 @@ class ChessFrame(wx.Frame):
         self._game_filters = {}
         self._game_library_page = 0
         self._game_library_page_size = 200
+        self._workspace_metrics = None
+        self._metrics_loaded = False
+        self._metrics_refreshing = False
+        self._metrics_refresh_pending = False
         panel = wx.Panel(self)
         root = wx.BoxSizer(wx.VERTICAL)
-        heading = wx.StaticText(panel, label="Chess game library")
-        heading.SetName("Chess game library")
-        root.Add(heading, 0, wx.ALL, 10)
+        title_row = wx.BoxSizer(wx.HORIZONTAL)
+        title_stack = wx.BoxSizer(wx.VERTICAL)
+        heading = wx.StaticText(panel, label="Chess Assistant")
+        heading.SetName("Chess Assistant professional chess workspace")
+        heading_font = heading.GetFont()
+        heading_font.SetPointSize(max(heading_font.GetPointSize() + 3, round(heading_font.GetPointSize() * 1.3)))
+        heading_font.SetWeight(wx.FONTWEIGHT_BOLD)
+        heading.SetFont(heading_font)
+        title_stack.Add(heading, 0, wx.BOTTOM, 3)
+        subtitle = wx.StaticText(panel, label="Your game library, preparation, analysis, and training workspace")
+        subtitle.SetName("Chess Assistant workspace description")
+        title_stack.Add(subtitle, 0)
+        title_row.Add(title_stack, 1, wx.ALIGN_CENTER_VERTICAL)
+        dashboard_button = wx.Button(panel, label="Workspace dashboard")
+        dashboard_button.SetName("Open workspace dashboard and current chess activity")
+        dashboard_button.Bind(wx.EVT_BUTTON, self._show_dashboard)
+        title_row.Add(dashboard_button, 0, wx.ALIGN_CENTER_VERTICAL | wx.LEFT, 10)
+        root.Add(title_row, 0, wx.EXPAND | wx.ALL, 14)
+        self.library_metrics = wx.Panel(panel)
+        self.library_metrics.SetName("Chess library overview cards")
+        metrics_row = wx.BoxSizer(wx.HORIZONTAL)
+        self._library_metric_values = {}
+        for key, label in (("games", "Saved games"), ("players", "Players"),
+                           ("reviewed_games", "Reviewed"), ("opening_lines", "Saved lines"),
+                           ("training_positions", "Exercises"), ("tournaments", "Events")):
+            box = wx.StaticBoxSizer(wx.VERTICAL, self.library_metrics, label)
+            value = wx.StaticText(self.library_metrics, label="Loading")
+            value.SetName(f"{label} in your chess library")
+            value_font = value.GetFont()
+            value_font.SetPointSize(max(value_font.GetPointSize() + 2, round(value_font.GetPointSize() * 1.2)))
+            value_font.SetWeight(wx.FONTWEIGHT_BOLD)
+            value.SetFont(value_font)
+            box.Add(value, 0, wx.ALL, 8)
+            metrics_row.Add(box, 1, wx.EXPAND | wx.RIGHT, 8)
+            self._library_metric_values[key] = value
+        self.library_metrics.SetSizer(metrics_row)
+        self._update_library_metrics()
+        root.Add(self.library_metrics, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 12)
         controls = wx.BoxSizer(wx.HORIZONTAL)
         self.search = wx.TextCtrl(panel, style=wx.TE_PROCESS_ENTER)
         self.search.SetName("Search games by player or opening")
@@ -471,11 +510,23 @@ class ChessFrame(wx.Frame):
         self.import_button = wx.Button(panel, label="Import PGN…")
         self.import_button.Bind(wx.EVT_BUTTON, self._import_pgn)
         controls.Add(self.import_button, 0)
-        dashboard_button = wx.Button(panel, label="Dashboard…")
-        dashboard_button.SetName("Open chess assistant status dashboard")
-        dashboard_button.Bind(wx.EVT_BUTTON, self._show_dashboard)
-        controls.Add(dashboard_button, 0, wx.LEFT, 8)
+        compare_players_button = wx.Button(panel, label="Compare players…")
+        compare_players_button.SetName("Compare two players across games in the library")
+        compare_players_button.Bind(wx.EVT_BUTTON, self._compare_players)
+        controls.Add(compare_players_button, 0, wx.LEFT, 8)
         root.Add(controls, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 10)
+        quick_actions = wx.BoxSizer(wx.HORIZONTAL)
+        for label, accessible_name, handler in (
+            ("My saved repertoire", "Open saved opening lines and practice them", self._show_saved_repertoire),
+            ("Opening performance", "Explore opening performance in imported games", self._show_opening_explorer),
+            ("Training workspace", "Practice saved chess exercises", self._show_training_workspace),
+            ("Tournament desk", "Prepare for opponents and track tournament rounds", self._show_tournament_workspace),
+        ):
+            button = wx.Button(panel, label=label)
+            button.SetName(accessible_name)
+            button.Bind(wx.EVT_BUTTON, handler)
+            quick_actions.Add(button, 0, wx.RIGHT, 8)
+        root.Add(quick_actions, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
         self.games = wx.ListCtrl(panel, style=wx.LC_REPORT)
         self.games.SetName("Saved chess games")
         for index, (label, width) in enumerate((("White", 150), ("Black", 150), ("Date", 100),
@@ -550,9 +601,8 @@ class ChessFrame(wx.Frame):
         database_location_item = file_menu.Append(wx.ID_ANY, "Change game library location…")
         self._database_maintenance_item = file_menu.Append(wx.ID_ANY, "Check and maintain game library…")
         history_item = file_menu.Append(wx.ID_ANY, "Historical statistics…")
-        opening_item = file_menu.Append(wx.ID_ANY, "Opening explorer…")
-        repertoire_item = file_menu.Append(wx.ID_ANY, "My opening repertoire…")
-        saved_repertoire_item = file_menu.Append(wx.ID_ANY, "Saved opening lines and practice…")
+        opening_item = file_menu.Append(wx.ID_ANY, "Opening performance from saved games…")
+        saved_repertoire_item = file_menu.Append(wx.ID_ANY, "My saved repertoire lines and practice…")
         thresholds_item = file_menu.Append(wx.ID_ANY, "Game analysis thresholds…")
         position_style_item = file_menu.Append(wx.ID_ANY, "Position announcement style…")
         move_style_item = file_menu.Append(wx.ID_ANY, "Move announcement style…")
@@ -601,7 +651,6 @@ class ChessFrame(wx.Frame):
         self._history_stats_item = history_item
         self.Bind(wx.EVT_MENU, self._show_historical_stats, history_item)
         self.Bind(wx.EVT_MENU, self._show_opening_explorer, opening_item)
-        self.Bind(wx.EVT_MENU, self._show_repertoire, repertoire_item)
         self.Bind(wx.EVT_MENU, self._show_saved_repertoire, saved_repertoire_item)
         self.Bind(wx.EVT_MENU, self._set_analysis_thresholds, thresholds_item)
         self.Bind(wx.EVT_MENU, self._set_position_announcement_style, position_style_item)
@@ -783,7 +832,8 @@ class ChessFrame(wx.Frame):
             lines.append(f"Database status: unable to read health information ({type(exc).__name__}).")
         current_snapshot = self._live_game_snapshot if monitor_active else None
         dialog = DashboardDialog(self, "Chess assistant dashboard", "\n\n".join(lines),
-                                 fen=(current_snapshot or {}).get("fen"), live_frame=self)
+                                 fen=(current_snapshot or {}).get("fen"), live_frame=self,
+                                 metrics=self._workspace_metrics if self._metrics_loaded else None)
         dialog.ShowModal()
         dialog.Destroy()
 
@@ -1127,8 +1177,49 @@ class ChessFrame(wx.Frame):
             self.games.SetItemData(row, game["id"])
         self.previous_games_page.Enable(self._game_library_page > 0)
         self.next_games_page.Enable(has_next)
-        self.game_page_label.SetLabel(f"Page {self._game_library_page + 1}")
-        self.status.SetLabel(f"Showing {self.games.GetItemCount()} games. Use the page buttons to browse the library.")
+        self.game_page_label.SetLabel(
+            f"Page {self._game_library_page + 1} · {len(games)} shown"
+            + (" · more results available" if has_next else " · end of results")
+        )
+        self.status.SetLabel(
+            f"Showing {self.games.GetItemCount()} games on this page. "
+            + ("Use Next 200 games to continue." if has_next else "No further results match this search.")
+        )
+
+    def _update_library_metrics(self):
+        if self._closing or self.IsBeingDeleted():
+            return
+        if self._metrics_refreshing:
+            self._metrics_refresh_pending = True
+            return
+        self._metrics_refreshing = True
+
+        def load_metrics():
+            try:
+                result = self.database.get_workspace_metrics()
+                error = None
+            except Exception as exc:
+                log.exception("Could not refresh chess library overview")
+                result, error = None, exc
+            wx.CallAfter(self._finish_library_metrics, result, error)
+
+        threading.Thread(target=load_metrics, name="library-overview", daemon=True).start()
+
+    def _finish_library_metrics(self, metrics, error):
+        self._metrics_refreshing = False
+        if self._closing or self.IsBeingDeleted():
+            return
+        if metrics is not None:
+            self._workspace_metrics = metrics
+            self._metrics_loaded = True
+            for key, control in self._library_metric_values.items():
+                control.SetLabel(f"{metrics[key]:,}")
+        elif not self._metrics_loaded:
+            for control in self._library_metric_values.values():
+                control.SetLabel("Unavailable")
+        if self._metrics_refresh_pending:
+            self._metrics_refresh_pending = False
+            self._update_library_metrics()
 
     def _search_games(self, _event=None):
         self._game_library_page = 0
@@ -1221,6 +1312,7 @@ class ChessFrame(wx.Frame):
         else:
             _play_ui_sound("GenericNotify")
             self.status.SetLabel(f"Imported {imported} game(s) successfully.")
+        self._update_library_metrics()
 
     def _start_manual_recording(self, _event):
         dialog = NewRecordingDialog(self)
@@ -2256,6 +2348,24 @@ class ChessFrame(wx.Frame):
         dialog.ShowModal()
         dialog.Destroy()
 
+    def _compare_players(self, _event):
+        username = (self.database.get_setting("lichess.username", "") or "").strip()
+        dialog = PlayerComparisonInputDialog(self, username)
+        if dialog.ShowModal() != wx.ID_OK:
+            dialog.Destroy()
+            return
+        first, second = dialog.get_values()
+        dialog.Destroy()
+        try:
+            result = self.database.compare_player_records(first, second)
+        except (ValueError, sqlite3.Error) as exc:
+            wx.MessageBox(str(exc), "Player comparison unavailable", wx.OK | wx.ICON_INFORMATION, self)
+            return
+        report = _format_player_comparison(result)
+        view = TextDisplayDialog(self, f"Player comparison: {first} and {second}", report)
+        view.ShowModal()
+        view.Destroy()
+
     def _organize_selected_games(self, _event):
         game_ids = self._selected_game_ids()
         if not game_ids:
@@ -2276,11 +2386,13 @@ class ChessFrame(wx.Frame):
         dialog = TrainingWorkspaceDialog(self, self.database)
         dialog.ShowModal()
         dialog.Destroy()
+        self._update_library_metrics()
 
     def _show_tournament_workspace(self, _event):
         dialog = TournamentWorkspaceDialog(self, self.database, self._selected_game_id())
         dialog.ShowModal()
         dialog.Destroy()
+        self._update_library_metrics()
 
     def _show_coach_journal(self, _event):
         game_id = self._selected_game_id()
@@ -2332,6 +2444,7 @@ class ChessFrame(wx.Frame):
             return
         deleted_count = self.database.delete_games(game_ids)
         self._refresh_games()
+        self._update_library_metrics()
         self.status.SetLabel(f"Deleted {deleted_count} game(s).")
 
     def _backup_database(self, _event):
@@ -2567,6 +2680,7 @@ class ChessFrame(wx.Frame):
         dialog = OpeningRepertoireDialog(self, self.database)
         dialog.ShowModal()
         dialog.Destroy()
+        self._update_library_metrics()
 
     def _set_analysis_thresholds(self, _event):
         dialog = GameAnalysisSettingsDialog(self, self.database)
@@ -2601,6 +2715,7 @@ class ChessFrame(wx.Frame):
         self._refresh_games()
         _play_ui_sound("GenericNotify")
         self.status.SetLabel(f"Imported {len(games)} Lichess game(s).")
+        self._update_library_metrics()
         self.announce_to_screen_reader(self.status.GetLabel())
 
     def _open_game(self, event):
@@ -2615,6 +2730,7 @@ class ChessFrame(wx.Frame):
             finally:
                 self._active_game_viewer = None
                 dialog.Destroy()
+                self._update_library_metrics()
 
     def _on_game_library_shortcut(self, event):
         key = event.GetKeyCode()
@@ -5880,21 +5996,79 @@ class SaveRepertoireLineDialog(AccessibleDialog):
         }
 
 
+class ManualOpeningLineDialog(AccessibleDialog):
+    """Enter a complete opening line directly in standard algebraic notation."""
+
+    def __init__(self, parent):
+        super().__init__(parent, title="Add opening line by SAN", size=(680, 400))
+        panel = wx.Panel(self)
+        root = wx.BoxSizer(wx.VERTICAL)
+        root.Add(wx.StaticText(panel, label=(
+            "Enter a name and moves from the standard starting position. Separate SAN moves with spaces; "
+            "for example: 1. e4 e5 2. Nf3 Nc6 3. Bb5. The app checks every move for legality."
+        )), 0, wx.ALL | wx.EXPAND, 10)
+        self.name = wx.TextCtrl(panel)
+        self.name.SetName("Name for the saved opening line")
+        self.eco = wx.TextCtrl(panel)
+        self.eco.SetName("Optional ECO code for the opening line")
+        self.color = wx.Choice(panel, choices=["White repertoire", "Black repertoire"])
+        self.color.SetName("Color this saved repertoire line prepares")
+        self.color.SetSelection(0)
+        self.moves = wx.TextCtrl(panel, style=wx.TE_MULTILINE | wx.TE_WORDWRAP)
+        self.moves.SetName("Opening move sequence in standard algebraic notation")
+        self.moves.SetMinSize((-1, 115))
+        for label, control in (("Opening name", self.name), ("ECO code (optional)", self.eco),
+                               ("Prepare as", self.color), ("Moves (SAN)", self.moves)):
+            row = wx.BoxSizer(wx.HORIZONTAL)
+            row.Add(wx.StaticText(panel, label=label), 1, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 8)
+            row.Add(control, 3)
+            root.Add(row, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
+        buttons = wx.StdDialogButtonSizer()
+        save = wx.Button(panel, wx.ID_OK, "Validate and save line")
+        save.SetDefault()
+        buttons.AddButton(save)
+        buttons.AddButton(wx.Button(panel, wx.ID_CANCEL, "Cancel"))
+        buttons.Realize()
+        root.Add(buttons, 0, wx.ALIGN_RIGHT | wx.ALL, 8)
+        panel.SetSizer(root)
+        self.name.SetFocus()
+
+    def get_values(self):
+        tokens = []
+        for token in self.moves.GetValue().replace("\n", " ").split():
+            token = re.sub(r"^\d+\.(?:\.\.)?", "", token)
+            if token and token not in {"1-0", "0-1", "1/2-1/2", "*"}:
+                tokens.append(token)
+        return {"name": self.name.GetValue().strip(), "eco": self.eco.GetValue().strip() or None,
+                "color": ("white", "black")[self.color.GetSelection()], "moves_san": tokens}
+
+
 class OpeningRepertoireDialog(AccessibleDialog):
-    """Browse and remove the user's validated personal opening lines."""
+    """Manage, study, and practice user-saved opening lines."""
 
     def __init__(self, parent, database):
-        super().__init__(parent, title="My opening repertoire", size=(760, 520))
+        super().__init__(parent, title="My saved opening repertoire", size=(980, 700))
         self.database = database
         self._visible = []
         panel = wx.Panel(self)
         root = wx.BoxSizer(wx.VERTICAL)
-        root.Add(wx.StaticText(panel, label="Lines saved from your own games. Select a line to read its validated SAN sequence."),
-                 0, wx.ALL | wx.EXPAND, 8)
+        help_text = wx.StaticText(panel, label=(
+            "Build your repertoire from a game: open it from the library, navigate to the end of the line you want, "
+            "then choose ‘Save opening line’ on its board. You can also add a line directly below. "
+            "Select a saved line to read its moves and notes, then choose Practice selected line."
+        ))
+        help_text.SetName("How to add, review, and practice opening repertoire lines")
+        root.Add(help_text, 0, wx.ALL | wx.EXPAND, 10)
         self.search = wx.TextCtrl(panel, style=wx.TE_PROCESS_ENTER)
         self.search.SetName("Search repertoire by opening name or ECO")
         self.search.Bind(wx.EVT_TEXT, self._refresh)
-        root.Add(self.search, 0, wx.ALL | wx.EXPAND, 8)
+        search_row = wx.BoxSizer(wx.HORIZONTAL)
+        search_row.Add(self.search, 1, wx.RIGHT, 8)
+        self.color_filter = wx.Choice(panel, choices=["All lines", "White repertoire", "Black repertoire"])
+        self.color_filter.SetName("Filter saved repertoire by side")
+        self.color_filter.Bind(wx.EVT_CHOICE, self._refresh)
+        search_row.Add(self.color_filter, 0)
+        root.Add(search_row, 0, wx.ALL | wx.EXPAND, 8)
         self.list = wx.ListCtrl(panel, style=wx.LC_REPORT | wx.LC_SINGLE_SEL)
         self.list.SetName("My validated opening repertoire lines")
         for index, (label, width) in enumerate((("Opening", 260), ("ECO", 70), ("Color", 80),
@@ -5904,14 +6078,14 @@ class OpeningRepertoireDialog(AccessibleDialog):
         root.Add(self.list, 1, wx.ALL | wx.EXPAND, 8)
         self.details = wx.TextCtrl(panel, style=wx.TE_MULTILINE | wx.TE_READONLY | wx.TE_WORDWRAP)
         self.details.SetName("Selected repertoire opening line")
-        self.details.SetMinSize((-1, 90))
-        root.Add(self.details, 0, wx.ALL | wx.EXPAND, 8)
-        self.tree = wx.TreeCtrl(panel, style=wx.TR_DEFAULT_STYLE | wx.TR_HIDE_ROOT)
-        self.tree.SetName("Browse saved repertoire move tree")
-        self.tree_root = self.tree.AddRoot("Saved repertoire")
-        root.Add(wx.StaticText(panel, label="Move tree for saved repertoire lines (expand a line to browse moves):"), 0, wx.LEFT | wx.RIGHT, 8)
-        root.Add(self.tree, 1, wx.ALL | wx.EXPAND, 8)
+        self.details.SetMinSize((-1, 150))
+        root.Add(wx.StaticText(panel, label="Selected line, notes, and practice history:"), 0, wx.LEFT | wx.RIGHT, 8)
+        root.Add(self.details, 1, wx.ALL | wx.EXPAND, 8)
         buttons = wx.BoxSizer(wx.HORIZONTAL)
+        self.add_button = wx.Button(panel, label="Add line by SAN…")
+        self.add_button.SetName("Create an opening repertoire line by entering its moves in standard algebraic notation")
+        self.add_button.Bind(wx.EVT_BUTTON, self._add_line)
+        buttons.Add(self.add_button, 0, wx.RIGHT, 8)
         self.practice_button = wx.Button(panel, label="Practice selected line")
         self.practice_button.Bind(wx.EVT_BUTTON, self._practice_selected)
         buttons.Add(self.practice_button, 0, wx.RIGHT, 8)
@@ -5930,9 +6104,14 @@ class OpeningRepertoireDialog(AccessibleDialog):
         self.search.SetFocus()
 
     def _refresh(self, _event=None):
-        self._visible = self.database.get_repertoire_entries(self.search.GetValue())
+        color = (None, "white", "black")[max(0, min(2, self.color_filter.GetSelection()))]
+        self._visible = self.database.get_repertoire_entries(self.search.GetValue(), color)
         self.list.DeleteAllItems()
-        self.details.SetValue(f"{len(self._visible)} saved repertoire line(s).")
+        self.details.SetValue(
+            f"{len(self._visible)} saved repertoire line(s). Select a row to read the complete move sequence, "
+            "preparation notes, and practice statistics. Use Add line by SAN to create a line here, or open a saved "
+            "game and use Save opening line on its board."
+        )
         self.delete_button.Enable(bool(self._visible))
         for item in self._visible:
             row = self.list.InsertItem(self.list.GetItemCount(), item["name"])
@@ -5940,16 +6119,26 @@ class OpeningRepertoireDialog(AccessibleDialog):
                                             str(len(item["moves_san"])), str(item.get("practice_count", 0))), 1):
                 self.list.SetItem(row, column, value)
             self.list.SetItemData(row, item["id"])
-        self.tree.DeleteChildren(self.tree_root)
-        for item in self._visible:
-            line = self.tree.AppendItem(self.tree_root, f"{item['name']} ({item['color']}; ECO {item['eco'] or 'not recorded'})")
-            board = chess.Board()
-            parent = line
-            for san in item["moves_san"]:
-                move = board.parse_san(san)
-                parent = self.tree.AppendItem(parent, f"{board.fullmove_number}{'.' if board.turn else '...'} {san}")
-                board.push(move)
-            self.tree.Expand(line)
+
+    def _add_line(self, _event):
+        dialog = ManualOpeningLineDialog(self)
+        if dialog.ShowModal() != wx.ID_OK:
+            dialog.Destroy()
+            return
+        values = dialog.get_values()
+        dialog.Destroy()
+        try:
+            entry_id = self.database.save_repertoire_line(
+                values["name"], values["color"], values["moves_san"], eco=values["eco"]
+            )
+        except ValueError as exc:
+            wx.MessageBox(str(exc), "Opening line could not be saved", wx.OK | wx.ICON_ERROR, self)
+            return
+        self._refresh()
+        index = next((i for i, item in enumerate(self._visible) if item["id"] == entry_id), -1)
+        if index >= 0:
+            self.list.SetItemState(index, wx.LIST_STATE_SELECTED, wx.LIST_STATE_SELECTED)
+            self._select(type("Selection", (), {"GetIndex": lambda _self: index})())
 
     def _select(self, event):
         index = event.GetIndex()
@@ -7365,13 +7554,49 @@ class CoachAnswerDialog(AccessibleDialog):
 class DashboardDialog(AccessibleDialog):
     """Keyboard-first snapshot of known connection, game, engine, and storage state."""
 
-    def __init__(self, parent, title, report, *, fen=None, live_frame=None):
+    def __init__(self, parent, title, report, *, fen=None, live_frame=None, metrics=None):
         self._watch_live = bool(fen or (live_frame and live_frame._lichess_monitor_stop is not None))
-        super().__init__(parent, title=title, size=(820, 850 if self._watch_live else 600))
+        super().__init__(parent, title=title, size=(920, 900 if self._watch_live else 700))
         self._live_frame = live_frame
         self._last_live_fen = None
         panel = wx.Panel(self)
         root = wx.BoxSizer(wx.VERTICAL)
+        overview = wx.StaticText(panel, label="Your chess workspace")
+        overview.SetName("Chess workspace dashboard overview")
+        overview_font = overview.GetFont()
+        overview_font.SetPointSize(max(overview_font.GetPointSize() + 2, round(overview_font.GetPointSize() * 1.2)))
+        overview_font.SetWeight(wx.FONTWEIGHT_BOLD)
+        overview.SetFont(overview_font)
+        root.Add(overview, 0, wx.LEFT | wx.RIGHT | wx.TOP, 12)
+        metric_values = metrics or {}
+        grid = wx.FlexGridSizer(rows=2, cols=3, vgap=8, hgap=8)
+        grid.AddGrowableCol(0, 1); grid.AddGrowableCol(1, 1); grid.AddGrowableCol(2, 1)
+        for key, label in (("games", "Saved games"), ("players", "Players in library"),
+                           ("reviewed_games", "Games reviewed"), ("opening_lines", "Saved repertoire lines"),
+                           ("training_positions", "Training exercises"), ("tournaments", "Tournament events")):
+            card = wx.StaticBoxSizer(wx.VERTICAL, panel, label)
+            value_text = f"{int(metric_values[key]):,}" if key in metric_values else "Loading"
+            value = wx.StaticText(panel, label=value_text)
+            value.SetName(f"Dashboard count: {label}")
+            value_font = value.GetFont()
+            value_font.SetPointSize(max(value_font.GetPointSize() + 2, round(value_font.GetPointSize() * 1.2)))
+            value_font.SetWeight(wx.FONTWEIGHT_BOLD)
+            value.SetFont(value_font)
+            card.Add(value, 0, wx.ALL, 7)
+            grid.Add(card, 1, wx.EXPAND)
+        root.Add(grid, 0, wx.EXPAND | wx.ALL, 10)
+        actions = wx.BoxSizer(wx.HORIZONTAL)
+        for label, name, handler in (
+            ("Import games", "Import PGN games", "_import_pgn"),
+            ("Saved repertoire", "Open saved opening lines", "_show_saved_repertoire"),
+            ("Training", "Open training exercises", "_show_training_workspace"),
+            ("Tournament desk", "Open tournament preparation", "_show_tournament_workspace"),
+        ):
+            button = wx.Button(panel, label=label)
+            button.SetName(name)
+            button.Bind(wx.EVT_BUTTON, lambda _event, method=handler: self._open_workspace_tool(method))
+            actions.Add(button, 0, wx.RIGHT, 8)
+        root.Add(actions, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 10)
         if self._watch_live:
             board = ChessBoardPanel(
                 panel, announce=getattr(parent, "announce_to_screen_reader", None),
@@ -7411,6 +7636,12 @@ class DashboardDialog(AccessibleDialog):
             self._refresh_live_position(None)
         else:
             self.report.SetFocus()
+
+    def _open_workspace_tool(self, method_name):
+        frame = self._live_frame
+        self.EndModal(wx.ID_OK)
+        if frame is not None:
+            wx.CallAfter(getattr(frame, method_name), None)
 
     def _refresh_live_position(self, _event):
         frame = self._live_frame
@@ -7512,6 +7743,68 @@ class DashboardDialog(AccessibleDialog):
         if event.GetEventObject() is self and hasattr(self, "_timer"):
             self._timer.Stop()
         event.Skip()
+
+
+class PlayerComparisonInputDialog(AccessibleDialog):
+    """Enter two player names for a whole-library record comparison."""
+
+    def __init__(self, parent, default_name=""):
+        super().__init__(parent, title="Compare players in the library", size=(620, 300))
+        panel = wx.Panel(self)
+        root = wx.BoxSizer(wx.VERTICAL)
+        root.Add(wx.StaticText(panel, label=(
+            "Compare imported results, average recorded ratings, opening records, and head-to-head games. "
+            "Enter the exact player names as written in your PGN headers."
+        )), 0, wx.ALL | wx.EXPAND, 10)
+        self.first = wx.TextCtrl(panel)
+        self.first.SetName("First player name for library comparison")
+        self.second = wx.TextCtrl(panel)
+        self.second.SetName("Second player name for library comparison")
+        if default_name:
+            self.first.SetValue(default_name)
+        for label, control in (("First player", self.first), ("Second player", self.second)):
+            row = wx.BoxSizer(wx.HORIZONTAL)
+            row.Add(wx.StaticText(panel, label=label), 1, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 8)
+            row.Add(control, 2)
+            root.Add(row, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 10)
+        buttons = wx.StdDialogButtonSizer()
+        compare = wx.Button(panel, wx.ID_OK, "Compare records")
+        compare.SetDefault()
+        buttons.AddButton(compare)
+        buttons.AddButton(wx.Button(panel, wx.ID_CANCEL, "Cancel"))
+        buttons.Realize()
+        root.Add(buttons, 0, wx.ALIGN_RIGHT | wx.ALL, 10)
+        panel.SetSizer(root)
+        self.first.SetFocus()
+
+    def get_values(self):
+        return self.first.GetValue().strip(), self.second.GetValue().strip()
+
+
+def _format_player_comparison(result):
+    lines = ["PLAYER RECORDS ACROSS THE IMPORTED LIBRARY", ""]
+    for player in (result["first"], result["second"]):
+        lines.extend((player["name"],
+                      f"{player['games']} games · {player['wins']} wins · {player['draws']} draws · "
+                      f"{player['losses']} losses · {player['unfinished']} unfinished"))
+        if player["average_rating"] is not None:
+            lines.append(f"Average recorded rating: {player['average_rating']} ({player['rated_games']} rated games)")
+        if player["openings"]:
+            lines.append("Most frequent openings: " + "; ".join(
+                f"{name} ({count})" for name, count in player["openings"]
+            ))
+        else:
+            lines.append("No opening labels are recorded for this player yet.")
+        lines.append("")
+    first_name = result["first"]["name"]
+    head = result["head_to_head"]
+    lines.extend((f"HEAD TO HEAD ({result['head_to_head_games']} imported games)",
+                  f"{first_name}: {head['wins']} wins, {head['draws']} draws, {head['losses']} losses, "
+                  f"{head['unfinished']} unfinished."))
+    if result["head_to_head_games"] == 0:
+        lines.append("No direct games between these two players were found in the current library.")
+    lines.append("\nResults describe the imported sample only; incomplete or filtered external records may change the picture.")
+    return "\n".join(lines)
 
 
 class TextDisplayDialog(AccessibleDialog):
