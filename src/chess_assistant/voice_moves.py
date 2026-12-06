@@ -6,6 +6,8 @@ import json
 import re
 import threading
 
+import chess
+
 
 _SQUARE_WORDS = {
     "alpha": "a", "bravo": "b", "charlie": "c", "delta": "d", "echo": "e",
@@ -36,7 +38,7 @@ def preload_model() -> None:
 
 
 def _phrase(board, move):
-    coordinate = f"{board.uci(move.from_square)} to {board.uci(move.to_square)}"
+    coordinate = f"{chess.square_name(move.from_square)} to {chess.square_name(move.to_square)}"
     for digit, word in (("1", "one"), ("2", "two"), ("3", "three"), ("4", "four"),
                         ("5", "five"), ("6", "six"), ("7", "seven"), ("8", "eight")):
         coordinate = coordinate.replace(digit, word)
@@ -113,8 +115,8 @@ def resolve_spoken_move(board, utterance: str):
     match = re.search(r"([a-h][1-8])[x]?([a-h][1-8])([qrbn])?", text)
     if match:
         source, destination, promotion = match.groups()
-        candidates = [move for move in legal if board.uci(move.from_square) == source
-                      and board.uci(move.to_square) == destination]
+        candidates = [move for move in legal if chess.square_name(move.from_square) == source
+                      and chess.square_name(move.to_square) == destination]
         if candidates:
             wanted = promotion or "q"
             return next((move for move in candidates if move.promotion and

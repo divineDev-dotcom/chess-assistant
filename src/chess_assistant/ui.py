@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import itertools
 import queue
 import re
 import sqlite3
@@ -53,11 +52,34 @@ from .openings import recognize_position, search_openings
 from .openings import recognize_game_opening
 from .pdf_export import write_text_pdf
 from .postgame_report import build_engine_evidence, build_game_report, player_color_for_game
+from .ai_coach import score_for_coach
 from .time_management import summarize_clock_usage
 from .variations import PGNVariation, read_pgn_variations
 from .voice_moves import preload_model
 
 log = logging.getLogger(__name__)
+
+
+def _iter_pgn_batches(games, *, max_games=100, max_bytes=8 * 1024 * 1024):
+    """Bound bulk-import transaction memory by both game count and PGN size."""
+    batch = []
+    byte_count = 0
+    for game in games:
+        # Parsed positions and SAN entries stay resident alongside the PGN text.
+        game_bytes = (len(game.pgn.encode("utf-8", errors="replace"))
+                      + len(game.positions) * 96 + len(game.sans) * 64)
+        if batch and (len(batch) >= max_games or byte_count + game_bytes > max_bytes):
+            yield batch
+            batch = []
+            byte_count = 0
+        batch.append(game)
+        byte_count += game_bytes
+        if len(batch) >= max_games or byte_count >= max_bytes:
+            yield batch
+            batch = []
+            byte_count = 0
+    if batch:
+        yield batch
 
 
 def _spoken_move(database, san):
@@ -81,6 +103,23 @@ def _spoken_evaluation(value):
     return f"{'-' if sign == '-' else '+'}{amount}"
 
 
+def _evaluation_for_ai(value, perspective="White"):
+    """Make stored numeric score strings explicit before sending them to AI."""
+    text = str(value or "").strip().casefold()
+    mate = re.search(r"(?:mate|mated)(?: in)?\s+(\d+)", text)
+    if mate:
+        plies = int(mate.group(1))
+        if "mated" in text:
+            plies = -plies
+        return score_for_coach(None, plies, perspective)
+    match = re.search(r"([+-]?)\s*(\d+(?:\.\d+)?)", text)
+    if not match:
+        return "evaluation unavailable"
+    sign, amount = match.groups()
+    cp = round(float(amount) * 100) * (-1 if sign == "-" else 1)
+    return score_for_coach(cp, None, perspective)
+
+
 def _stockfish_context(candidates, fen, *, depth=None, perspective="White"):
     """Serialize only the matching position's verified engine output for AI context."""
     lines = [f"Stockfish analysis for this exact FEN ({perspective}'s perspective): {fen}"]
@@ -99,12 +138,9 @@ def _stockfish_context(candidates, fen, *, depth=None, perspective="White"):
             score = getattr(candidate, "score", None)
             line = getattr(candidate, "pv", "")
             item_depth = getattr(candidate, "depth", depth)
-        if mate is not None:
-            score = f"mate in {mate}" if int(mate) >= 0 else f"being mated in {abs(int(mate))}"
-        elif score_cp is not None:
-            score = f"{int(score_cp) / 100:+.2f}"
+        score = score_for_coach(score_cp, mate, perspective)
         lines.append(
-            f"Candidate {rank}: {san or 'no legal move'}; evaluation {score or 'unavailable'}; "
+            f"Candidate {rank}: {san or 'no legal move'}; evaluation: {score}; "
             f"depth {item_depth or depth or 'unknown'}; principal variation {line or 'unavailable'}."
         )
     return "\n".join(lines)
@@ -416,6 +452,8 @@ class ChessFrame(wx.Frame):
         self._live_commentary_stop = threading.Event()
         threading.Thread(target=self._live_commentary_worker, name="live-ai-commentary", daemon=True).start()
         self._game_filters = {}
+        self._game_library_page = 0
+        self._game_library_page_size = 200
         panel = wx.Panel(self)
         root = wx.BoxSizer(wx.VERTICAL)
         heading = wx.StaticText(panel, label="Chess game library")
@@ -425,7 +463,7 @@ class ChessFrame(wx.Frame):
         self.search = wx.TextCtrl(panel, style=wx.TE_PROCESS_ENTER)
         self.search.SetName("Search games by player or opening")
         self.search.SetHint("Search games by player or opening")
-        self.search.Bind(wx.EVT_TEXT_ENTER, self._refresh_games)
+        self.search.Bind(wx.EVT_TEXT_ENTER, self._search_games)
         controls.Add(self.search, 1, wx.RIGHT, 8)
         filters_button = wx.Button(panel, label="Filters…")
         filters_button.Bind(wx.EVT_BUTTON, self._configure_game_filters)
@@ -445,6 +483,16 @@ class ChessFrame(wx.Frame):
         self.games.Bind(wx.EVT_LIST_ITEM_ACTIVATED, self._open_game)
         self.games.Bind(wx.EVT_CHAR_HOOK, self._on_game_library_shortcut)
         root.Add(self.games, 1, wx.EXPAND | wx.ALL, 10)
+        paging = wx.BoxSizer(wx.HORIZONTAL)
+        self.previous_games_page = wx.Button(panel, label="Previous 200 games")
+        self.previous_games_page.Bind(wx.EVT_BUTTON, self._previous_games_page)
+        paging.Add(self.previous_games_page, 0, wx.RIGHT, 8)
+        self.game_page_label = wx.StaticText(panel, label="Page 1")
+        paging.Add(self.game_page_label, 1, wx.ALIGN_CENTER_VERTICAL)
+        self.next_games_page = wx.Button(panel, label="Next 200 games")
+        self.next_games_page.Bind(wx.EVT_BUTTON, self._next_games_page)
+        paging.Add(self.next_games_page, 0, wx.LEFT, 8)
+        root.Add(paging, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 10)
         self.status = wx.StaticText(panel, label="Ready. Import a PGN file or search saved games.")
         self.status.SetName("Status")
         root.Add(self.status, 0, wx.EXPAND | wx.ALL, 10)
@@ -1049,12 +1097,38 @@ class ChessFrame(wx.Frame):
 
     def _refresh_games(self, _event=None):
         self.games.DeleteAllItems()
-        for game in self.database.search_games(self.search.GetValue(), **self._game_filters):
+        page_size = self._game_library_page_size
+        games = self.database.search_games(self.search.GetValue(), limit=page_size + 1,
+                                           offset=self._game_library_page * page_size,
+                                           **self._game_filters)
+        has_next = len(games) > page_size
+        games = games[:page_size]
+        if not games and self._game_library_page:
+            self._game_library_page -= 1
+            return self._refresh_games()
+        for game in games:
             row = self.games.InsertItem(self.games.GetItemCount(), game["white"] or "Unknown")
             for col, key in enumerate(("black", "date", "result", "opening"), 1):
                 self.games.SetItem(row, col, game.get(key) or "")
             self.games.SetItemData(row, game["id"])
-        self.status.SetLabel(f"{self.games.GetItemCount()} saved games.")
+        self.previous_games_page.Enable(self._game_library_page > 0)
+        self.next_games_page.Enable(has_next)
+        self.game_page_label.SetLabel(f"Page {self._game_library_page + 1}")
+        self.status.SetLabel(f"Showing {self.games.GetItemCount()} games. Use the page buttons to browse the library.")
+
+    def _search_games(self, _event=None):
+        self._game_library_page = 0
+        self._refresh_games()
+
+    def _previous_games_page(self, _event=None):
+        if self._game_library_page:
+            self._game_library_page -= 1
+            self._refresh_games()
+
+    def _next_games_page(self, _event=None):
+        if self.next_games_page.IsEnabled():
+            self._game_library_page += 1
+            self._refresh_games()
 
     def _import_pgn(self, _event):
         with wx.FileDialog(self, "Import PGN", wildcard="PGN files (*.pgn)|*.pgn|All files|*.*", style=wx.FD_OPEN | wx.FD_FILE_MUST_EXIST) as dialog:
@@ -1091,9 +1165,9 @@ class ChessFrame(wx.Frame):
             error = None
             try:
                 if path is not None:
-                    with open(path, encoding="utf-8-sig") as pgn_file:
+                    with open(path, encoding="utf-8-sig", errors="replace") as pgn_file:
                         games = iter_pgn_games(pgn_file)
-                        while batch := list(itertools.islice(games, 100)):
+                        for batch in _iter_pgn_batches(games):
                             imported += self.database.import_games_batch(batch, source=source)
                             wx.CallAfter(self._update_pgn_import_progress, imported)
                 else:
@@ -1102,7 +1176,7 @@ class ChessFrame(wx.Frame):
                     if len(text.encode("utf-8", errors="replace")) > 50 * 1024 * 1024:
                         raise ValueError("Clipboard PGN exceeds the 50 MB import limit.")
                     games = iter_pgn_games(StringIO(text))
-                    while batch := list(itertools.islice(games, 100)):
+                    for batch in _iter_pgn_batches(games):
                         imported += self.database.import_games_batch(batch, source=source)
                         wx.CallAfter(self._update_pgn_import_progress, imported)
             except Exception as exc:
@@ -1499,6 +1573,8 @@ class ChessFrame(wx.Frame):
         )
         snapshot["spectator_analysis"] = {
             "fen": fen,
+            "ai_engine_summary": _stockfish_context(candidates, fen,
+                depth=getattr(best, "depth", None), perspective="White"),
             "white_eval": white_eval,
             "black_eval": black_eval,
             "white_score_cp": best.score_cp,
@@ -1513,11 +1589,7 @@ class ChessFrame(wx.Frame):
         }
         pending_commentary = snapshot.get("_pending_ai_commentary")
         if pending_commentary:
-            pending_commentary["engine_summary"] = (
-                f"Position-matched Stockfish analysis for exact FEN {fen}. "
-                f"White evaluation {white_eval}; Black evaluation {black_eval}. "
-                f"Best move for {side}: {best.san}; candidates: {alternatives}."
-            )
+            pending_commentary["engine_summary"] = snapshot["spectator_analysis"]["ai_engine_summary"]
             if self._queue_ai_commentary(pending_commentary):
                 snapshot.pop("_pending_ai_commentary", None)
                 snapshot["last_ai_commentary"] = "AI commentary is using matching Stockfish analysis."
@@ -1895,11 +1967,7 @@ class ChessFrame(wx.Frame):
         if commentary:
             analysis = snapshot.get("spectator_analysis") or {}
             if analysis.get("fen") == snapshot.get("fen"):
-                commentary["engine_summary"] = (
-                    f"Position-matched Stockfish analysis for exact FEN {snapshot['fen']}. "
-                    f"White evaluation {analysis.get('white_eval')}; Black evaluation {analysis.get('black_eval')}. "
-                    f"Best move {analysis.get('best_move')}; candidate lines: {analysis.get('candidate_lines')}."
-                )
+                commentary["engine_summary"] = analysis.get("ai_engine_summary")
                 if self._queue_ai_commentary(commentary):
                     snapshot["last_ai_commentary"] = "Commentary is being generated with Stockfish analysis."
                 return
@@ -2134,11 +2202,13 @@ class ChessFrame(wx.Frame):
                 dialog.Destroy()
                 return
             self._game_filters = filters
+            self._game_library_page = 0
             self._refresh_games()
         dialog.Destroy()
 
     def _clear_game_filters(self, _event):
         self._game_filters = {}
+        self._game_library_page = 0
         self._refresh_games()
 
     def _export_selected(self, _event):
@@ -2533,10 +2603,7 @@ class ChessFrame(wx.Frame):
         analysis = live.get("spectator_analysis") or {}
         engine_summary = None
         if analysis.get("fen") == board.fen():
-            engine_summary = (
-                f"White evaluation {analysis.get('white_eval')}; Black evaluation {analysis.get('black_eval')}; "
-                f"best move {analysis.get('best_move')}; candidate lines {analysis.get('candidate_lines')}"
-            )
+            engine_summary = analysis.get("ai_engine_summary")
         username = (self.database.get_setting("lichess.username", "divine-9552") or "").strip()
         try:
             history = self.database.historical_summary(username) if username else None
@@ -3563,7 +3630,10 @@ class GameViewerDialog(AccessibleDialog):
         try:
             actual_depth = candidates[0].depth if candidates and candidates[0].depth else self._analysis_depth
             if actual_depth is not None and self._analysis_on_mainline:
-                self.database.save_analysis(self._game["id"], ply, actual_depth, candidates)
+                self.database.save_analysis(
+                    self._game["id"], ply, actual_depth, candidates,
+                    perspective="black" if self._analysis_perspective is False else "white",
+                )
         except Exception:
             log.exception("Could not save Stockfish analysis")
         self._last_candidates = candidates
@@ -3583,7 +3653,10 @@ class GameViewerDialog(AccessibleDialog):
             lines.append(f"Candidate {index}: {_spoken_move(self.database, candidate.san)}. {_spoken_evaluation(candidate.score)}. "
                          f"Depth {candidate.depth or 'unknown'}. Line: "
                          f"{_spoken_line(self.database, candidate.pv) or 'No continuation supplied.'}")
-        self._last_analysis = (fen, "\n".join(lines))
+        self._last_analysis = (fen, _stockfish_context(
+            candidates, fen, depth=actual_depth,
+            perspective="Black" if perspective is False else "White",
+        ))
         if self.move_list.GetSelection() == ply and self._positions[ply] == fen:
             self.current_engine_output.ChangeValue(
                 _stockfish_context(candidates, fen, depth=actual_depth,
@@ -4115,12 +4188,14 @@ class GameViewerDialog(AccessibleDialog):
         if not self._position_is_original_mainline(ply):
             return None
         candidates = self.database.get_analysis_candidates(self._game["id"], ply)
+        candidates = [row for row in candidates if row.get("perspective") in {"white", "black"}]
         if candidates:
             depth = candidates[0]["depth"]
             candidates = [row for row in candidates if row["depth"] == depth][:3]
+            perspective = "Black" if candidates[0]["perspective"] == "black" else "White"
             return _stockfish_context(
                 candidates, fen, depth=depth,
-                perspective="Black" if self._player_color() is False else "White",
+                perspective=perspective,
             )
         reviews = self.database.get_game_review(self._game["id"])
         if not reviews:
@@ -4132,7 +4207,7 @@ class GameViewerDialog(AccessibleDialog):
                 return None
             return (
                 f"Stockfish fixed-depth analysis for this exact FEN ({fen}), from White's perspective. "
-                f"Depth {item['depth']}; evaluation {item['score_before']}; best move {item['best_move']}; "
+                f"Depth {item['depth']}; evaluation {_evaluation_for_ai(item['score_before'])}; best move {item['best_move']}; "
                 f"principal variation {item['principal_variation'] or 'unavailable'}."
             )
         previous = by_ply.get(ply)
@@ -4141,7 +4216,7 @@ class GameViewerDialog(AccessibleDialog):
         next_move = by_ply.get(ply + 1)
         details = (
             f"Stockfish fixed-depth analysis for this exact FEN after ply {ply} ({fen}), "
-            f"from White's perspective. Depth {previous['depth']}; evaluation {previous['score_after']}. "
+            f"from White's perspective. Depth {previous['depth']}; evaluation {_evaluation_for_ai(previous['score_after'])}. "
             f"The move just played was {previous['mover']} {previous['san']}, classified {previous['classification']} "
             f"with estimated loss {previous['loss_cp'] if previous['loss_cp'] is not None else 'mate-score change'} centipawns."
         )
@@ -4163,7 +4238,8 @@ class GameViewerDialog(AccessibleDialog):
             self._last_analysis and self._last_analysis[0] == fen and self._last_candidates
         )
         if not has_candidates and self._position_is_original_mainline(ply):
-            has_candidates = bool(self.database.get_analysis_candidates(self._game["id"], ply))
+            has_candidates = any(row.get("perspective") in {"white", "black"}
+                                 for row in self.database.get_analysis_candidates(self._game["id"], ply))
         if context:
             if self.move_list.GetSelection() == ply:
                 self._last_analysis = (fen, context)
@@ -4379,7 +4455,8 @@ class GameViewerDialog(AccessibleDialog):
         if self._last_analysis and self._last_analysis[0] == fen and self._last_candidates:
             return self._last_candidates
         if self._position_is_original_mainline(index):
-            return self.database.get_analysis_candidates(self._game["id"], index)
+            return [row for row in self.database.get_analysis_candidates(self._game["id"], index)
+                    if row.get("perspective") in {"white", "black"}]
         return []
 
     def _gesture_announce_candidates(self, _event=None):

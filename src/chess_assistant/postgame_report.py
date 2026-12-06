@@ -3,6 +3,23 @@
 from __future__ import annotations
 
 from collections import Counter
+import re
+
+
+def _score_for_ai(value: str | None) -> str:
+    text = str(value or "").strip().casefold()
+    mate = re.search(r"(?:mate|mated)(?: in)?\s+(\d+)", text)
+    if mate:
+        count = int(mate.group(1))
+        return f"White is mated in {count} plies" if "mated" in text else f"forced mate in {count} plies for White"
+    match = re.search(r"([+-]?)\s*(\d+(?:\.\d+)?)", text)
+    if not match:
+        return "unavailable"
+    sign, amount = match.groups()
+    cp = round(float(amount) * 100) * (-1 if sign == "-" else 1)
+    if abs(cp) < 5:
+        return "approximately equal, within 0.05 pawns"
+    return f"{'White' if cp > 0 else 'Black'} is ahead by {abs(cp) / 100:.2f} pawns"
 
 
 _ORDER = (
@@ -59,8 +76,9 @@ def build_engine_evidence(game: dict, reviews: list[dict], username: str, depth:
         pv = item.get("principal_variation") or item.get("best_move") or "not recorded"
         lines.append(
             f"  Ply {item.get('ply')}: {item.get('mover')} played {item.get('san')}; "
-            f"{item.get('classification')}{loss}; evaluation {item.get('score_before')} to "
-            f"{item.get('score_after')}; engine line starts {pv}."
+            f"{item.get('classification')}{loss}; evaluation changed from "
+            f"{_score_for_ai(item.get('score_before'))} to {_score_for_ai(item.get('score_after'))}; "
+            f"engine line starts {pv}."
         )
     return "\n".join(lines)
 

@@ -18,7 +18,7 @@ import chess
 
 from .chess_data import ParsedGame
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 STANDARD_FEN = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
 _T = TypeVar("_T")
 
@@ -202,6 +202,16 @@ class GameDatabase:
                 PRAGMA user_version = 6;
                 COMMIT;
             """)
+            version = 6
+        if version == 6:
+            self.connection.executescript("""BEGIN IMMEDIATE;
+                ALTER TABLE analysis_candidates ADD COLUMN perspective TEXT NOT NULL DEFAULT 'unknown'
+                    CHECK(perspective IN ('white', 'black', 'unknown'));
+                CREATE INDEX analysis_candidates_position_idx
+                    ON analysis_candidates(game_id, ply, perspective, depth DESC, rank ASC);
+                PRAGMA user_version = 7;
+                COMMIT;
+            """)
 
     @staticmethod
     def _int_or_none(value: str | None) -> int | None:
@@ -260,6 +270,7 @@ class GameDatabase:
         query: str = "",
         limit: int = 200,
         *,
+        offset: int = 0,
         result: str | None = None,
         date_from: str | None = None,
         date_to: str | None = None,
@@ -271,6 +282,8 @@ class GameDatabase:
     ) -> list[dict[str, Any]]:
         if not 1 <= limit <= 2000:
             raise ValueError("Search result limit must be between 1 and 2000.")
+        if not isinstance(offset, int) or offset < 0:
+            raise ValueError("Search offset must be a non-negative integer.")
         if result not in {None, "1-0", "0-1", "1/2-1/2", "*"}:
             raise ValueError("Choose a valid chess game result filter.")
         if player_color not in {None, "white", "black"}:
@@ -340,11 +353,11 @@ class GameDatabase:
             clauses.append("((white_elo BETWEEN 0 AND ?) OR (black_elo BETWEEN 0 AND ?))")
             parameters.extend([max_rating, max_rating])
         where = " AND ".join(clauses) if clauses else "1=1"
-        parameters.append(limit)
+        parameters.extend((limit, offset))
         rows = self.connection.execute(f"""
             SELECT id, white, black, white_elo, black_elo, date, result, opening, eco, move_count, recording_source
             FROM games WHERE {where}
-            ORDER BY {sort_sql[sort_by]} LIMIT ?
+            ORDER BY {sort_sql[sort_by]} LIMIT ? OFFSET ?
         """, parameters).fetchall()
         return [dict(row) for row in rows]
 
@@ -498,7 +511,7 @@ class GameDatabase:
             "settings": {"key", "value"},
             "analysis": {"game_id", "ply", "depth", "score_cp", "mate_plies", "best_move", "principal_variation"},
             "annotations": {"game_id", "ply", "author", "body"},
-            "analysis_candidates": {"game_id", "ply", "depth", "rank", "score_cp", "mate_plies", "san", "principal_variation"},
+            "analysis_candidates": {"game_id", "ply", "depth", "rank", "score_cp", "mate_plies", "san", "principal_variation", "perspective"},
             "coaching_sessions": {"game_id", "ply", "question", "answer", "context_json"},
             "move_reviews": {"game_id", "ply", "depth", "san", "mover", "best_move", "score_before", "score_after", "loss_cp", "classification", "principal_variation"},
             "recording_sessions": {"id", "white", "black", "game_date", "initial_fen", "current_fen", "status", "result"},
@@ -510,15 +523,17 @@ class GameDatabase:
                 raise ValueError(f"The selected backup is missing expected {table} data.")
 
     @_database_locked
-    def save_analysis(self, game_id: int, ply: int, depth: int, candidates: list[Any]) -> None:
+    def save_analysis(self, game_id: int, ply: int, depth: int, candidates: list[Any], perspective: str = "white") -> None:
         if ply < 0 or depth < 1:
             raise ValueError("Ply and depth must be non-negative and positive, respectively.")
+        if perspective not in {"white", "black", "unknown"}:
+            raise ValueError("Analysis perspective must be white, black, or unknown.")
         with self.connection:
             self.connection.execute("DELETE FROM analysis_candidates WHERE game_id=? AND ply=? AND depth=?", (game_id, ply, depth))
             self.connection.executemany("""
-                INSERT INTO analysis_candidates(game_id, ply, depth, rank, score_cp, mate_plies, san, principal_variation)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """, ((game_id, ply, depth, rank, candidate.score_cp, candidate.mate, candidate.san, candidate.pv)
+                INSERT INTO analysis_candidates(game_id, ply, depth, rank, score_cp, mate_plies, san, principal_variation, perspective)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, ((game_id, ply, depth, rank, candidate.score_cp, candidate.mate, candidate.san, candidate.pv, perspective)
                   for rank, candidate in enumerate(candidates, 1)))
 
     @_database_locked
@@ -552,9 +567,9 @@ class GameDatabase:
     @_database_locked
     def get_analysis_candidates(self, game_id: int, ply: int) -> list[dict[str, Any]]:
         rows = self.connection.execute("""
-            SELECT depth, rank, score_cp, mate_plies, san, principal_variation, created_at
+            SELECT depth, rank, score_cp, mate_plies, san, principal_variation, perspective, created_at
             FROM analysis_candidates WHERE game_id=? AND ply=?
-            ORDER BY depth DESC, rank ASC
+            ORDER BY CASE WHEN perspective='unknown' THEN 1 ELSE 0 END, depth DESC, rank ASC
         """, (game_id, ply)).fetchall()
         return [dict(row) for row in rows]
 
