@@ -2,6 +2,10 @@
 
 Notable changes to Chess Assistant are recorded here.
 
+## 0.4.8
+
+- Validate the packaged version against GitHub refs only for tag builds, allowing normal branch CI builds to package the application.
+
 ## 0.4.7
 
 - Fix AI coaching response handling and SDK loading, preserve PGN opening tags in repertoire reports, and accept full 12-character Lichess game links while using public IDs for API calls.

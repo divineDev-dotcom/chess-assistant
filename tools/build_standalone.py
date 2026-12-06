@@ -192,7 +192,8 @@ def main() -> None:
                         help="Output folder (defaults to the repository dist folder).")
     args = parser.parse_args()
     release_tag = os.environ.get("GITHUB_REF_NAME", "")
-    if release_tag and release_tag.removeprefix("v") != version:
+    is_tag_build = os.environ.get("GITHUB_REF_TYPE") == "tag"
+    if is_tag_build and release_tag.removeprefix("v") != version:
         raise SystemExit(f"Release tag {release_tag!r} does not match project version {version!r}.")
     output_dir = args.output_dir.resolve()
     app_dir = output_dir / "ChessAssistant"
