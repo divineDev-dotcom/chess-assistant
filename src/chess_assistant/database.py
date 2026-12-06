@@ -436,7 +436,7 @@ class GameDatabase:
         if not source.is_file():
             raise FileNotFoundError(source)
         source_uri = f"{source.as_uri()}?mode=ro"
-        with tempfile.TemporaryDirectory(prefix="nvda-chess-restore-", dir=self.path.parent) as staging_dir:
+        with tempfile.TemporaryDirectory(prefix="chess-assistant-restore-", dir=self.path.parent) as staging_dir:
             staging_path = Path(staging_dir) / "validated.sqlite3"
             try:
                 incoming = sqlite3.connect(source_uri, uri=True, timeout=15)

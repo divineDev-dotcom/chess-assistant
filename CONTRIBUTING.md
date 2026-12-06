@@ -18,6 +18,7 @@ Do not commit API keys, Lichess tokens, game data, voice model binaries, or loca
 - Keep engine, networking, import, and AI work off the wx UI thread.
 - Add focused coverage for changed behavior; CI runs the source suite and portable build.
 - Use semantic versions in `pyproject.toml` and release tags, for example `v0.3.0`.
+- Add user-visible changes to `CHANGELOG.md` under **Unreleased**.
 
 ## Releases
 
@@ -25,3 +26,7 @@ Do not commit API keys, Lichess tokens, game data, voice model binaries, or loca
 2. Confirm CI passes and the Windows x64 portable build succeeds.
 3. Publish a GitHub Release with a matching `vMAJOR.MINOR.PATCH` tag.
 4. The release workflow attaches `ChessAssistant-<version>-windows-x64.zip`.
+
+## Repository naming and data compatibility
+
+The public project name is **Chess Assistant** and the Python distribution name is `chess-assistant`. User-visible names, package metadata, and release files should use this spelling consistently. Existing `%APPDATA%/NVDAChessAssistant` data and credentials are retained for compatibility; new profiles use `%APPDATA%/ChessAssistant`.

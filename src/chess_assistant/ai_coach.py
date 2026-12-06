@@ -62,10 +62,10 @@ class AICoach:
             raise ValueError("Timeout must be between 1 and 600 seconds.")
         self._client = OpenAI(api_key=api_key, base_url=base_url or None, timeout=timeout)
         hostname = urlparse(base_url or "").hostname or ""
-        self._uses_nvidia_token_field = hostname == "nvidia.com" or hostname.endswith(".nvidia.com")
+        self._uses_max_tokens_field = hostname == "nvidia.com" or hostname.endswith(".nvidia.com")
         self.model = model
-        self._disable_nvidia_thinking = (
-            self._uses_nvidia_token_field and "nemotron-3.5-super-vl" in model.casefold()
+        self._disable_reasoning_mode = (
+            self._uses_max_tokens_field and "nemotron-3.5-super-vl" in model.casefold()
         )
         self.temperature = temperature
         self.max_output_tokens = max_output_tokens
@@ -116,10 +116,10 @@ class AICoach:
             "model": self.model,
             "messages": messages,
         }
-        # NVIDIA's documented OpenAI-compatible Chat Completions endpoint uses
-        # max_tokens; the OpenAI endpoint uses max_completion_tokens.
-        request["max_tokens" if self._uses_nvidia_token_field else "max_completion_tokens"] = self.max_output_tokens
-        if self._disable_nvidia_thinking:
+        # OpenAI-compatible providers vary in the token-limit field and optional
+        # reasoning controls they accept. Keep these adaptations internal.
+        request["max_tokens" if self._uses_max_tokens_field else "max_completion_tokens"] = self.max_output_tokens
+        if self._disable_reasoning_mode:
             # This model streams private reasoning separately from its answer.
             # The app intentionally displays only answer text; disabling its
             # thinking channel avoids a short token budget being consumed before

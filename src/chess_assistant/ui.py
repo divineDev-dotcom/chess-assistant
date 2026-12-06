@@ -7003,13 +7003,9 @@ class AICoachSettingsDialog(AccessibleDialog):
         preset_row.Add(wx.StaticText(panel, label="AI response style"), 1, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 10)
         preset_row.Add(self.prompt_preset, 2)
         root.Add(preset_row, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 12)
-        self.nvidia_preset = wx.Button(panel, label="Use NVIDIA hosted API endpoint")
-        self.nvidia_preset.SetName("Use NVIDIA hosted API endpoint https://integrate.api.nvidia.com/v1")
-        self.nvidia_preset.Bind(wx.EVT_BUTTON, self._use_nvidia_endpoint)
-        root.Add(self.nvidia_preset, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 12)
         root.Add(wx.StaticText(panel, label=(
-            "Enter an NVIDIA model ID from its API catalog. The API key is stored in Windows Credential Manager; "
-            "the NVIDIA-compatible request uses max_tokens."
+            "Enter the base URL of an OpenAI-compatible Chat Completions API and the model name published by your provider. "
+            "Leave the URL blank to use the SDK default. The API key is stored in Windows Credential Manager."
         )), 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 12)
         self.streaming = wx.CheckBox(panel, label="Use streamed API responses")
         self.streaming.SetName("Use streamed API responses")
@@ -7026,9 +7022,6 @@ class AICoachSettingsDialog(AccessibleDialog):
         buttons.Realize()
         root.Add(buttons, 0, wx.ALIGN_RIGHT | wx.ALL, 12)
         panel.SetSizer(root)
-
-    def _use_nvidia_endpoint(self, _event):
-        self.endpoint.SetValue("https://integrate.api.nvidia.com/v1")
 
     def save(self):
         model = self.model.GetValue().strip()

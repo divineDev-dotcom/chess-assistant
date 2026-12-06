@@ -5,10 +5,10 @@ Chess Assistant is a standalone Windows desktop application. `application` creat
 ## Components
 
 - `chess_data`, `variations`, `openings`, and `time_management`: legal chess parsing, SAN/FEN, PGN variations, opening lookup, and clock summaries.
-- `database`: SQLite schema, migrations, game/move/position persistence, analysis, settings, history, and backups. Data remains under `%APPDATA%/NVDAChessAssistant` for migration continuity.
+- `database`: SQLite schema, migrations, game/move/position persistence, analysis, settings, history, and backups. New profiles use `%APPDATA%/ChessAssistant`; existing `%APPDATA%/NVDAChessAssistant` profile data is preferred when detected, preserving older game libraries and settings.
 - `engine`: Stockfish UCI child process, candidate lines, score orientation, cancellation, and live analysis. Frozen builds locate the engine inside the application directory and suppress its console window.
 - `lichess`: direct official API game, study, broadcast, account-history, and live-feed clients. URL validation and legal PGN parsing precede persistence.
-- `ai_coach`: OpenAI-compatible Chat Completions client, including NVIDIA endpoints, prompt presets, and verified chess context. `credentials` stores secrets in Windows Credential Manager.
+- `ai_coach`: OpenAI-compatible Chat Completions client, prompt presets, and verified chess context. `credentials` stores secrets in Windows Credential Manager and can read credentials saved under the previous profile service name.
 - `accessibility`: sends chess and interface announcements directly to the NVDA Controller Client when NVDA is running. AI move commentary is routed to the bundled Piper HFC Female English (United States) voice on its own asynchronous speech queue. Standard wx controls expose accessibility roles and names through Windows APIs.
 - `voice_moves`: offline Vosk microphone recognition, restricted to legal moves from the current local board position.
 - `sound`: bundled and attributed chess/UI sound effects.

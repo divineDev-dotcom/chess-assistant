@@ -78,7 +78,7 @@ class _WindowsCredentialBackend:
             Flags=0,
             Type=self.CRED_TYPE_GENERIC,
             TargetName=target,
-            Comment="NVDA Chess Assistant credential",
+            Comment="Chess Assistant credential",
             CredentialBlobSize=len(raw),
             CredentialBlob=ctypes.cast(blob, ctypes.POINTER(wintypes.BYTE)),
             Persist=self.CRED_PERSIST_LOCAL_MACHINE,
@@ -101,8 +101,11 @@ class _WindowsCredentialBackend:
 class CredentialStore:
     """Store secret values outside settings and the SQLite database."""
 
-    def __init__(self, service: str = "NVDAChessAssistant"):
+    def __init__(self, service: str = "ChessAssistant", legacy_service: str | None = None):
         self.service = service
+        self.legacy_service = legacy_service
+        if self.legacy_service is None and service == "ChessAssistant":
+            self.legacy_service = "NVDAChessAssistant"
         if os.name == "nt":
             self._backend = _WindowsCredentialBackend()
         else:
@@ -114,8 +117,10 @@ class CredentialStore:
 
     def get(self, name: str) -> str | None:
         if os.name == "nt":
-            return self._backend.get(self.service, name)
-        return self._backend.get_password(self.service, name)
+            value = self._backend.get(self.service, name)
+            return value if value is not None or not self.legacy_service else self._backend.get(self.legacy_service, name)
+        value = self._backend.get_password(self.service, name)
+        return value if value is not None or not self.legacy_service else self._backend.get_password(self.legacy_service, name)
 
     def set(self, name: str, secret: str) -> None:
         if os.name == "nt":
@@ -126,8 +131,13 @@ class CredentialStore:
     def delete(self, name: str) -> None:
         if os.name == "nt":
             self._backend.delete(self.service, name)
+            if self.legacy_service:
+                self._backend.delete(self.legacy_service, name)
             return
-        try:
-            self._backend.delete_password(self.service, name)
-        except self._backend.errors.PasswordDeleteError:
-            pass
+        for service in (self.service, self.legacy_service):
+            if not service:
+                continue
+            try:
+                self._backend.delete_password(service, name)
+            except self._backend.errors.PasswordDeleteError:
+                pass

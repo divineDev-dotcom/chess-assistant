@@ -130,6 +130,46 @@ def _stage_voice_models(destination: Path) -> None:
     shutil.copy2(vosk_license, destination / "VOSK_COPYING.txt")
 
 
+def _stage_documentation(app_dir: Path) -> None:
+    """Include user-facing setup, help, and bundled-asset notices with the ZIP."""
+    documentation = app_dir / "Documentation"
+    documentation.mkdir(parents=True, exist_ok=True)
+    files = {
+        ROOT / "README.md": documentation / "README.md",
+        ROOT / "CHANGELOG.md": documentation / "CHANGELOG.md",
+        ROOT / "LICENSE": documentation / "LICENSE.txt",
+        ROOT / "CONTRIBUTING.md": documentation / "CONTRIBUTING.md",
+        ROOT / "SECURITY.md": documentation / "SECURITY.md",
+        ROOT / "docs" / "installation.md": documentation / "Installation.md",
+        ROOT / "docs" / "user_manual.md": documentation / "User_Manual.md",
+        ROOT / "docs" / "keyboard_shortcuts.md": documentation / "Keyboard_Shortcuts.md",
+        ROOT / "docs" / "troubleshooting.md": documentation / "Troubleshooting.md",
+        ROOT / "docs" / "architecture.md": documentation / "Architecture.md",
+        ROOT / "docs" / "roadmap.md": documentation / "Project_Status.md",
+        app_dir / "_internal" / "Stockfish" / "STOCKFISH_COPYING.txt": documentation / "STOCKFISH_COPYING.txt",
+        app_dir / "_internal" / "Stockfish" / "STOCKFISH_AUTHORS.txt": documentation / "STOCKFISH_AUTHORS.txt",
+        app_dir / "_internal" / "Accessibility" / "NVDA_CONTROLLER_CLIENT_LICENSE.txt": documentation / "NVDA_CONTROLLER_CLIENT_LICENSE.txt",
+        app_dir / "_internal" / "VoiceModels" / "VOSK_COPYING.txt": documentation / "VOSK_COPYING.txt",
+        app_dir / "_internal" / "VoiceModels" / "PIPER_HFC_FEMALE_MODEL_CARD.txt": documentation / "PIPER_HFC_FEMALE_MODEL_CARD.txt",
+    }
+    attribution = app_dir / "_internal" / "VoiceModels" / "PIPER_HFC_FEMALE_ATTRIBUTION.txt"
+    files[attribution] = documentation / "PIPER_HFC_FEMALE_ATTRIBUTION.txt"
+    missing = [str(source) for source in files if not source.is_file()]
+    if missing:
+        raise SystemExit("Required release documentation or attribution is missing: " + ", ".join(missing))
+    for source, destination in files.items():
+        shutil.copy2(source, destination)
+
+
+def _write_release_archive(app_dir: Path, archive: Path) -> None:
+    archive.parent.mkdir(parents=True, exist_ok=True)
+    archive.unlink(missing_ok=True)
+    with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as package:
+        for path in sorted(app_dir.rglob("*")):
+            if path.is_file():
+                package.write(path, (Path("ChessAssistant") / path.relative_to(app_dir)).as_posix())
+
+
 def main() -> None:
     if sys.platform != "win32":
         raise SystemExit("Build the portable desktop package on Windows; wxPython binaries are platform-specific.")
@@ -169,12 +209,9 @@ def main() -> None:
         subprocess.run(command, cwd=ROOT, check=True)
     if not (app_dir / "ChessAssistant.exe").is_file():
         raise SystemExit("PyInstaller completed without creating ChessAssistant.exe.")
+    _stage_documentation(app_dir)
     archive = output_dir / f"ChessAssistant-{version}-windows-x64.zip"
-    archive.unlink(missing_ok=True)
-    with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as package:
-        for path in sorted(app_dir.rglob("*")):
-            if path.is_file():
-                package.write(path, (Path("ChessAssistant") / path.relative_to(app_dir)).as_posix())
+    _write_release_archive(app_dir, archive)
     print(archive)
 
 

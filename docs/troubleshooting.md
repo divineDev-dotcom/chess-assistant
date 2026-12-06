@@ -29,7 +29,7 @@
 
 ## AI coaching fails
 
-- Check that an API key, model ID, and OpenAI-compatible endpoint are configured. NVIDIA hosted endpoints are supported.
+- Check that an API key, model ID, and OpenAI-compatible Chat Completions base URL are configured. Leave the URL blank only when your provider uses the SDK default.
 - On Windows the key is stored in Credential Manager; re-enter it if that credential was removed.
 - Model capabilities and request parameters vary by provider. Use the provider's documented model ID and endpoint.
 - Live commentary is disabled by default. Enable **File → AI commentary for every live move**; each local or monitored move request sends its FEN and PGN history to the selected provider.

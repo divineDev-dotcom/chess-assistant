@@ -6,7 +6,7 @@
 - Bundled Stockfish subprocess, local play, analysis, candidate lines, and game review.
 - Direct Lichess game, study, broadcast, history, and live feed integration.
 - SQLite game library, large PGN imports, filters, backups, openings, and historical summaries.
-- OpenAI-compatible coaching with NVIDIA endpoint support.
+- Configurable OpenAI-compatible Chat Completions coaching.
 - Portable Windows ZIP built in CI and attached to published releases.
 
 ## Migration decisions

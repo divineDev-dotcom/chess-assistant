@@ -214,7 +214,7 @@ def test_ai_settings_save_endpoint_and_vault_key_without_revealing_saved_key(tmp
 
     monkeypatch.setattr(ui_module, "CredentialStore", FakeCredentialStore)
     settings = AICoachSettingsDialog(frame, database)
-    settings._use_nvidia_endpoint(None)
+    settings.endpoint.SetValue("https://api.example.test/v1")
     settings.model.SetValue("organization/model-name")
     settings.api_key.SetValue("temporary-test-key")
     settings.max_tokens.SetValue("900")
@@ -222,7 +222,7 @@ def test_ai_settings_save_endpoint_and_vault_key_without_revealing_saved_key(tmp
     settings.instructions.SetValue("Use short, grounded explanations.")
     settings.save()
 
-    assert database.get_setting("ai.endpoint") == "https://integrate.api.nvidia.com/v1"
+    assert database.get_setting("ai.endpoint") == "https://api.example.test/v1"
     assert database.get_setting("ai.model") == "organization/model-name"
     assert database.get_setting("ai.max_output_tokens") == "900"
     assert database.get_setting("ai.streaming") == "true"
@@ -457,11 +457,9 @@ def test_accessible_frames_and_dialogs_construct_without_showing(tmp_path, monke
     assert settings.api_key.GetName() == "API key (stored securely)"
     assert settings.api_key.GetWindowStyleFlag() & wx.TE_PASSWORD
     assert settings.instructions.GetName() == "Coaching instructions"
-    assert settings.nvidia_preset.GetName().startswith("Use NVIDIA hosted API endpoint")
     assert settings.streaming.GetLabel() == "Use streamed API responses"
     assert settings.remove_key.GetLabel() == "Remove the saved API key"
-    settings._use_nvidia_endpoint(None)
-    assert settings.endpoint.GetValue() == "https://integrate.api.nvidia.com/v1"
+    assert settings.endpoint.GetValue() == ""
     response = CoachAnswerDialog(frame, "AI generated sample response.")
     history = TextDisplayDialog(frame, "History", "No saved games.")
     database.save_repertoire_line("King's Pawn", "white", ["e4"], source_game_id=game_id)

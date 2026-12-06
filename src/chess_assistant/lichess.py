@@ -569,7 +569,9 @@ class LichessClient:
         self._opener = build_opener(_NoRedirect())
         self._stream_guard = threading.RLock()
         self._stream_response = None
-        self._headers = {"User-Agent": "Chess-Assistant/0.2.0 (read-only game import)"}
+        from . import __version__
+
+        self._headers = {"User-Agent": f"Chess-Assistant/{__version__} (read-only game import)"}
         if token:
             self._headers["Authorization"] = f"Bearer {token}"
 

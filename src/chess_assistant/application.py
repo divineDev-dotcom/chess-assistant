@@ -7,9 +7,30 @@ import os
 from pathlib import Path
 
 
+APP_DATA_DIRECTORY = "ChessAssistant"
+LEGACY_DATA_DIRECTORY = "NVDAChessAssistant"
+
+
+def application_data_directory() -> Path:
+    """Use migrated NVDA-era data when present; otherwise use the app's new profile."""
+    base = Path(os.environ.get("APPDATA", Path.home())).expanduser()
+    legacy = base / LEGACY_DATA_DIRECTORY
+    if _has_existing_profile_data(legacy):
+        return legacy
+    return base / APP_DATA_DIRECTORY
+
+
+def _has_existing_profile_data(directory: Path) -> bool:
+    """Recognize known profile files without creating or modifying either location."""
+    if not directory.is_dir():
+        return False
+    if (directory / "application.json").is_file() or (directory / "games.sqlite3").is_file():
+        return True
+    return any(path.is_file() for pattern in ("*.sqlite3", "*.sqlite", "*.db") for path in directory.glob(pattern))
+
+
 def default_database_path() -> Path:
-    # Keep the established profile folder to migrate the user's games and settings in place.
-    root = Path(os.environ.get("APPDATA", Path.home())) / "NVDAChessAssistant"
+    root = application_data_directory()
     override = os.environ.get("CHESS_ASSISTANT_DB_PATH", os.environ.get("NVDA_CHESS_DB_PATH", "")).strip()
     if override:
         return Path(override).expanduser().resolve()
@@ -25,7 +46,7 @@ def default_database_path() -> Path:
 
 def save_database_path(path: str | Path) -> Path:
     """Persist the local SQLite path in non-secret per-user app configuration."""
-    root = Path(os.environ.get("APPDATA", Path.home())) / "NVDAChessAssistant"
+    root = application_data_directory()
     config_path = root / "application.json"
     target = Path(path).expanduser().resolve()
     root.mkdir(parents=True, exist_ok=True)
