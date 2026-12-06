@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "chess-assistant"
-version = "0.4.4"
+version = "0.4.5"
 description = "Standalone keyboard-first accessible chess play, analysis, recording, and Lichess tools for Windows"
 license = "GPL-3.0-or-later"
 requires-python = ">=3.11"
@@ -19,6 +19,12 @@ classifiers = [
     "Topic :: Games/Entertainment :: Board Games",
 ]
 dependencies = ["python-chess>=1.999,<2"]
+
+[project.urls]
+Homepage = "https://github.com/divineDev-dotcom/chess-assistant"
+Repository = "https://github.com/divineDev-dotcom/chess-assistant"
+Issues = "https://github.com/divineDev-dotcom/chess-assistant/issues"
+Releases = "https://github.com/divineDev-dotcom/chess-assistant/releases"
 
 [project.optional-dependencies]
 desktop = ["wxPython>=4.2.5"]

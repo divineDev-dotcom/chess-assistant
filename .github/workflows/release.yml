@@ -1,8 +1,9 @@
-name: Publish standalone Windows app
+name: Build and publish standalone Windows release
 
 on:
-  release:
-    types: [published]
+  push:
+    tags:
+      - "v*"
 
 permissions:
   contents: write
@@ -12,8 +13,6 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.release.tag_name }}
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
@@ -23,7 +22,10 @@ jobs:
           key: voice-models-piper-hfc-female-medium-v1-vosk-small-en-us-0.15
       - run: python -m pip install -e ".[standalone]"
       - run: python tools/build_standalone.py
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@v3
         with:
+          tag_name: ${{ github.ref_name }}
+          name: Chess Assistant ${{ github.ref_name }}
+          generate_release_notes: true
           files: dist/ChessAssistant-*-windows-x64.zip
           fail_on_unmatched_files: true

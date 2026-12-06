@@ -2,24 +2,29 @@
 
 Notable changes to Chess Assistant are recorded here.
 
+## 0.4.5
+
+- Expose every form field's accessible name, role, and value directly through Windows MSAA/UI Automation, and use nearby labels as field descriptions.
+- Keep general board shortcuts available in Teach Me and training while withholding Stockfish-only actions; add Alt+piece and Alt+file board navigation.
+- Hide or reject saved training exercises with invalid positions or illegal solution lines.
+- Fix lesson activation on Enter and handle wxPython's string-valued tree item data without crashing.
+- Explain invalid Lichess broadcast round and game ID lengths instead of showing a generic URL error.
+- Add the canonical GitHub repository, issue, and release URLs to project metadata and documentation; publish Windows releases from version-tag pushes.
+
 ## 0.4.4
 
 - Expand the chess course to 31 lessons with opening main lines, middlegame planning and calculation, additional tactics, and specialized rook, bishop, knight, and mixed-piece endgames.
 - Keep course progression within each subject so completed foundational lessons remain saved and new lecture sections can be started independently.
 - Require wxPython in the packaging environment and explicitly collect the wx runtime so a successful release build cannot omit the desktop interface.
+- Use `%APPDATA%\ChessAssistant` for new profiles while retaining existing `%APPDATA%\NVDAChessAssistant` data and credentials in place.
+- Standardize AI configuration on an OpenAI-compatible Chat Completions API and keep the package version aligned with the Lichess User-Agent.
+- Refresh the README and repository guidance with the production project name and accessibility information.
 
 ## 0.4.3
 
 - Add a dashboard chess-teaching workspace with 19 sequenced lessons and accessible move challenges.
 - Save answer counts and completions in SQLite; completing a lesson unlocks the next topic.
 - Add retry, progress feedback, move/error/completion sounds, and course completion on the dashboard.
-
-## Unreleased
-
-- Set `%APPDATA%\ChessAssistant` as the default data directory. Existing `%APPDATA%\NVDAChessAssistant` profiles and stored credentials continue to work without moving user data.
-- Describe AI configuration consistently as an OpenAI-compatible Chat Completions API.
-- Refresh the project README, add a branded banner and security policy, and improve repository metadata and Git hygiene.
-- Keep the application version and Lichess User-Agent aligned with the package version.
 
 ## 0.4.2
 

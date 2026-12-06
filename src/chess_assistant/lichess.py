@@ -25,6 +25,7 @@ class LichessError(RuntimeError):
 # Lichess URLs can contain 8-character public IDs or 12-character private
 # links. API game endpoints use the public 8-character prefix.
 _GAME_ID = re.compile(r"^[A-Za-z0-9]{8}(?:[A-Za-z0-9]{4})?$")
+_BROADCAST_ID = re.compile(r"^[A-Za-z0-9]{8}$")
 _STUDY_PATH = re.compile(r"^/study/([A-Za-z0-9]{8})(?:/([A-Za-z0-9]{8}))?/?$")
 _PGN_RESULT = re.compile(r"(?:1-0|0-1|1/2-1/2|\*)\s*$")
 _REQUEST_LOCK = Lock()
@@ -82,8 +83,16 @@ def broadcast_reference_from_url(url: str) -> tuple[str, str | None]:
         raise LichessError("Paste a Lichess broadcast round URL or a game URL ending in its round and game IDs.")
     round_id = parts[3]
     game_id = parts[4] if len(parts) == 5 else None
-    if not _GAME_ID.fullmatch(round_id) or (game_id is not None and not _GAME_ID.fullmatch(game_id)):
-        raise LichessError("The broadcast URL does not contain valid round and game IDs.")
+    if not _BROADCAST_ID.fullmatch(round_id):
+        raise LichessError(
+            f"Invalid Lichess broadcast round ID {round_id!r}: it must be exactly 8 letters or digits. "
+            "Open the broadcast on Lichess and copy its valid round or game link."
+        )
+    if game_id is not None and not _BROADCAST_ID.fullmatch(game_id):
+        raise LichessError(
+            f"Invalid Lichess broadcast game ID {game_id!r}: it must be exactly 8 letters or digits. "
+            "Use the link for a single game, not just its round."
+        )
     return round_id, game_id
 
 

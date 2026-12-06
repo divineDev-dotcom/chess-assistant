@@ -172,8 +172,42 @@ def _markdown_to_plain_text(markdown):
     return text.strip()
 
 
+class _NamedFieldAccessible(wx.Accessible):
+    """Expose a form field's explicit accessible name through MSAA/UIA."""
+
+    def __init__(self, window):
+        super().__init__(window)
+        self.window = window
+
+    def GetName(self, child_id):
+        return wx.ACC_OK, self.window.GetName() or "Input field"
+
+    def GetDescription(self, child_id):
+        return wx.ACC_OK, self.window.GetHelpText() or ""
+
+    def GetRole(self, child_id):
+        if isinstance(self.window, wx.Choice):
+            role = wx.ROLE_SYSTEM_COMBOBOX
+        elif isinstance(self.window, wx.SpinCtrl):
+            role = wx.ROLE_SYSTEM_SPINBUTTON
+        else:
+            role = wx.ROLE_SYSTEM_TEXT
+        return wx.ACC_OK, role
+
+    def GetValue(self, child_id):
+        getter = getattr(self.window, "GetValue", None)
+        if callable(getter):
+            return wx.ACC_OK, str(getter())
+        if isinstance(self.window, wx.Choice):
+            return wx.ACC_OK, self.window.GetStringSelection()
+        return wx.ACC_NOT_SUPPORTED, ""
+
+    def GetDefaultAction(self, child_id):
+        return wx.ACC_OK, "Edit" if isinstance(self.window, wx.TextCtrl) else "Select"
+
+
 def _ensure_accessible_names(window):
-    """Give controls explicit names, using the adjacent form label when needed."""
+    """Expose stable MSAA/UIA names and descriptions for every form field."""
     pending = [window]
     while pending:
         parent = pending.pop()
@@ -188,13 +222,26 @@ def _ensure_accessible_names(window):
                     label = child.GetLabel().replace("&", "").strip() or "Action"
                     child.SetName(label)
             elif isinstance(child, (wx.TextCtrl, wx.Choice, wx.CheckBox, wx.RadioBox, wx.SpinCtrl)):
+                adjacent_label = (
+                    previous_label if len(previous_label) <= 100
+                    and "\n" not in previous_label
+                    and not previous_label.endswith((".", "?", "!")) else ""
+                )
                 if not child.GetName() or child.GetName().lower() in {
                     "text", "textctrl", "choice", "checkbox", "radiobox", "spinctrl"
                 }:
                     label = child.GetLabel().replace("&", "").strip() if isinstance(child, wx.CheckBox) else ""
                     if isinstance(child, wx.TextCtrl):
                         label = label or child.GetHint().strip()
-                    child.SetName(label or previous_label or f"{window.GetTitle()} control")
+                    child.SetName(label or adjacent_label or f"{window.GetTitle()} control")
+                if isinstance(child, (wx.TextCtrl, wx.Choice, wx.SpinCtrl)):
+                    if adjacent_label and not child.GetHelpText():
+                        child.SetHelpText(adjacent_label)
+                    if not getattr(child, "_chess_named_accessible", None):
+                        accessible = _NamedFieldAccessible(child)
+                        child.SetAccessible(accessible)
+                        child._chess_named_accessible = accessible
+                previous_label = ""
 
 
 def _bind_key_releases(window):
@@ -358,6 +405,8 @@ def _event_shortcut(event) -> str:
             key = f"f{key_code - wx.WXK_F1 + 1}"
         elif 0 <= key_code < 128 and chr(key_code).isalpha():
             key = chr(key_code).lower()
+        elif ord("0") <= key_code <= ord("9"):
+            key = chr(key_code)
         else:
             return ""
     modifiers = []
@@ -368,6 +417,63 @@ def _event_shortcut(event) -> str:
     if event.ShiftDown():
         modifiers.append("shift")
     return "+".join(modifiers + [key])
+
+
+def _practice_board_shortcut(dialog, event) -> bool:
+    """Handle non-engine board commands in lessons and saved-puzzle practice."""
+    shortcut = _event_shortcut(event)
+    actions = ("legal", "position", "opening", "status", "coach", "flip", "last_move")
+    for action in actions:
+        binding = dialog.database.get_setting(
+            f"keyboard.board.{action}", BOARD_SHORTCUT_DEFAULTS[action]
+        )
+        try:
+            binding = _normalize_shortcut(binding)
+        except (TypeError, ValueError):
+            binding = BOARD_SHORTCUT_DEFAULTS[action]
+        if shortcut != binding:
+            continue
+
+        board = dialog.position
+        if action == "flip":
+            dialog.board.flip()
+            dialog._announce("Board orientation flipped." if dialog.board._flipped else "Board orientation reset.")
+        elif action == "position":
+            style = dialog.database.get_setting("chess.position_announcement_style", "full")
+            dialog._announce(describe_position(board, style=style))
+        elif action == "legal":
+            moves = list(board.legal_moves)
+            san = [board.san(move) for move in moves]
+            dialog._announce("Legal moves: " + (", ".join(san) if san else "none; this position is terminal."))
+        elif action == "opening":
+            match = recognize_position(board.fen())
+            dialog._announce(
+                f"Opening: {match.name}, ECO {match.eco}." if match
+                else "No opening match is available for this position."
+            )
+        elif action == "status":
+            side = "White" if board.turn == chess.WHITE else "Black"
+            if hasattr(dialog, "lesson"):
+                detail = (f"Lesson {dialog.lesson['title']}. Move {min(dialog.line_index + 1, len(dialog.solution))} "
+                          f"of {len(dialog.solution)}. " + ("Complete." if dialog.completed else "In progress."))
+            else:
+                detail = "Training exercise. " + ("Complete." if dialog.finished else "In progress.")
+            dialog._announce(f"{detail} {side} to move.")
+        elif action == "last_move":
+            last_move = getattr(dialog, "_last_move_san", None)
+            dialog._announce(f"Last move: {last_move}." if last_move else "Starting position; there is no last move.")
+        elif action == "coach":
+            owner = dialog.GetParent()
+            while owner and not callable(getattr(owner, "_ask_ai_about_live_position", None)):
+                owner = owner.GetParent()
+            if owner:
+                owner._ask_ai_about_live_position(
+                    {"fen": board.fen(), "player_color": board.turn, "status": "training position"}, board
+                )
+            else:
+                dialog._announce("AI coach is not available from this practice board.")
+        return True
+    return False
 
 
 def _spectator_analysis_enabled(database: GameDatabase) -> bool:
@@ -3210,8 +3316,11 @@ class ChessBoardPanel(wx.Panel):
             if self._announce:
                 self._announce("Edge of board.")
             return
+        self._focus_square(chess.square(file_index, rank))
+
+    def _focus_square(self, square):
         previous = self._cursor_square
-        self._cursor_square = chess.square(file_index, rank)
+        self._cursor_square = square
         self.squares[previous].SetBackgroundColour(self._square_background(previous))
         self.squares[previous].Refresh()
         self.squares[self._cursor_square].SetBackgroundColour(self._square_background(self._cursor_square))
@@ -3222,11 +3331,39 @@ class ChessBoardPanel(wx.Panel):
         # so board navigation remains reliable with Windows screen readers.
         self._announce_square(self._cursor_square)
 
+    def _jump_to_piece(self, piece_type):
+        preferred = [square for square in chess.SQUARES
+                     if (piece := self._board.piece_at(square))
+                     and piece.piece_type == piece_type and piece.color == self._board.turn]
+        other = [square for square in chess.SQUARES
+                 if (piece := self._board.piece_at(square))
+                 and piece.piece_type == piece_type and piece.color != self._board.turn]
+        matches = preferred + other
+        if not matches:
+            if self._announce:
+                self._announce(f"No {chess.piece_name(piece_type)} is on the board.")
+            return
+        after_cursor = [square for square in matches if square > self._cursor_square]
+        target = after_cursor[0] if after_cursor else matches[0]
+        self._focus_square(target)
+
     def _on_key_down(self, event):
         key = event.GetKeyCode()
         if key in self._held_keys:
             return
         self._held_keys.add(key)
+        if event.AltDown() and not event.ControlDown() and not event.ShiftDown():
+            if 0 <= key < 128 and chr(key).casefold() in {
+                "k", "q", "r", "b", "n", "p",
+            }:
+                piece_types = {"k": chess.KING, "q": chess.QUEEN, "r": chess.ROOK,
+                               "b": chess.BISHOP, "n": chess.KNIGHT, "p": chess.PAWN}
+                self._jump_to_piece(piece_types[chr(key).casefold()])
+                return
+            if ord("1") <= key <= ord("8"):
+                rank = chess.square_rank(self._cursor_square)
+                self._focus_square(chess.square(key - ord("1"), rank))
+                return
         # Let modified cursor keys reach replay actions such as switching PGN
         # branches before the board consumes the arrow for square navigation.
         if (key in (wx.WXK_LEFT, wx.WXK_RIGHT, wx.WXK_UP, wx.WXK_DOWN)
@@ -7999,7 +8136,7 @@ class ChessLessonsDialog(AccessibleDialog):
         self.tree.SetName("Chess course lessons and completion status")
         self.tree.SetMinSize((320, 520))
         self._lesson_items = {}
-        self._item_lessons = {}
+        self._lessons_by_id = {lesson["id"]: lesson for lesson in LESSONS}
         course_root = self.tree.AddRoot("Chess course")
         roots = {}
         for index, lesson in enumerate(LESSONS):
@@ -8012,11 +8149,11 @@ class ChessLessonsDialog(AccessibleDialog):
             item = self.tree.AppendItem(roots[lesson["unit"]], prefix + lesson["title"])
             self.tree.SetItemData(item, wx.TreeItemData(lesson["id"]))
             self._lesson_items[lesson["id"]] = item
-            self._item_lessons[item.GetID()] = lesson
         self.tree.ExpandAll()
         self.tree.Bind(wx.EVT_TREE_SEL_CHANGED, self._select_lesson)
-        self.tree.Bind(wx.EVT_TREE_ITEM_ACTIVATED, self._start_selected)
+        self.tree.Bind(wx.EVT_TREE_ITEM_ACTIVATED, self._activate_tree_item)
         self.tree.Bind(wx.EVT_KEY_DOWN, self._tree_key_down)
+        self.Bind(wx.EVT_CHAR_HOOK, self._dialog_char_hook)
         body.Add(self.tree, 0, wx.ALL | wx.EXPAND, 8)
         right = wx.BoxSizer(wx.VERTICAL)
         self.progress_label = wx.StaticText(panel, label="")
@@ -8047,12 +8184,34 @@ class ChessLessonsDialog(AccessibleDialog):
         self.tree.SetFocus()
 
     def _selected_lesson(self):
-        item = self.tree.GetSelection()
-        return self._item_lessons.get(item.GetID()) if item and item.IsOk() else None
+        return self._lesson_for_item(self.tree.GetSelection())
+
+    def _lesson_for_item(self, item):
+        if not item or not item.IsOk():
+            return None
+        item_data = self.tree.GetItemData(item)
+        if isinstance(item_data, str):
+            lesson_id = item_data
+        else:
+            lesson_id = item_data.GetData() if item_data else None
+        return self._lessons_by_id.get(lesson_id)
+
+    def _activate_tree_item(self, event):
+        item = event.GetItem() if event and hasattr(event, "GetItem") else self.tree.GetSelection()
+        lesson = self._lesson_for_item(item)
+        if lesson:
+            self._start_selected(None, lesson)
 
     def _tree_key_down(self, event):
         if event.GetKeyCode() in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER):
-            self._start_selected(event)
+            self._activate_tree_item(event)
+            return
+        event.Skip()
+
+    def _dialog_char_hook(self, event):
+        if (wx.Window.FindFocus() is self.tree
+                and event.GetKeyCode() in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER)):
+            self._activate_tree_item(None)
             return
         event.Skip()
 
@@ -8082,8 +8241,8 @@ class ChessLessonsDialog(AccessibleDialog):
             f"\n\n{INDEPENDENT_REVIEW}"
         )
 
-    def _start_selected(self, _event):
-        lesson = self._selected_lesson()
+    def _start_selected(self, _event, lesson=None):
+        lesson = lesson or self._selected_lesson()
         if not lesson:
             return
         index = LESSONS.index(lesson)
@@ -8130,7 +8289,10 @@ class LessonPracticeDialog(AccessibleDialog):
         self.status = wx.TextCtrl(panel, style=wx.TE_MULTILINE | wx.TE_READONLY | wx.TE_WORDWRAP)
         self.status.SetName("Lesson challenge instructions, answer count, and feedback")
         root.Add(self.status, 0, wx.ALL | wx.EXPAND, 8)
-        self.board = ChessBoardPanel(panel, announce=self._announce, square_selected=self._select_square)
+        self.board = ChessBoardPanel(
+            panel, announce=self._announce, square_selected=self._select_square,
+            shortcut_pressed=self._handle_board_shortcut,
+        )
         self.board.SetName("Chess lesson practice board; arrows explore squares, Enter selects source and destination")
         self.board.set_position(self.position.fen())
         root.Add(self.board, 1, wx.ALL | wx.ALIGN_CENTER, 8)
@@ -8146,6 +8308,9 @@ class LessonPracticeDialog(AccessibleDialog):
         frame = self.GetParent()
         if hasattr(frame, "_announce"):
             frame._announce(message)
+
+    def _handle_board_shortcut(self, event):
+        return _practice_board_shortcut(self, event)
 
     def _select_square(self, square, description):
         if self.completed:
@@ -8185,6 +8350,7 @@ class LessonPracticeDialog(AccessibleDialog):
             return
         self.position.push(move)
         self.line_index += 1
+        self._last_move_san = san
         self.board.set_position(self.position.fen(), move)
         _play_ui_sound("Move")
         # The opponent's scripted answer is played automatically. The learner
@@ -8199,6 +8365,7 @@ class LessonPracticeDialog(AccessibleDialog):
                 return
             self.position.push(reply)
             self.line_index += 1
+            self._last_move_san = reply_san
             self.board.set_position(self.position.fen(), reply)
             _play_ui_sound("Move")
         if self.line_index >= len(self.solution):
@@ -8264,8 +8431,22 @@ class TrainingWorkspaceDialog(AccessibleDialog):
 
     def _refresh(self):
         selected_theme=self.theme_filter.GetStringSelection() if hasattr(self,"theme_filter") else "All themes"
-        self.items = [item for item in self.database.get_training_positions()
-                      if selected_theme=="All themes" or item["theme"]==selected_theme]
+        self.items = []
+        self._invalid_exercise_count = 0
+        for item in self.database.get_training_positions():
+            if selected_theme != "All themes" and item["theme"] != selected_theme:
+                continue
+            try:
+                board = chess.Board(item["fen"])
+                if not board.is_valid():
+                    raise ValueError("invalid chess position")
+                for san in item["solution_san"]:
+                    board.push_san(san)
+            except (ValueError, TypeError):
+                self._invalid_exercise_count += 1
+                log.error("Hiding invalid training exercise %r (position or solution is illegal)", item.get("id"))
+                continue
+            self.items.append(item)
         self.list.DeleteAllItems()
         for item in self.items:
             row = self.list.InsertItem(self.list.GetItemCount(), item["prompt"])
@@ -8276,12 +8457,16 @@ class TrainingWorkspaceDialog(AccessibleDialog):
                 self.list.SetItem(row, col, value)
             self.list.SetItemData(row, item["id"])
         if self.items:
-            self.details.SetValue(f"{len(self.items)} exercise(s) in this view. Select one and press Practice selected.")
+            hidden = (f" {self._invalid_exercise_count} invalid saved exercise(s) were hidden."
+                      if self._invalid_exercise_count else "")
+            self.details.SetValue(f"{len(self.items)} exercise(s) in this view.{hidden} Select one and press Practice selected.")
         else:
             self.details.SetValue(
                 "No exercises for this theme yet. The workspace is generating puzzles from saved Stockfish reviews. "
                 "To create source material, open a game, choose Analyze whole game, then return here. "
-                "You can also save a position from a game board with Save training exercise."
+                "You can also save a position from a game board with Save training exercise. "
+                + (f"{self._invalid_exercise_count} invalid saved exercise(s) were hidden."
+                   if self._invalid_exercise_count else "")
             )
 
     def _generate_from_reviews(self,_event):
@@ -8344,7 +8529,13 @@ class TrainingWorkspaceDialog(AccessibleDialog):
         if not item:
             wx.MessageBox("Select an exercise first.", "No exercise selected", wx.OK | wx.ICON_INFORMATION, self)
             return
-        dialog = TrainingExerciseDialog(self, item, self.database)
+        try:
+            dialog = TrainingExerciseDialog(self, item, self.database)
+        except (ValueError, TypeError) as exc:
+            wx.MessageBox(f"This saved exercise has an invalid position or solution: {exc}",
+                          "Invalid training exercise", wx.OK | wx.ICON_ERROR, self)
+            self._refresh()
+            return
         dialog.ShowModal()
         dialog.Destroy()
         self._refresh()
@@ -8367,7 +8558,18 @@ class TrainingExerciseDialog(AccessibleDialog):
         super().__init__(parent, title="Practice chess exercise", size=(650, 650))
         self.item = item
         self.database = database
-        self.position = chess.Board(item["fen"])
+        try:
+            self.position = chess.Board(item["fen"])
+        except (ValueError, TypeError) as exc:
+            raise ValueError("The saved FEN cannot be parsed.") from exc
+        if not self.position.is_valid():
+            raise ValueError("Both kings and a legal position are required.")
+        solution_board = self.position.copy()
+        try:
+            for san in item["solution_san"]:
+                solution_board.push_san(san)
+        except (ValueError, TypeError, KeyError) as exc:
+            raise ValueError("The saved solution contains an illegal move.") from exc
         self.started = time.monotonic()
         self.source_square = None
         self.finished = False
@@ -8376,7 +8578,10 @@ class TrainingExerciseDialog(AccessibleDialog):
         self.prompt_label = wx.StaticText(panel, label=item["prompt"])
         self.prompt_label.SetName("Training prompt")
         root.Add(self.prompt_label, 0, wx.ALL | wx.EXPAND, 10)
-        self.board = ChessBoardPanel(panel, announce=self._announce, square_selected=self._square_selected)
+        self.board = ChessBoardPanel(
+            panel, announce=self._announce, square_selected=self._square_selected,
+            shortcut_pressed=self._handle_board_shortcut,
+        )
         self.board.set_position(item["fen"])
         root.Add(self.board, 1, wx.ALL | wx.ALIGN_CENTER, 10)
         self.status = wx.TextCtrl(panel, style=wx.TE_MULTILINE | wx.TE_READONLY)
@@ -8387,6 +8592,9 @@ class TrainingExerciseDialog(AccessibleDialog):
         root.Add(close, 0, wx.ALIGN_RIGHT | wx.ALL, 8)
         panel.SetSizer(root)
         self.board.squares[self.board._cursor_square].SetFocus()
+
+    def _handle_board_shortcut(self, event):
+        return _practice_board_shortcut(self, event)
 
     def _announce(self, text):
         self.status.SetValue(text)
@@ -8431,6 +8639,7 @@ class TrainingExerciseDialog(AccessibleDialog):
                 line.append(reply)
             except ValueError:
                 break
+        self._last_move_san = line[-1] if line else san
         self.board.set_position(self.position.fen(), move)
         self.finished = True
         self._announce(f"Correct. Solution line: {' '.join(line)}. Exercise completed.")

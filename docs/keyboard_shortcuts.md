@@ -4,6 +4,8 @@
 
 Arrow keys explore squares. Press Enter on a source square, then on a legal destination to move when the board is editable. Live Lichess boards are read-only.
 
+On every chessboard, use **Alt+K/Q/R/B/N/P** to jump to a king, queen, rook, bishop, knight, or pawn. The side to move is searched first; repeated presses cycle through matching pieces. **Alt+1** through **Alt+8** moves focus to files a through h on the current rank. These are navigation keys and do not make a move.
+
 | Shortcut | Action |
 | --- | --- |
 | Shift+A / Shift+D | Previous / next position or move |
@@ -21,6 +23,8 @@ Arrow keys explore squares. Press Enter on a source square, then on a legal dest
 | Shift+C | Toggle AI commentary while reviewing a saved game; responses use the bundled Piper voice |
 
 Use **File → Board keyboard shortcuts** to view and customize board actions. Conflicting assignments are rejected.
+
+In Teach Me lessons and training exercises, general board actions remain available, including legal moves (L), position description (P), opening (O), status (G), AI coach (Q), board flip (R), and last move (Shift+L). Engine actions (A, B, C, E, and Shift+B) are intentionally inactive there; practice positions do not start Stockfish.
 
 ## Windows global shortcuts
 

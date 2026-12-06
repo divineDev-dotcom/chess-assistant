@@ -17,15 +17,17 @@ Do not commit API keys, Lichess tokens, game data, voice model binaries, or loca
 - Update help and shortcut documentation with interface changes.
 - Keep engine, networking, import, and AI work off the wx UI thread.
 - Add focused coverage for changed behavior; CI runs the source suite and portable build.
-- Use semantic versions in `pyproject.toml` and release tags, for example `v0.3.0`.
+- Use semantic versions in `pyproject.toml`, `src/chess_assistant/__init__.py`, and matching release tags, for example `v0.4.5`.
 - Add user-visible changes to `CHANGELOG.md` under **Unreleased**.
 
 ## Releases
 
-1. Update the semantic project version in `pyproject.toml`.
+1. Update the semantic project version in `pyproject.toml` and `src/chess_assistant/__init__.py`; add release notes to `CHANGELOG.md`.
 2. Confirm CI passes and the Windows x64 portable build succeeds.
-3. Publish a GitHub Release with a matching `vMAJOR.MINOR.PATCH` tag.
-4. The release workflow attaches `ChessAssistant-<version>-windows-x64.zip`.
+3. Push a matching `vMAJOR.MINOR.PATCH` tag. The release workflow builds the Windows app and creates the GitHub Release automatically.
+4. Confirm the release includes `ChessAssistant-<version>-windows-x64.zip`.
+
+The canonical repository is [divineDev-dotcom/chess-assistant](https://github.com/divineDev-dotcom/chess-assistant). Open bugs in [Issues](https://github.com/divineDev-dotcom/chess-assistant/issues) and download releases from [Releases](https://github.com/divineDev-dotcom/chess-assistant/releases).
 
 ## Repository naming and data compatibility
 

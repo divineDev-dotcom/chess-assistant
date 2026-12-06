@@ -4,6 +4,7 @@
 
 <p align="center">
   <a href="LICENSE"><img alt="License: GPL-3.0-or-later" src="https://img.shields.io/badge/license-GPL--3.0--or--later-4969a8"></a>
+  <a href="https://github.com/divineDev-dotcom/chess-assistant/actions/workflows/ci.yml"><img alt="CI and Windows build" src="https://github.com/divineDev-dotcom/chess-assistant/actions/workflows/ci.yml/badge.svg?branch=master"></a>
   <img alt="Windows 10 and 11, 64-bit" src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011%20x64-4969a8">
   <img alt="Python 3.11 or newer" src="https://img.shields.io/badge/Python-3.11%2B-4969a8">
 </p>
@@ -14,7 +15,7 @@ Chess Assistant is designed for blind and low-vision players. Chess squares and 
 
 ## Get the app
 
-Download the latest `ChessAssistant-<version>-windows-x64.zip` release, extract the **entire** folder, and run `ChessAssistant.exe`. Keep the `_internal` directory beside the executable. The extracted app includes a `Documentation` folder with installation instructions, the keyboard guide, the user manual, and third-party asset notices. No separate Python or Stockfish installation is required for the portable build.
+Download the latest [Windows x64 release](https://github.com/divineDev-dotcom/chess-assistant/releases/latest) (`ChessAssistant-<version>-windows-x64.zip`), extract the **entire** folder, and run `ChessAssistant.exe`. Keep the `_internal` directory beside the executable. The extracted app includes a `Documentation` folder with installation instructions, the keyboard guide, the user manual, and third-party asset notices. No separate Python or Stockfish installation is required for the portable build.
 
 The application targets 64-bit Windows 10 and 11. It is not currently packaged for macOS or Linux.
 
@@ -80,7 +81,7 @@ Build the portable ZIP on Windows with:
 python tools/build_standalone.py
 ```
 
-CI runs the source checks and creates a Windows build artifact. Publishing a GitHub Release with a tag matching the version in `pyproject.toml` starts the release workflow and attaches the portable ZIP. See [Contributing](CONTRIBUTING.md) before opening a pull request.
+CI runs the source checks and creates a Windows build artifact. Push a version tag matching `pyproject.toml` (for example, `v0.4.5`) to build the portable ZIP and create a GitHub Release automatically. See [Contributing](CONTRIBUTING.md) before opening a pull request.
 
 ## Project documentation
 

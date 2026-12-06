@@ -1,6 +1,6 @@
 # User manual
 
-Chess Assistant is a standalone Windows desktop app for keyboard-first chess play and analysis. Standard wxPython controls expose names and roles through Windows accessibility APIs. When NVDA is running, spoken announcements go directly to NVDA and use its configured voice. New installs keep game data under `%APPDATA%\ChessAssistant`; if the older `%APPDATA%\NVDAChessAssistant` profile has data, the app continues using that profile.
+Chess Assistant is a standalone Windows desktop app for keyboard-first chess play and analysis. Text fields, selectors, and numeric controls expose explicit names, roles, and field descriptions through Windows MSAA/UI Automation. Form labels are used as field descriptions, and read-only analysis and report fields have descriptive names. When NVDA is running, spoken announcements go directly to NVDA and use its configured voice. New installs keep game data under `%APPDATA%\ChessAssistant`; if the older `%APPDATA%\NVDAChessAssistant` profile has data, the app continues using that profile.
 
 ## Chessboards
 

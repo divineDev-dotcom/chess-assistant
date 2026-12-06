@@ -4,7 +4,7 @@
 
 - Extract the full ZIP before starting `ChessAssistant.exe`; keep the `_internal` folder beside it.
 - For development, use 64-bit Python 3.11, install `.[standalone]`, and run `chess-assistant` from the activated environment to see startup errors.
-- Confirm the release ZIP came from the project's GitHub Releases page if Windows security software blocks it.
+- Confirm the release ZIP came from [Chess Assistant's GitHub Releases](https://github.com/divineDev-dotcom/chess-assistant/releases) if Windows security software blocks it.
 
 ## Board keys or speech do not work
 
