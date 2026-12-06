@@ -41,3 +41,7 @@ Keep speech enabled under **File → Speech and accessibility settings**. Chess 
 - **Dashboard and diagnostics:** connection, engine, AI, database, and app state.
 
 See [keyboard shortcuts](keyboard_shortcuts.md) and [installation](installation.md).
+
+## Professional study workspace
+
+The app also includes opening-line practice, tactical and endgame exercise tracking, tournament round preparation, library tags and collections, duplicate merging, and personal coaching notes/goals. Use **File → Training workspace**, **Tournament preparation and rounds**, **Tag and organize selected games**, **Find and merge duplicate games**, and **Personal coach notes and goals**. Game review depth and classification thresholds are configurable. Detailed operation is in the [professional workflows guide](professional_workflows.md).

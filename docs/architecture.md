@@ -5,7 +5,7 @@ Chess Assistant is a standalone Windows desktop application. `application` creat
 ## Components
 
 - `chess_data`, `variations`, `openings`, and `time_management`: legal chess parsing, SAN/FEN, PGN variations, opening lookup, and clock summaries.
-- `database`: SQLite schema, migrations, game/move/position persistence, analysis, settings, history, and backups. New profiles use `%APPDATA%/ChessAssistant`; existing `%APPDATA%/NVDAChessAssistant` profile data is preferred when detected, preserving older game libraries and settings.
+- `database`: SQLite schema, migrations, game/move/position persistence, analysis, tags, collections, tournament rounds, training attempts, coaching notes/goals, repertoire practice, settings, history, and backups. New profiles use `%APPDATA%/ChessAssistant`; existing `%APPDATA%/NVDAChessAssistant` profile data is preferred when detected, preserving older game libraries and settings.
 - `engine`: Stockfish UCI child process, candidate lines, score orientation, cancellation, and live analysis. Frozen builds locate the engine inside the application directory and suppress its console window.
 - `lichess`: direct official API game, study, broadcast, account-history, and live-feed clients. URL validation and legal PGN parsing precede persistence.
 - `ai_coach`: OpenAI-compatible Chat Completions client, prompt presets, and verified chess context. `credentials` stores secrets in Windows Credential Manager and can read credentials saved under the previous profile service name.

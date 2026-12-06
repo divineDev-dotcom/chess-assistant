@@ -143,6 +143,7 @@ def _stage_documentation(app_dir: Path) -> None:
         ROOT / "SECURITY.md": documentation / "SECURITY.md",
         ROOT / "docs" / "installation.md": documentation / "Installation.md",
         ROOT / "docs" / "user_manual.md": documentation / "User_Manual.md",
+        ROOT / "docs" / "professional_workflows.md": documentation / "Professional_Workflows.md",
         ROOT / "docs" / "keyboard_shortcuts.md": documentation / "Keyboard_Shortcuts.md",
         ROOT / "docs" / "troubleshooting.md": documentation / "Troubleshooting.md",
         ROOT / "docs" / "architecture.md": documentation / "Architecture.md",

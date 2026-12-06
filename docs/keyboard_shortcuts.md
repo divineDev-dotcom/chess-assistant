@@ -56,3 +56,7 @@ While reviewing a saved game, toggle **AI commentary while reviewing** or press 
 - Delete: delete the selected game after confirmation.
 - F5: start a local Stockfish game.
 - Escape: close a board or dialog and return to the previous view.
+- Ctrl+T: open the training workspace.
+- Ctrl+Shift+T: open tournament preparation and round tracking.
+
+In the library, use **Next 200 games** and **Previous 200 games** to page through large databases. In training and opening practice, use the same arrow-key square navigation and Enter on source/destination as the game board.

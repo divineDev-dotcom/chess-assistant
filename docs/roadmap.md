@@ -6,6 +6,11 @@
 - Bundled Stockfish subprocess, local play, analysis, candidate lines, and game review.
 - Direct Lichess game, study, broadcast, history, and live feed integration.
 - SQLite game library, large PGN imports, filters, backups, openings, and historical summaries.
+- Tournament event/round tracking, opponent preparation, game tags/collections, and duplicate review/merge.
+- Searchable White/Black repertoire lines with notes, board-based line rehearsal, and recorded practice progress.
+- Themed tactics/endgame training exercises with saved FEN/solution lines and attempt history.
+- Persistent personal coaching notes/goals and progress comparison across reviewed games.
+- Whole-game reviews with configurable depth/thresholds and opening/middlegame/endgame phase summaries.
 - Configurable OpenAI-compatible Chat Completions coaching.
 - Portable Windows ZIP built in CI and attached to published releases.
 
@@ -19,3 +24,4 @@ The standalone application uses standard Windows-accessible controls and native 
 - Measure launch time, memory, bulk import throughput, and live feed responsiveness in packaged builds.
 - Consider signed installer and update delivery after portable distribution is established.
 - Continue improving database and engine responsiveness without blocking the UI.
+- Validate the new professional study and library workflows with a large real-world PGN collection and screen-reader-only navigation.

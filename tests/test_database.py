@@ -187,7 +187,7 @@ def test_existing_schema_v1_migrates(tmp_path):
     """)
     connection.close()
     db = GameDatabase(path)
-    assert db.connection.execute("PRAGMA user_version").fetchone()[0] == 7
+    assert db.connection.execute("PRAGMA user_version").fetchone()[0] == 8
     columns = {row["name"] for row in db.connection.execute("PRAGMA table_info(games)")}
     assert "initial_fen" in columns
     assert db.connection.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='coaching_sessions'").fetchone()
@@ -205,7 +205,7 @@ def test_schema_v2_migrates_to_coaching_tables(tmp_path):
     """)
     connection.close()
     db = GameDatabase(path)
-    assert db.connection.execute("PRAGMA user_version").fetchone()[0] == 7
+    assert db.connection.execute("PRAGMA user_version").fetchone()[0] == 8
     assert db.connection.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='analysis_candidates'").fetchone()
     assert db.connection.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='move_reviews'").fetchone()
     db.close()
@@ -221,7 +221,7 @@ def test_schema_v3_migrates_to_move_reviews(tmp_path):
     db.connection.execute("PRAGMA user_version=3")
     db.close()
     upgraded = GameDatabase(path)
-    assert upgraded.connection.execute("PRAGMA user_version").fetchone()[0] == 7
+    assert upgraded.connection.execute("PRAGMA user_version").fetchone()[0] == 8
     assert upgraded.connection.execute(
         "SELECT name FROM sqlite_master WHERE type='table' AND name='move_reviews'"
     ).fetchone()
@@ -237,7 +237,7 @@ def test_schema_v4_migrates_to_recording_sessions(tmp_path):
     db.connection.execute("PRAGMA user_version=4")
     db.close()
     upgraded = GameDatabase(path)
-    assert upgraded.connection.execute("PRAGMA user_version").fetchone()[0] == 7
+    assert upgraded.connection.execute("PRAGMA user_version").fetchone()[0] == 8
     assert upgraded.get_open_recordings() == []
     upgraded.close()
 
@@ -249,7 +249,7 @@ def test_schema_v5_migrates_to_repertoire_storage(tmp_path):
     db.connection.execute("PRAGMA user_version=5")
     db.close()
     upgraded = GameDatabase(path)
-    assert upgraded.connection.execute("PRAGMA user_version").fetchone()[0] == 7
+    assert upgraded.connection.execute("PRAGMA user_version").fetchone()[0] == 8
     assert upgraded.connection.execute(
         "SELECT name FROM sqlite_master WHERE type='table' AND name='repertoire_entries'"
     ).fetchone()

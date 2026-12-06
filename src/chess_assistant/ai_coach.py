@@ -86,7 +86,7 @@ class CoachContext:
 class AICoach:
     def __init__(self, api_key: str, model: str, base_url: str | None = None, timeout: float = 30,
                  temperature: float | None = None, max_output_tokens: int = 600, streaming: bool = False,
-                 custom_instructions: str = "", prompt_preset: str = "coach"):
+                 custom_instructions: str = "", prompt_preset: str = "coach", detail_level: str = "standard"):
         try:
             OpenAI = _load_openai_class()
         except ImportError as exc:
@@ -115,6 +115,7 @@ class AICoach:
         self.streaming = streaming
         self.custom_instructions = custom_instructions.strip()
         self.prompt_preset = prompt_preset if prompt_preset in PROMPT_PRESETS else "coach"
+        self.detail_level = detail_level if detail_level in {"concise", "standard", "detailed"} else "standard"
 
     def ask(self, question: str, context: CoachContext, on_chunk=None, *, concise: bool = False,
             game_report: bool = False) -> str:
@@ -141,6 +142,13 @@ class AICoach:
                 "Use plain language; no greetings, headings, lists, long variations, or repeated "
                 "position summaries. If the move is quiet, give one brief observation."
             )
+        elif not game_report:
+            detail_rules = {
+                "concise": "Answer in at most 3 short sentences. Lead with the main idea and avoid optional variations.",
+                "standard": "Use a compact answer with up to 5 focused points. Explain the main plan and one concrete line when useful.",
+                "detailed": "Give a structured analysis with candidate ideas, tactical details, strategic plans, and the opponent's best response. Keep every variation legal and position-matched.",
+            }
+            system_prompt += "\n\nPERSONAL DETAIL PREFERENCE: " + detail_rules[self.detail_level]
         if game_report:
             system_prompt += (
                 "\n\nPOST-GAME REPORT RULES: Write a detailed, evidence-grounded report with these sections: "

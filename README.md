@@ -23,10 +23,13 @@ The application targets 64-bit Windows 10 and 11. It is not currently packaged f
 | Area | Features |
 | --- | --- |
 | **Play and study** | Navigate a real chessboard with arrow keys, hear squares and pieces, make legal moves, explore saved-game variations, and play against bundled Stockfish. |
-| **Analysis** | Review evaluations, best and candidate moves, automatic move classifications, full-game reviews, and detailed post-game reports with PDF export. |
+| **Analysis** | Configure review depth and loss thresholds; compare opening, middlegame, and endgame phases; inspect critical positions, missed chances, and detailed AI + Stockfish reports with PDF export. |
 | **Lichess** | Import games, studies, and broadcasts; browse authorized game history; and monitor supported live feeds. Online boards are read-only: the app does not submit moves. |
-| **Library** | Store games in SQLite, import large PGN files, search and filter games, compare results, back up data, and inspect an opening repertoire inferred from the moves. |
-| **Coaching** | Ask an optional OpenAI-compatible Chat Completions API for position explanations, short live commentary, and game review. Choose a coaching style and set custom instructions. |
+| **Library** | Store games in SQLite, import large PGNs, page through search results, filter by tags/collections/events, find and merge duplicate records, compare results, and export PGNs. |
+| **Opening preparation** | Maintain White and Black repertoires, save preparation notes, review imported opponent tendencies, browse move trees, and rehearse lines on the accessible board. |
+| **Training** | Save tactics, endgames, strategy, defense, and calculation exercises from game positions. Practice legal moves on the board and track attempts and success over time. |
+| **Tournament desk** | Create events, plan rounds and opponents, link imported games, track results/review status, open the linked game review, and prepare from saved opponent games. |
+| **Personal coaching** | Save position-linked notes and measurable improvement goals, compare reviewed-game progress, choose response style and detail, and set custom instructions. |
 | **Speech** | Use NVDA's voice for chess and interface announcements when available, Piper HFC Female English (US) for AI commentary, and offline speech recognition for local push-to-talk moves. |
 
 ## First launch
@@ -50,6 +53,8 @@ The application targets 64-bit Windows 10 and 11. It is not currently packaged f
 | **Escape** | Close the board and return to the previous view |
 
 Use **File → Board keyboard shortcuts** to review or customize board bindings. The [keyboard guide](docs/keyboard_shortcuts.md) covers global shortcuts too.
+
+The professional study workflows are described in [Professional workflows](docs/professional_workflows.md).
 
 ## Your games and privacy
 
@@ -80,6 +85,7 @@ CI runs the source checks and creates a Windows build artifact. Publishing a Git
 
 - [Installation and setup](docs/installation.md)
 - [User manual](docs/user_manual.md)
+- [Professional workflows](docs/professional_workflows.md)
 - [Keyboard shortcuts](docs/keyboard_shortcuts.md)
 - [Troubleshooting](docs/troubleshooting.md)
 - [Architecture](docs/architecture.md)

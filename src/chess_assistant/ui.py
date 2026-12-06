@@ -478,7 +478,8 @@ class ChessFrame(wx.Frame):
         root.Add(controls, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 10)
         self.games = wx.ListCtrl(panel, style=wx.LC_REPORT)
         self.games.SetName("Saved chess games")
-        for index, (label, width) in enumerate((("White", 150), ("Black", 150), ("Date", 100), ("Result", 80), ("Opening", 220))):
+        for index, (label, width) in enumerate((("White", 150), ("Black", 150), ("Date", 100),
+                                                 ("Result", 80), ("Opening", 220), ("Tags", 180))):
             self.games.InsertColumn(index, label, width=width)
         self.games.Bind(wx.EVT_LIST_ITEM_ACTIVATED, self._open_game)
         self.games.Bind(wx.EVT_CHAR_HOOK, self._on_game_library_shortcut)
@@ -536,6 +537,11 @@ class ChessFrame(wx.Frame):
         export_item = file_menu.Append(wx.ID_ANY, "Export selected game(s) as PGN…")
         game_report_item = file_menu.Append(wx.ID_ANY, "Create AI + Stockfish report for selected game…")
         compare_item = file_menu.Append(wx.ID_ANY, "Compare selected games…")
+        organize_item = file_menu.Append(wx.ID_ANY, "Tag and organize selected games…")
+        deduplicate_item = file_menu.Append(wx.ID_ANY, "Find and merge duplicate games…")
+        training_item = file_menu.Append(wx.ID_ANY, "Training workspace…\tCtrl+T")
+        tournament_item = file_menu.Append(wx.ID_ANY, "Tournament preparation and rounds…\tCtrl+Shift+T")
+        journal_item = file_menu.Append(wx.ID_ANY, "Personal coach notes and goals…")
         filter_item = file_menu.Append(wx.ID_ANY, "Filter saved games…")
         clear_filter_item = file_menu.Append(wx.ID_ANY, "Clear game filters")
         delete_item = file_menu.Append(wx.ID_ANY, "Delete selected game…")
@@ -546,6 +552,7 @@ class ChessFrame(wx.Frame):
         history_item = file_menu.Append(wx.ID_ANY, "Historical statistics…")
         opening_item = file_menu.Append(wx.ID_ANY, "Opening explorer…")
         repertoire_item = file_menu.Append(wx.ID_ANY, "My opening repertoire…")
+        saved_repertoire_item = file_menu.Append(wx.ID_ANY, "Saved opening lines and practice…")
         thresholds_item = file_menu.Append(wx.ID_ANY, "Game analysis thresholds…")
         position_style_item = file_menu.Append(wx.ID_ANY, "Position announcement style…")
         move_style_item = file_menu.Append(wx.ID_ANY, "Move announcement style…")
@@ -579,6 +586,11 @@ class ChessFrame(wx.Frame):
         self.Bind(wx.EVT_MENU, self._export_selected, export_item)
         self.Bind(wx.EVT_MENU, self._create_selected_game_report, game_report_item)
         self.Bind(wx.EVT_MENU, self._compare_selected_games, compare_item)
+        self.Bind(wx.EVT_MENU, self._organize_selected_games, organize_item)
+        self.Bind(wx.EVT_MENU, self._find_duplicate_games, deduplicate_item)
+        self.Bind(wx.EVT_MENU, self._show_training_workspace, training_item)
+        self.Bind(wx.EVT_MENU, self._show_tournament_workspace, tournament_item)
+        self.Bind(wx.EVT_MENU, self._show_coach_journal, journal_item)
         self.Bind(wx.EVT_MENU, self._configure_game_filters, filter_item)
         self.Bind(wx.EVT_MENU, self._clear_game_filters, clear_filter_item)
         self.Bind(wx.EVT_MENU, self._delete_selected, delete_item)
@@ -590,6 +602,7 @@ class ChessFrame(wx.Frame):
         self.Bind(wx.EVT_MENU, self._show_historical_stats, history_item)
         self.Bind(wx.EVT_MENU, self._show_opening_explorer, opening_item)
         self.Bind(wx.EVT_MENU, self._show_repertoire, repertoire_item)
+        self.Bind(wx.EVT_MENU, self._show_saved_repertoire, saved_repertoire_item)
         self.Bind(wx.EVT_MENU, self._set_analysis_thresholds, thresholds_item)
         self.Bind(wx.EVT_MENU, self._set_position_announcement_style, position_style_item)
         self.Bind(wx.EVT_MENU, self._set_move_announcement_style, move_style_item)
@@ -942,6 +955,7 @@ class ChessFrame(wx.Frame):
                     streaming=self.database.get_setting("ai.streaming", "false").casefold() == "true",
                     custom_instructions=self.database.get_setting("ai.instructions", "") or "",
                     prompt_preset=prompt_preset,
+                    detail_level=self.database.get_setting("ai.detail_level", "standard") or "standard",
                 )
                 context = CoachContext(
                     fen=payload["fen"], pgn=payload["pgn"],
@@ -1108,7 +1122,7 @@ class ChessFrame(wx.Frame):
             return self._refresh_games()
         for game in games:
             row = self.games.InsertItem(self.games.GetItemCount(), game["white"] or "Unknown")
-            for col, key in enumerate(("black", "date", "result", "opening"), 1):
+            for col, key in enumerate(("black", "date", "result", "opening", "tags"), 1):
                 self.games.SetItem(row, col, game.get(key) or "")
             self.games.SetItemData(row, game["id"])
         self.previous_games_page.Enable(self._game_library_page > 0)
@@ -2192,7 +2206,7 @@ class ChessFrame(wx.Frame):
         return ids
 
     def _configure_game_filters(self, _event):
-        dialog = GameFiltersDialog(self, self._game_filters)
+        dialog = GameFiltersDialog(self, self._game_filters, self.database)
         if dialog.ShowModal() == wx.ID_OK:
             try:
                 filters = dialog.get_filters()
@@ -2239,6 +2253,40 @@ class ChessFrame(wx.Frame):
             wx.MessageBox(str(exc), "Could not compare games", wx.OK | wx.ICON_ERROR, self)
             return
         dialog = TextDisplayDialog(self, "Compare selected games", report)
+        dialog.ShowModal()
+        dialog.Destroy()
+
+    def _organize_selected_games(self, _event):
+        game_ids = self._selected_game_ids()
+        if not game_ids:
+            wx.MessageBox("Select one or more games first.", "No games selected", wx.OK | wx.ICON_INFORMATION, self)
+            return
+        dialog = GameOrganizationDialog(self, self.database, game_ids)
+        dialog.ShowModal()
+        dialog.Destroy()
+        self._refresh_games()
+
+    def _find_duplicate_games(self, _event):
+        dialog = DuplicateGamesDialog(self, self.database)
+        dialog.ShowModal()
+        dialog.Destroy()
+        self._refresh_games()
+
+    def _show_training_workspace(self, _event):
+        dialog = TrainingWorkspaceDialog(self, self.database)
+        dialog.ShowModal()
+        dialog.Destroy()
+
+    def _show_tournament_workspace(self, _event):
+        dialog = TournamentWorkspaceDialog(self, self.database, self._selected_game_id())
+        dialog.ShowModal()
+        dialog.Destroy()
+
+    def _show_coach_journal(self, _event):
+        game_id = self._selected_game_id()
+        game = self.database.get_game(game_id) if game_id is not None else None
+        fen = game.get("final_fen") if game else None
+        dialog = CoachJournalDialog(self, self.database, game_id=game_id, fen=fen)
         dialog.ShowModal()
         dialog.Destroy()
 
@@ -2515,6 +2563,11 @@ class ChessFrame(wx.Frame):
         # saved games; manual study lines remain available from that view.
         self._show_opening_explorer(_event)
 
+    def _show_saved_repertoire(self, _event):
+        dialog = OpeningRepertoireDialog(self, self.database)
+        dialog.ShowModal()
+        dialog.Destroy()
+
     def _set_analysis_thresholds(self, _event):
         dialog = GameAnalysisSettingsDialog(self, self.database)
         if dialog.ShowModal() == wx.ID_OK:
@@ -2631,6 +2684,7 @@ class ChessFrame(wx.Frame):
                 "streaming": self.database.get_setting("ai.streaming", "false").casefold() == "true",
                 "custom_instructions": self.database.get_setting("ai.instructions", "") or "",
                 "prompt_preset": prompt_preset,
+                "detail_level": self.database.get_setting("ai.detail_level", "standard") or "standard",
             }
         except ValueError as exc:
             wx.MessageBox(f"AI settings are invalid: {exc}", "AI coach settings", wx.OK | wx.ICON_ERROR, self)
@@ -3222,6 +3276,14 @@ class GameViewerDialog(AccessibleDialog):
         self.repertoire_button.SetName("Save moves through selected position to my repertoire")
         self.repertoire_button.Bind(wx.EVT_BUTTON, self._save_repertoire_line)
         controls.Add(self.repertoire_button, 0, wx.ALL, 4)
+        training_button = wx.Button(panel, label="Save training exercise…")
+        training_button.SetName("Save the selected game position as a training exercise")
+        training_button.Bind(wx.EVT_BUTTON, self._save_training_position)
+        controls.Add(training_button, 0, wx.ALL, 4)
+        journal_button = wx.Button(panel, label="Coach note or goal…")
+        journal_button.SetName("Save a personal coach note or improvement goal for this position")
+        journal_button.Bind(wx.EVT_BUTTON, self._add_position_journal_entry)
+        controls.Add(journal_button, 0, wx.ALL, 4)
         self.legal_moves_button = wx.Button(panel, label="List legal moves")
         self.legal_moves_button.SetName("Read legal moves for the selected game position")
         self.legal_moves_button.Bind(wx.EVT_BUTTON, self._show_legal_moves)
@@ -3551,6 +3613,40 @@ class GameViewerDialog(AccessibleDialog):
         wx.MessageBox(f"Saved repertoire line {values['name']} (ID {entry_id}).", "Opening line saved",
                       wx.OK | wx.ICON_INFORMATION, self)
 
+    def _save_training_position(self, _event):
+        ply = max(0, self.move_list.GetSelection())
+        candidates = self._candidates_for_position(ply, self._positions[ply])
+        solution = ""
+        if candidates:
+            candidate = candidates[0]
+            solution = candidate.get("principal_variation", "") if isinstance(candidate, dict) else candidate.pv
+        dialog = TrainingPositionSetupDialog(self, solution)
+        if dialog.ShowModal() != wx.ID_OK:
+            dialog.Destroy()
+            return
+        prompt, line, theme = dialog.get_values()
+        dialog.Destroy()
+        try:
+            position_id = self.database.save_training_position(
+                self._positions[ply], prompt, line,
+                source_game_id=self._game["id"], source_ply=ply,
+                theme=theme,
+            )
+        except (ValueError, sqlite3.Error) as exc:
+            wx.MessageBox(str(exc), "Could not save training exercise", wx.OK | wx.ICON_ERROR, self)
+            return
+        self._speak_gesture_text(f"Saved training exercise {position_id} from move {ply}.")
+
+    def _add_position_journal_entry(self, _event):
+        dialog = CoachJournalEntryDialog(self, game_id=self._game["id"],
+                                         fen=self._positions[max(0, self.move_list.GetSelection())])
+        if dialog.ShowModal() == wx.ID_OK:
+            try:
+                dialog.save(self.database)
+            except ValueError as exc:
+                wx.MessageBox(str(exc), "Could not save coach journal entry", wx.OK | wx.ICON_ERROR, self)
+        dialog.Destroy()
+
     def _analyze_position(self, _event):
         if self._live_analysis_cancel is not None or not self.whole_game_button.IsEnabled():
             return
@@ -3858,7 +3954,7 @@ class GameViewerDialog(AccessibleDialog):
                 report_game = dict(game)
                 if opening_name and not (report_game.get("opening") or "").strip():
                     report_game["opening"] = opening_name
-                engine_evidence = build_engine_evidence(report_game, reviews_for_report, username, depth_used)
+                engine_evidence = build_engine_evidence(report_game, reviews_for_report, username, depth_used, moves)
                 own_color = player_color_for_game(game, username)
                 final_fen = game.get("final_fen") or game["initial_fen"]
                 historical = None
@@ -3890,6 +3986,7 @@ class GameViewerDialog(AccessibleDialog):
                             streaming=False,
                             custom_instructions=database.get_setting("ai.instructions", "") or "",
                             prompt_preset=database.get_setting("ai.prompt_preset", "super_gm") or "super_gm",
+                            detail_level=database.get_setting("ai.detail_level", "detailed") or "detailed",
                         )
                         context = CoachContext(
                             fen=final_fen,
@@ -3914,7 +4011,8 @@ class GameViewerDialog(AccessibleDialog):
                     except Exception as exc:  # noqa: BLE001 - provider exceptions vary.
                         log.exception("AI section of the post-game report failed")
                         ai_error = str(exc)
-                report = build_game_report(report_game, reviews_for_report, username, depth_used, ai_analysis, ai_error)
+                report = build_game_report(report_game, reviews_for_report, username, depth_used,
+                                           ai_analysis, ai_error, moves)
                 result = (report, None)
             except AnalysisCancelled:
                 result = (None, "cancelled")
@@ -4042,6 +4140,7 @@ class GameViewerDialog(AccessibleDialog):
                 "streaming": self.database.get_setting("ai.streaming", "false").casefold() == "true",
                 "custom_instructions": self.database.get_setting("ai.instructions", "") or "",
                 "prompt_preset": prompt_preset,
+                "detail_level": self.database.get_setting("ai.detail_level", "standard") or "standard",
             }
         except ValueError as exc:
             wx.MessageBox(f"AI settings are invalid: {exc}", "AI coach settings", wx.OK | wx.ICON_ERROR, self)
@@ -5798,7 +5897,8 @@ class OpeningRepertoireDialog(AccessibleDialog):
         root.Add(self.search, 0, wx.ALL | wx.EXPAND, 8)
         self.list = wx.ListCtrl(panel, style=wx.LC_REPORT | wx.LC_SINGLE_SEL)
         self.list.SetName("My validated opening repertoire lines")
-        for index, (label, width) in enumerate((("Opening", 300), ("ECO", 80), ("Color", 100), ("Plies", 70))):
+        for index, (label, width) in enumerate((("Opening", 260), ("ECO", 70), ("Color", 80),
+                                                 ("Plies", 60), ("Practiced", 80))):
             self.list.InsertColumn(index, label, width=width)
         self.list.Bind(wx.EVT_LIST_ITEM_SELECTED, self._select)
         root.Add(self.list, 1, wx.ALL | wx.EXPAND, 8)
@@ -5812,6 +5912,12 @@ class OpeningRepertoireDialog(AccessibleDialog):
         root.Add(wx.StaticText(panel, label="Move tree for saved repertoire lines (expand a line to browse moves):"), 0, wx.LEFT | wx.RIGHT, 8)
         root.Add(self.tree, 1, wx.ALL | wx.EXPAND, 8)
         buttons = wx.BoxSizer(wx.HORIZONTAL)
+        self.practice_button = wx.Button(panel, label="Practice selected line")
+        self.practice_button.Bind(wx.EVT_BUTTON, self._practice_selected)
+        buttons.Add(self.practice_button, 0, wx.RIGHT, 8)
+        self.notes_button = wx.Button(panel, label="Edit preparation notes")
+        self.notes_button.Bind(wx.EVT_BUTTON, self._edit_notes)
+        buttons.Add(self.notes_button, 0, wx.RIGHT, 8)
         self.delete_button = wx.Button(panel, label="Delete selected line")
         self.delete_button.Bind(wx.EVT_BUTTON, self._delete_selected)
         buttons.Add(self.delete_button, 0, wx.RIGHT, 8)
@@ -5830,7 +5936,8 @@ class OpeningRepertoireDialog(AccessibleDialog):
         self.delete_button.Enable(bool(self._visible))
         for item in self._visible:
             row = self.list.InsertItem(self.list.GetItemCount(), item["name"])
-            for column, value in enumerate((item["eco"] or "", item["color"].title(), str(len(item["moves_san"]))), 1):
+            for column, value in enumerate((item["eco"] or "", item["color"].title(),
+                                            str(len(item["moves_san"])), str(item.get("practice_count", 0))), 1):
                 self.list.SetItem(row, column, value)
             self.list.SetItemData(row, item["id"])
         self.tree.DeleteChildren(self.tree_root)
@@ -5855,7 +5962,39 @@ class OpeningRepertoireDialog(AccessibleDialog):
             white_move = item["moves_san"][ply]
             black_move = item["moves_san"][ply + 1] if ply + 1 < len(item["moves_san"]) else None
             turns.append(f"{fullmove}. {white_move}" + (f" {black_move}" if black_move else ""))
-        self.details.SetValue(f"{item['name']} ({item['color']}; ECO {item['eco'] or 'not recorded'}). " + " ".join(turns))
+        self.details.SetValue(f"{item['name']} ({item['color']}; ECO {item['eco'] or 'not recorded'}). "
+                              f"Practice sessions: {item.get('practice_sessions', 0)}; completed: {item.get('completed_practices') or 0}; "
+                              f"moves tried: {item.get('practiced_moves') or 0}; errors: {item.get('practice_errors') or 0}. "
+                              f"Notes: {item.get('notes') or 'none'}. "
+                              + " ".join(turns))
+
+    def _selected_entry(self):
+        index = self.list.GetFirstSelected()
+        return self._visible[index] if 0 <= index < len(self._visible) else None
+
+    def _edit_notes(self, _event):
+        item = self._selected_entry()
+        if not item:
+            wx.MessageBox("Select an opening line first.", "No line selected", wx.OK | wx.ICON_INFORMATION, self)
+            return
+        dialog = OpeningNotesDialog(self, item["name"], item.get("notes", ""))
+        if dialog.ShowModal() == wx.ID_OK:
+            try:
+                self.database.update_repertoire_notes(item["id"], dialog.value.GetValue())
+            except (ValueError, KeyError) as exc:
+                wx.MessageBox(str(exc), "Could not save opening notes", wx.OK | wx.ICON_ERROR, self)
+        dialog.Destroy()
+        self._refresh()
+
+    def _practice_selected(self, _event):
+        item = self._selected_entry()
+        if not item:
+            wx.MessageBox("Select an opening line first.", "No line selected", wx.OK | wx.ICON_INFORMATION, self)
+            return
+        dialog = OpeningPracticeDialog(self, item, self.database)
+        dialog.ShowModal()
+        dialog.Destroy()
+        self._refresh()
 
     def _delete_selected(self, _event):
         index = self.list.GetFirstSelected()
@@ -6137,8 +6276,8 @@ class OpeningDatabaseDialog(AccessibleDialog):
 class GameFiltersDialog(AccessibleDialog):
     """Accessible result/date/rating filters and safe fixed sort choices."""
 
-    def __init__(self, parent, current):
-        super().__init__(parent, title="Filter saved games", size=(520, 520))
+    def __init__(self, parent, current, database=None):
+        super().__init__(parent, title="Filter saved games", size=(560, 680))
         panel = wx.Panel(self)
         root = wx.BoxSizer(wx.VERTICAL)
         root.Add(wx.StaticText(panel, label="Ratings match either player. Date formats YYYY-MM-DD and YYYY.MM.DD are accepted."),
@@ -6170,6 +6309,28 @@ class GameFiltersDialog(AccessibleDialog):
         self.player_color.SetSelection(color_values.index(color_value) if color_value in color_values else 0)
         self.player_color.SetName("Filter by my color")
         self._add_row(panel, root, "My color", self.player_color)
+        self.tags = [""] + (database.list_game_tags() if database else [])
+        self.tag = wx.Choice(panel, choices=["All tags"] + self.tags[1:])
+        selected_tag = current.get("tag")
+        self.tag.SetSelection(self.tags.index(selected_tag) if selected_tag in self.tags else 0)
+        self.tag.SetName("Filter by game tag")
+        self._add_row(panel, root, "Tag", self.tag)
+        self.collections = database.get_collections() if database else []
+        self._collection_ids = [None] + [item["id"] for item in self.collections]
+        self.collection = wx.Choice(panel, choices=["All collections"] + [item["name"] for item in self.collections])
+        selected_collection = current.get("collection_id")
+        self.collection.SetSelection(self._collection_ids.index(selected_collection)
+                                     if selected_collection in self._collection_ids else 0)
+        self.collection.SetName("Filter by game collection")
+        self._add_row(panel, root, "Collection", self.collection)
+        self.tournaments = database.get_tournaments() if database else []
+        self._tournament_ids = [None] + [item["id"] for item in self.tournaments]
+        self.tournament = wx.Choice(panel, choices=["All tournaments"] + [item["name"] for item in self.tournaments])
+        selected_tournament = current.get("tournament_id")
+        self.tournament.SetSelection(self._tournament_ids.index(selected_tournament)
+                                    if selected_tournament in self._tournament_ids else 0)
+        self.tournament.SetName("Filter by tournament")
+        self._add_row(panel, root, "Tournament", self.tournament)
         self.sort = wx.Choice(panel, choices=["Newest first", "Oldest first", "White player", "Black player", "Highest rating", "Result", "Opening"])
         sort_values = ("date_desc", "date_asc", "white", "black", "rating_desc", "result", "opening")
         self.sort.SetSelection(sort_values.index(current.get("sort_by", "date_desc")))
@@ -6212,6 +6373,9 @@ class GameFiltersDialog(AccessibleDialog):
             "max_rating": rating_value(self.max_rating),
             "time_control": self.time_control.GetValue().strip() or None,
             "player_color": (None, "white", "black")[self.player_color.GetSelection()],
+            "tag": self.tags[self.tag.GetSelection()] or None,
+            "collection_id": self._collection_ids[self.collection.GetSelection()],
+            "tournament_id": self._tournament_ids[self.tournament.GetSelection()],
             "sort_by": sort_values[self.sort.GetSelection()],
         }
 
@@ -7046,7 +7210,7 @@ class AICoachSettingsDialog(AccessibleDialog):
     """Accessible form for endpoint settings and a masked credential entry."""
 
     def __init__(self, parent, database):
-        super().__init__(parent, title="AI coach settings", size=(620, 560))
+        super().__init__(parent, title="AI coach settings", size=(620, 620))
         self.database = database
         panel = wx.Panel(self)
         root = wx.BoxSizer(wx.VERTICAL)
@@ -7080,6 +7244,16 @@ class AICoachSettingsDialog(AccessibleDialog):
         preset_row.Add(wx.StaticText(panel, label="AI response style"), 1, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 10)
         preset_row.Add(self.prompt_preset, 2)
         root.Add(preset_row, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 12)
+        detail_values = ("concise", "standard", "detailed")
+        self.detail_level = wx.Choice(panel, choices=["Concise", "Standard", "Detailed"])
+        self.detail_level.SetName("Default AI coaching detail level")
+        saved_detail = database.get_setting("ai.detail_level", "standard") or "standard"
+        self.detail_level.SetSelection(detail_values.index(saved_detail) if saved_detail in detail_values else 1)
+        detail_row = wx.BoxSizer(wx.HORIZONTAL)
+        detail_row.Add(wx.StaticText(panel, label="Default answer detail"), 1,
+                       wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 10)
+        detail_row.Add(self.detail_level, 2)
+        root.Add(detail_row, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 12)
         root.Add(wx.StaticText(panel, label=(
             "Enter the base URL of an OpenAI-compatible Chat Completions API and the model name published by your provider. "
             "Leave the URL blank to use the SDK default. The API key is stored in Windows Credential Manager."
@@ -7134,6 +7308,9 @@ class AICoachSettingsDialog(AccessibleDialog):
             "ai.instructions": self.instructions.GetValue(),
             "ai.prompt_preset": ("coach", "super_gm", "move_by_move", "commentator")[
                 max(0, min(3, self.prompt_preset.GetSelection()))
+            ],
+            "ai.detail_level": ("concise", "standard", "detailed")[
+                max(0, min(2, self.detail_level.GetSelection()))
             ],
         }
         for key, value in values.items():
@@ -7427,3 +7604,711 @@ class PGNVariationDialog(AccessibleDialog):
         if 0 <= index < len(self.lines):
             variation = self.lines[index]
             self.details.SetValue(f"{variation.label}. SAN continuation: {variation.san_line}")
+
+
+class TrainingPositionSetupDialog(AccessibleDialog):
+    """Create an exercise from the selected, legally validated position."""
+
+    def __init__(self, parent, suggested_line=""):
+        super().__init__(parent, title="Save training exercise", size=(620, 330))
+        panel = wx.Panel(self)
+        root = wx.BoxSizer(wx.VERTICAL)
+        self.prompt = wx.TextCtrl(panel, value="Find the best move and explain the idea.")
+        self.prompt.SetName("Training exercise prompt")
+        self.solution = wx.TextCtrl(panel, value=suggested_line, style=wx.TE_MULTILINE | wx.TE_WORDWRAP)
+        self.solution.SetName("Expected solution line in SAN, separated by spaces")
+        self.theme = wx.Choice(panel, choices=["Tactics", "Endgame", "Strategy", "Defense", "Calculation", "Other"])
+        self.theme.SetName("Training exercise theme")
+        for label, control in (("Exercise prompt", self.prompt), ("Theme", self.theme),
+                               ("Solution line (SAN moves)", self.solution)):
+            root.Add(wx.StaticText(panel, label=label), 0, wx.LEFT | wx.RIGHT | wx.TOP, 10)
+            root.Add(control, 1, wx.ALL | wx.EXPAND, 8)
+        root.Add(wx.StaticText(panel, label="The first legal move is scored; the remaining line is revealed after a correct answer."),
+                 0, wx.ALL | wx.EXPAND, 8)
+        buttons = wx.StdDialogButtonSizer()
+        save = wx.Button(panel, wx.ID_OK, "Save exercise")
+        save.SetDefault()
+        buttons.AddButton(save)
+        buttons.AddButton(wx.Button(panel, wx.ID_CANCEL, "Cancel"))
+        buttons.Realize()
+        root.Add(buttons, 0, wx.ALIGN_RIGHT | wx.ALL, 8)
+        panel.SetSizer(root)
+
+    def get_values(self):
+        prompt = self.prompt.GetValue().strip()
+        line = self.solution.GetValue().replace("\n", " ").split()
+        return prompt, line, self.theme.GetStringSelection()
+
+
+class TrainingWorkspaceDialog(AccessibleDialog):
+    """Browse saved puzzles and track success rates over practice sessions."""
+
+    def __init__(self, parent, database):
+        super().__init__(parent, title="Training workspace", size=(850, 550))
+        self.database = database
+        self.items = []
+        panel = wx.Panel(self)
+        root = wx.BoxSizer(wx.VERTICAL)
+        self.list = wx.ListCtrl(panel, style=wx.LC_REPORT | wx.LC_SINGLE_SEL)
+        self.list.SetName("Saved chess training exercises and practice results")
+        self.theme_filter = wx.Choice(panel, choices=["All themes", "Tactics", "Endgame", "Strategy", "Defense", "Calculation", "Other"])
+        self.theme_filter.SetName("Filter training exercises by theme")
+        self.theme_filter.Bind(wx.EVT_CHOICE,lambda _event:self._refresh())
+        root.Add(self.theme_filter,0,wx.ALL|wx.EXPAND,8)
+        for col, (title, width) in enumerate((("Exercise", 280), ("Theme", 100), ("Source game", 210),
+                                               ("Attempts", 75), ("Solved", 75), ("Rate", 70))):
+            self.list.InsertColumn(col, title, width=width)
+        self.list.Bind(wx.EVT_LIST_ITEM_SELECTED, self._select)
+        root.Add(self.list, 1, wx.ALL | wx.EXPAND, 10)
+        self.details = wx.TextCtrl(panel, style=wx.TE_MULTILINE | wx.TE_READONLY | wx.TE_WORDWRAP)
+        self.details.SetName("Selected exercise details and progress")
+        self.details.SetMinSize((-1, 100))
+        root.Add(self.details, 0, wx.ALL | wx.EXPAND, 10)
+        row = wx.BoxSizer(wx.HORIZONTAL)
+        practice = wx.Button(panel, label="Practice selected")
+        practice.Bind(wx.EVT_BUTTON, self._practice)
+        row.Add(practice, 0, wx.RIGHT, 8)
+        delete = wx.Button(panel, label="Delete exercise")
+        delete.Bind(wx.EVT_BUTTON, self._delete)
+        row.Add(delete, 0, wx.RIGHT, 8)
+        close = wx.Button(panel, wx.ID_OK, "Close")
+        close.Bind(wx.EVT_BUTTON, lambda _event: self.EndModal(wx.ID_OK))
+        row.Add(close, 0)
+        root.Add(row, 0, wx.ALIGN_RIGHT | wx.ALL, 10)
+        panel.SetSizer(root)
+        self._refresh()
+        self.list.SetFocus()
+
+    def _refresh(self):
+        selected_theme=self.theme_filter.GetStringSelection() if hasattr(self,"theme_filter") else "All themes"
+        self.items = [item for item in self.database.get_training_positions()
+                      if selected_theme=="All themes" or item["theme"]==selected_theme]
+        self.list.DeleteAllItems()
+        for item in self.items:
+            row = self.list.InsertItem(self.list.GetItemCount(), item["prompt"])
+            source = f"{item.get('white') or '?'} vs {item.get('black') or '?'}" if item.get("source_game_id") else "Standalone position"
+            attempts, successes = item["attempts"], item["successes"]
+            rate = f"{100*successes//attempts}%" if attempts else "—"
+            for col, value in enumerate((item["theme"], source, str(attempts), str(successes), rate), 1):
+                self.list.SetItem(row, col, value)
+            self.list.SetItemData(row, item["id"])
+        self.details.SetValue(f"{len(self.items)} exercise(s). Select one and press Practice selected.")
+
+    def _selected(self):
+        index = self.list.GetFirstSelected()
+        return self.items[index] if 0 <= index < len(self.items) else None
+
+    def _select(self, event):
+        item = self.items[event.GetIndex()]
+        attempts = item["attempts"]
+        rate = f"{100*item['successes']/attempts:.1f}%" if attempts else "not practiced yet"
+        history = self.database.get_training_attempt_history(item["id"], 5)
+        recent = "; ".join(f"{row['attempted_san']} — {'solved' if row['solved'] else 'try again'}"
+                            for row in history) or "none yet"
+        self.details.SetValue(f"{item['theme']} exercise: {item['prompt']}\nPosition: {item['fen']}\nSolution: {' '.join(item['solution_san'])}\n"
+                              f"Attempts: {attempts}; solved: {item['successes']}; success rate: {rate}.\n"
+                              f"Recent attempts: {recent}.")
+
+    def _practice(self, _event):
+        item = self._selected()
+        if not item:
+            wx.MessageBox("Select an exercise first.", "No exercise selected", wx.OK | wx.ICON_INFORMATION, self)
+            return
+        dialog = TrainingExerciseDialog(self, item, self.database)
+        dialog.ShowModal()
+        dialog.Destroy()
+        self._refresh()
+
+    def _delete(self, _event):
+        item = self._selected()
+        if not item:
+            wx.MessageBox("Select an exercise first.", "No exercise selected", wx.OK | wx.ICON_INFORMATION, self)
+            return
+        if wx.MessageBox(f"Delete exercise: {item['prompt']}?", "Delete training exercise",
+                         wx.YES_NO | wx.NO_DEFAULT | wx.ICON_WARNING, self) == wx.YES:
+            self.database.delete_training_position(item["id"])
+            self._refresh()
+
+
+class TrainingExerciseDialog(AccessibleDialog):
+    """Accessible two-square-at-a-time board exercise; only legal moves are accepted."""
+
+    def __init__(self, parent, item, database):
+        super().__init__(parent, title="Practice chess exercise", size=(650, 650))
+        self.item = item
+        self.database = database
+        self.position = chess.Board(item["fen"])
+        self.started = time.monotonic()
+        self.source_square = None
+        self.finished = False
+        panel = wx.Panel(self)
+        root = wx.BoxSizer(wx.VERTICAL)
+        self.prompt_label = wx.StaticText(panel, label=item["prompt"])
+        self.prompt_label.SetName("Training prompt")
+        root.Add(self.prompt_label, 0, wx.ALL | wx.EXPAND, 10)
+        self.board = ChessBoardPanel(panel, announce=self._announce, square_selected=self._square_selected)
+        self.board.set_position(item["fen"])
+        root.Add(self.board, 1, wx.ALL | wx.ALIGN_CENTER, 10)
+        self.status = wx.TextCtrl(panel, style=wx.TE_MULTILINE | wx.TE_READONLY)
+        self.status.SetName("Training feedback")
+        root.Add(self.status, 0, wx.ALL | wx.EXPAND, 8)
+        close = wx.Button(panel, wx.ID_OK, "Finish practice")
+        close.Bind(wx.EVT_BUTTON, lambda _event: self.EndModal(wx.ID_OK))
+        root.Add(close, 0, wx.ALIGN_RIGHT | wx.ALL, 8)
+        panel.SetSizer(root)
+        self.board.squares[self.board._cursor_square].SetFocus()
+
+    def _announce(self, text):
+        self.status.SetValue(text)
+        window=self.GetParent()
+        while window and not hasattr(window,"announce_to_screen_reader"):
+            window=window.GetParent()
+        if window: window.announce_to_screen_reader(text)
+
+    def _square_selected(self, square, description):
+        if self.finished:
+            self._announce("This exercise is complete. Close it or return to training.")
+            return
+        piece = self.position.piece_at(square)
+        if self.source_square is None:
+            if piece is None or piece.color != self.position.turn:
+                self._announce(description)
+                return
+            self.source_square = square
+            self._announce(f"Selected {chess.square_name(square)}. Choose a destination square.")
+            return
+        source = self.source_square
+        self.source_square = None
+        candidates = [move for move in self.position.legal_moves
+                      if move.from_square == source and move.to_square == square]
+        if not candidates:
+            self._announce("That is not a legal move. Select a piece and destination again.")
+            return
+        move = next((move for move in candidates if move.promotion == chess.QUEEN), candidates[0])
+        san = self.position.san(move)
+        expected = self.item["solution_san"][0]
+        elapsed = int((time.monotonic() - self.started) * 1000)
+        correct = san == expected
+        self.database.record_training_attempt(self.item["id"], san, correct, elapsed)
+        if not correct:
+            self._announce(f"{san} is legal but is not the saved solution. Try another move.")
+            return
+        self.position.push(move)
+        line = [san]
+        for reply in self.item["solution_san"][1:]:
+            try:
+                self.position.push_san(reply)
+                line.append(reply)
+            except ValueError:
+                break
+        self.board.set_position(self.position.fen(), move)
+        self.finished = True
+        self._announce(f"Correct. Solution line: {' '.join(line)}. Exercise completed.")
+
+
+class CoachJournalEntryDialog(AccessibleDialog):
+    """Write a durable coaching note or a measurable training goal."""
+
+    def __init__(self, parent, *, game_id=None, fen=None):
+        super().__init__(parent, title="Coach note or improvement goal", size=(600, 480))
+        self.game_id, self.fen = game_id, fen
+        panel = wx.Panel(self)
+        root = wx.BoxSizer(wx.VERTICAL)
+        self.kind = wx.Choice(panel, choices=["Personal note", "Improvement goal"])
+        self.kind.SetName("Journal entry type")
+        self.title = wx.TextCtrl(panel)
+        self.title.SetName("Note or goal title")
+        self.body = wx.TextCtrl(panel, style=wx.TE_MULTILINE | wx.TE_WORDWRAP)
+        self.body.SetName("Details, target measure, and next action")
+        self.due = wx.TextCtrl(panel)
+        self.due.SetName("Optional goal target date YYYY-MM-DD")
+        for label, control in (("Type", self.kind), ("Title", self.title), ("Details / measurable target", self.body),
+                               ("Due date (goal only, optional)", self.due)):
+            root.Add(wx.StaticText(panel, label=label), 0, wx.LEFT | wx.RIGHT | wx.TOP, 10)
+            root.Add(control, 1, wx.ALL | wx.EXPAND, 6)
+        buttons = wx.StdDialogButtonSizer()
+        save = wx.Button(panel, wx.ID_OK, "Save")
+        save.SetDefault()
+        buttons.AddButton(save)
+        buttons.AddButton(wx.Button(panel, wx.ID_CANCEL, "Cancel"))
+        buttons.Realize()
+        root.Add(buttons, 0, wx.ALIGN_RIGHT | wx.ALL, 8)
+        panel.SetSizer(root)
+
+    def save(self, database):
+        database.save_journal_entry("note" if self.kind.GetSelection() == 0 else "goal",
+                                    self.title.GetValue(), self.body.GetValue(),
+                                    due_date=self.due.GetValue().strip() or None,
+                                    game_id=self.game_id, fen=self.fen)
+
+
+class CoachJournalDialog(AccessibleDialog):
+    """Browse notes and goals, mark progress, and preserve game/FEN links."""
+
+    def __init__(self, parent, database, *, game_id=None, fen=None):
+        super().__init__(parent, title="Personal coach notes and goals", size=(820, 560))
+        self.database, self.game_id, self.fen = database, game_id, fen
+        self.entries = []
+        panel = wx.Panel(self)
+        root = wx.BoxSizer(wx.VERTICAL)
+        self.list = wx.ListCtrl(panel, style=wx.LC_REPORT | wx.LC_SINGLE_SEL)
+        self.list.SetName("Personal chess notes and improvement goals")
+        for col, (label,width) in enumerate((("Type",90),("Title",360),("Status",90),("Due",120))):
+            self.list.InsertColumn(col,label,width=width)
+        self.list.Bind(wx.EVT_LIST_ITEM_SELECTED,self._select)
+        root.Add(self.list,1,wx.ALL|wx.EXPAND,10)
+        self.details=wx.TextCtrl(panel,style=wx.TE_MULTILINE|wx.TE_READONLY|wx.TE_WORDWRAP)
+        self.details.SetName("Selected note or goal details and linked position")
+        self.details.SetMinSize((-1,110))
+        root.Add(self.details,0,wx.ALL|wx.EXPAND,8)
+        row=wx.BoxSizer(wx.HORIZONTAL)
+        add=wx.Button(panel,label="Add note or goal")
+        add.Bind(wx.EVT_BUTTON,self._add)
+        row.Add(add,0,wx.RIGHT,8)
+        toggle=wx.Button(panel,label="Mark done / reopen")
+        toggle.Bind(wx.EVT_BUTTON,self._toggle)
+        row.Add(toggle,0,wx.RIGHT,8)
+        delete=wx.Button(panel,label="Delete selected")
+        delete.Bind(wx.EVT_BUTTON,self._delete)
+        row.Add(delete,0,wx.RIGHT,8)
+        progress=wx.Button(panel,label="Compare progress across reviewed games")
+        progress.Bind(wx.EVT_BUTTON,self._show_progress)
+        row.Add(progress,0,wx.RIGHT,8)
+        close=wx.Button(panel,wx.ID_OK,"Close")
+        close.Bind(wx.EVT_BUTTON,lambda _event:self.EndModal(wx.ID_OK))
+        row.Add(close,0)
+        root.Add(row,0,wx.ALIGN_RIGHT|wx.ALL,8)
+        panel.SetSizer(root)
+        self._refresh()
+
+    def _refresh(self):
+        self.entries=self.database.get_journal_entries()
+        self.list.DeleteAllItems()
+        for item in self.entries:
+            row=self.list.InsertItem(self.list.GetItemCount(),item["kind"].title())
+            for col,value in enumerate((item["title"],item["status"],item.get("due_date") or ""),1):
+                self.list.SetItem(row,col,value)
+            self.list.SetItemData(row,item["id"])
+        self.details.SetValue(f"{len(self.entries)} saved personal note(s) and goal(s).")
+
+    def _selected(self):
+        index=self.list.GetFirstSelected()
+        return self.entries[index] if 0<=index<len(self.entries) else None
+
+    def _select(self,event):
+        item=self.entries[event.GetIndex()]
+        self.details.SetValue(f"{item['kind'].title()}: {item['title']} ({item['status']}).\n{item['body']}\n"
+                              f"Target date: {item.get('due_date') or 'none'}. Linked game: {item.get('game_id') or 'none'}.\n"
+                              f"Linked position: {item.get('fen') or 'none'}")
+
+    def _add(self,_event):
+        dialog=CoachJournalEntryDialog(self,game_id=self.game_id,fen=self.fen)
+        if dialog.ShowModal()==wx.ID_OK:
+            try: dialog.save(self.database)
+            except ValueError as exc: wx.MessageBox(str(exc),"Could not save journal entry",wx.OK|wx.ICON_ERROR,self)
+        dialog.Destroy()
+        self._refresh()
+
+    def _toggle(self,_event):
+        item=self._selected()
+        if not item: return
+        self.database.set_journal_status(item["id"],"done" if item["status"]=="open" else "open")
+        self._refresh()
+
+    def _delete(self,_event):
+        item=self._selected()
+        if not item: return
+        if wx.MessageBox(f"Delete {item['kind']} '{item['title']}'?","Delete journal entry",
+                         wx.YES_NO|wx.NO_DEFAULT|wx.ICON_WARNING,self)==wx.YES:
+            self.database.delete_journal_entry(item["id"])
+            self._refresh()
+
+    def _show_progress(self,_event):
+        username=(self.database.get_setting("lichess.username","") or "").strip()
+        if not username:
+            wx.MessageBox("Set the exact player name used in your imported PGNs to compare your own reviewed moves.",
+                          "Player name required",wx.OK|wx.ICON_INFORMATION,self); return
+        try: report=self.database.historical_summary(username)
+        except (sqlite3.Error,ValueError) as exc:
+            wx.MessageBox(str(exc),"Progress history unavailable",wx.OK|wx.ICON_ERROR,self); return
+        dialog=TextDisplayDialog(self,f"Progress history for {username}",report)
+        dialog.ShowModal(); dialog.Destroy()
+
+
+class GameOrganizationDialog(AccessibleDialog):
+    """Apply tags and collections to one or more selected library games."""
+
+    def __init__(self, parent, database, game_ids):
+        super().__init__(parent,title="Tag and organize games",size=(600,420))
+        self.database,self.game_ids=database,game_ids
+        panel=wx.Panel(self); root=wx.BoxSizer(wx.VERTICAL)
+        existing=database.get_game_tags(game_ids[0]) if game_ids else []
+        self.tags=wx.TextCtrl(panel,value=", ".join(existing))
+        self.tags.SetName("Comma-separated tags to apply to every selected game")
+        row=wx.BoxSizer(wx.HORIZONTAL); row.Add(wx.StaticText(panel,label="Tags"),1,wx.ALIGN_CENTER_VERTICAL|wx.RIGHT,8); row.Add(self.tags,3)
+        root.Add(row,0,wx.ALL|wx.EXPAND,10)
+        self.collections=database.get_collections()
+        self.collection=wx.Choice(panel,choices=[item["name"] for item in self.collections])
+        self.collection.SetName("Choose a collection")
+        row=wx.BoxSizer(wx.HORIZONTAL); row.Add(wx.StaticText(panel,label="Collection"),1,wx.ALIGN_CENTER_VERTICAL|wx.RIGHT,8); row.Add(self.collection,3)
+        root.Add(row,0,wx.ALL|wx.EXPAND,10)
+        self.new_name=wx.TextCtrl(panel)
+        self.new_name.SetName("New collection name")
+        row=wx.BoxSizer(wx.HORIZONTAL); row.Add(wx.StaticText(panel,label="Create collection"),1,wx.ALIGN_CENTER_VERTICAL|wx.RIGHT,8); row.Add(self.new_name,3)
+        root.Add(row,0,wx.ALL|wx.EXPAND,10)
+        root.Add(wx.StaticText(panel,label=f"Changes apply to {len(game_ids)} selected game(s). Tag replacement is intentional: enter all tags to retain."),0,wx.ALL|wx.EXPAND,10)
+        buttons=wx.BoxSizer(wx.HORIZONTAL)
+        apply=wx.Button(panel,label="Apply tags")
+        apply.Bind(wx.EVT_BUTTON,self._apply_tags); buttons.Add(apply,0,wx.RIGHT,8)
+        add=wx.Button(panel,label="Add to collection")
+        add.Bind(wx.EVT_BUTTON,lambda _event:self._assign(True)); buttons.Add(add,0,wx.RIGHT,8)
+        remove=wx.Button(panel,label="Remove from collection")
+        remove.Bind(wx.EVT_BUTTON,lambda _event:self._assign(False)); buttons.Add(remove,0,wx.RIGHT,8)
+        create=wx.Button(panel,label="Create and add")
+        create.Bind(wx.EVT_BUTTON,self._create); buttons.Add(create,0,wx.RIGHT,8)
+        close=wx.Button(panel,wx.ID_OK,"Close"); close.Bind(wx.EVT_BUTTON,lambda _event:self.EndModal(wx.ID_OK)); buttons.Add(close,0)
+        root.Add(buttons,0,wx.ALIGN_RIGHT|wx.ALL,10); panel.SetSizer(root)
+
+    def _apply_tags(self,_event):
+        try: self.database.tag_games(self.game_ids,[tag.strip() for tag in self.tags.GetValue().split(",")])
+        except ValueError as exc: wx.MessageBox(str(exc),"Could not tag games",wx.OK|wx.ICON_ERROR,self); return
+        wx.MessageBox("Tags saved for the selected games.","Tags updated",wx.OK|wx.ICON_INFORMATION,self)
+
+    def _assign(self,add):
+        if self.collection.GetSelection()<0:
+            wx.MessageBox("Create or select a collection first.","No collection selected",wx.OK|wx.ICON_INFORMATION,self); return
+        try: self.database.assign_games_to_collection(self.collections[self.collection.GetSelection()]["id"],self.game_ids,add=add)
+        except (ValueError,sqlite3.Error) as exc: wx.MessageBox(str(exc),"Collection update failed",wx.OK|wx.ICON_ERROR,self); return
+        wx.MessageBox("Collection membership updated.","Collection updated",wx.OK|wx.ICON_INFORMATION,self)
+
+    def _create(self,_event):
+        try:
+            collection_id=self.database.create_collection(self.new_name.GetValue())
+            self.database.assign_games_to_collection(collection_id,self.game_ids)
+        except (ValueError,sqlite3.Error) as exc:
+            wx.MessageBox(str(exc),"Could not create collection",wx.OK|wx.ICON_ERROR,self); return
+        wx.MessageBox("Collection created and selected games added.","Collection created",wx.OK|wx.ICON_INFORMATION,self)
+        self.EndModal(wx.ID_OK)
+
+
+class DuplicateGamesDialog(AccessibleDialog):
+    """Background scan and explicitly confirmed merge for identical game records."""
+
+    def __init__(self,parent,database):
+        super().__init__(parent,title="Find duplicate games",size=(800,520))
+        self.database,self.groups=database,[]
+        panel=wx.Panel(self); root=wx.BoxSizer(wx.VERTICAL)
+        self.list=wx.ListCtrl(panel,style=wx.LC_REPORT|wx.LC_SINGLE_SEL)
+        self.list.SetName("Likely duplicate games with identical mainlines")
+        for col,(label,width) in enumerate((("Keep",100),("Duplicates",100),("Players and date",520))): self.list.InsertColumn(col,label,width=width)
+        root.Add(self.list,1,wx.ALL|wx.EXPAND,10)
+        self.status=wx.StaticText(panel,label="Scanning the game library in the background…")
+        self.status.SetName("Duplicate scan progress")
+        root.Add(self.status,0,wx.ALL|wx.EXPAND,10)
+        row=wx.BoxSizer(wx.HORIZONTAL)
+        merge=wx.Button(panel,label="Merge selected group, keeping oldest")
+        merge.Bind(wx.EVT_BUTTON,self._merge); row.Add(merge,0,wx.RIGHT,8)
+        close=wx.Button(panel,wx.ID_OK,"Close"); close.Bind(wx.EVT_BUTTON,lambda _event:self.EndModal(wx.ID_OK)); row.Add(close,0)
+        root.Add(row,0,wx.ALIGN_RIGHT|wx.ALL,8); panel.SetSizer(root)
+        threading.Thread(target=self._scan_worker,name="duplicate-game-scan",daemon=True).start()
+
+    def _scan_worker(self):
+        try: groups=self.database.find_duplicate_games(); error=None
+        except Exception as exc: log.exception("Duplicate game scan failed"); groups=[]; error=str(exc)
+        wx.CallAfter(self._scan_finished,groups,error)
+
+    def _scan_finished(self,groups,error):
+        if self.IsBeingDeleted(): return
+        self.groups=groups; self.list.DeleteAllItems()
+        for index,group in enumerate(groups):
+            first=group[0]
+            row=self.list.InsertItem(self.list.GetItemCount(),str(first["id"]))
+            self.list.SetItem(row,1,str(len(group)-1))
+            players=f"{first.get('white') or '?'} vs {first.get('black') or '?'} — {first.get('date') or 'date unknown'}"
+            self.list.SetItem(row,2,players); self.list.SetItemData(row,index)
+        if error: self.status.SetLabel(f"Duplicate scan failed: {error}")
+        elif not groups: self.status.SetLabel("No identical mainline duplicates were found.")
+        else: self.status.SetLabel(f"Found {len(groups)} likely duplicate group(s). Each group has matching players, date, starting FEN, and full mainline.")
+
+    def _merge(self,_event):
+        index=self.list.GetFirstSelected()
+        if not 0<=index<len(self.groups):
+            wx.MessageBox("Select a duplicate group first.","No group selected",wx.OK|wx.ICON_INFORMATION,self); return
+        group=self.groups[index]
+        if wx.MessageBox(f"Keep game {group[0]['id']} and merge {len(group)-1} duplicate record(s)? Their tags and collection links will be preserved.",
+                         "Confirm duplicate merge",wx.YES_NO|wx.NO_DEFAULT|wx.ICON_WARNING,self)!=wx.YES: return
+        try: count=self.database.merge_duplicate_games(group[0]["id"],[item["id"] for item in group[1:]])
+        except sqlite3.Error as exc: wx.MessageBox(str(exc),"Merge failed",wx.OK|wx.ICON_ERROR,self); return
+        self.status.SetLabel(f"Merged {count} duplicate game record(s). Rescanning in the background…")
+        threading.Thread(target=self._scan_worker,name="duplicate-game-rescan",daemon=True).start()
+
+
+class TournamentSetupDialog(AccessibleDialog):
+    def __init__(self,parent):
+        super().__init__(parent,title="Create tournament",size=(620,500))
+        panel=wx.Panel(self); root=wx.BoxSizer(wx.VERTICAL)
+        self.name=wx.TextCtrl(panel); self.site=wx.TextCtrl(panel)
+        self.start=wx.TextCtrl(panel); self.end=wx.TextCtrl(panel)
+        self.player=wx.TextCtrl(panel,value="")
+        self.notes=wx.TextCtrl(panel,style=wx.TE_MULTILINE|wx.TE_WORDWRAP)
+        for label,control in (("Tournament / event name",self.name),("Venue or event link",self.site),
+                              ("Start date YYYY-MM-DD (optional)",self.start),("End date YYYY-MM-DD (optional)",self.end),
+                              ("Player being prepared",self.player),("Preparation notes",self.notes)):
+            control.SetName(label)
+            root.Add(wx.StaticText(panel,label=label),0,wx.LEFT|wx.RIGHT|wx.TOP,8)
+            root.Add(control,1,wx.ALL|wx.EXPAND,6)
+        buttons=wx.StdDialogButtonSizer(); save=wx.Button(panel,wx.ID_OK,"Create event"); save.SetDefault()
+        buttons.AddButton(save); buttons.AddButton(wx.Button(panel,wx.ID_CANCEL,"Cancel")); buttons.Realize()
+        root.Add(buttons,0,wx.ALIGN_RIGHT|wx.ALL,8); panel.SetSizer(root)
+
+    def get_values(self):
+        return {"name":self.name.GetValue(),"site":self.site.GetValue(),"start_date":self.start.GetValue().strip() or None,
+                "end_date":self.end.GetValue().strip() or None,"player":self.player.GetValue(),"notes":self.notes.GetValue()}
+
+
+class TournamentRoundDialog(AccessibleDialog):
+    def __init__(self,parent,round_data=None,game_id=None):
+        super().__init__(parent,title="Plan or update tournament round",size=(600,560))
+        data=round_data or {}; panel=wx.Panel(self); root=wx.BoxSizer(wx.VERTICAL)
+        self.round=wx.TextCtrl(panel,value=data.get("round_label",""))
+        self.opponent=wx.TextCtrl(panel,value=data.get("opponent", ""))
+        self.color=wx.Choice(panel,choices=["Unknown", "White", "Black"])
+        self.color.SetSelection({None:0,"white":1,"black":2}.get(data.get("color"),0))
+        self.result=wx.Choice(panel,choices=["Unfinished", "White won", "Draw", "Black won"])
+        self.result.SetSelection({"*":0,"1-0":1,"1/2-1/2":2,"0-1":3}.get(data.get("result","*"),0))
+        self.status=wx.Choice(panel,choices=["Scheduled", "Played", "Reviewed"])
+        self.status.SetSelection({"scheduled":0,"played":1,"reviewed":2}.get(data.get("status","scheduled"),0))
+        self.game=wx.TextCtrl(panel,value=str(data.get("game_id") or game_id or ""))
+        self.notes=wx.TextCtrl(panel,value=data.get("notes", ""),style=wx.TE_MULTILINE|wx.TE_WORDWRAP)
+        self.controls=(self.round,self.opponent,self.color,self.result,self.status,self.game,self.notes)
+        for label,control in (("Round label (for example Round 4)",self.round),("Opponent",self.opponent),
+                              ("Your color",self.color),("Result",self.result),("Round status",self.status),
+                              ("Linked saved game ID (optional)",self.game),("Round notes",self.notes)):
+            control.SetName(label); root.Add(wx.StaticText(panel,label=label),0,wx.LEFT|wx.RIGHT|wx.TOP,8)
+            root.Add(control,1,wx.ALL|wx.EXPAND,6)
+        buttons=wx.StdDialogButtonSizer(); save=wx.Button(panel,wx.ID_OK,"Save round"); save.SetDefault()
+        buttons.AddButton(save); buttons.AddButton(wx.Button(panel,wx.ID_CANCEL,"Cancel")); buttons.Realize()
+        root.Add(buttons,0,wx.ALIGN_RIGHT|wx.ALL,8); panel.SetSizer(root)
+
+    def get_values(self):
+        game_text=self.game.GetValue().strip()
+        try: game_id=int(game_text) if game_text else None
+        except ValueError as exc: raise ValueError("Linked saved game ID must be a whole number.") from exc
+        return {"round_label":self.round.GetValue(),"opponent":self.opponent.GetValue(),
+                "color":(None,"white","black")[self.color.GetSelection()],
+                "result":("*","1-0","1/2-1/2","0-1")[self.result.GetSelection()],
+                "status":("scheduled","played","reviewed")[self.status.GetSelection()],
+                "game_id":game_id,"notes":self.notes.GetValue()}
+
+
+class TournamentWorkspaceDialog(AccessibleDialog):
+    """Plan events and rounds, link game records, and prepare against opponents."""
+
+    def __init__(self,parent,database,selected_game_id=None):
+        super().__init__(parent,title="Tournament preparation and round tracker",size=(980,640))
+        self.database,self.selected_game_id=database,selected_game_id
+        self.events=[]; self.rounds=[]; panel=wx.Panel(self); root=wx.BoxSizer(wx.VERTICAL)
+        body=wx.BoxSizer(wx.HORIZONTAL)
+        self.events_list=wx.ListCtrl(panel,style=wx.LC_REPORT|wx.LC_SINGLE_SEL)
+        self.events_list.SetName("Tournament events")
+        for col,(label,width) in enumerate((("Event",260),("Rounds",70),("Played",70))): self.events_list.InsertColumn(col,label,width=width)
+        self.events_list.Bind(wx.EVT_LIST_ITEM_SELECTED,self._select_event)
+        body.Add(self.events_list,1,wx.ALL|wx.EXPAND,8)
+        self.rounds_list=wx.ListCtrl(panel,style=wx.LC_REPORT|wx.LC_SINGLE_SEL)
+        self.rounds_list.SetName("Tournament round plan and review status")
+        for col,(label,width) in enumerate((("Round",100),("Opponent",190),("Color",70),("Result",90),("Status",90))): self.rounds_list.InsertColumn(col,label,width=width)
+        self.rounds_list.Bind(wx.EVT_LIST_ITEM_SELECTED,self._select_round)
+        body.Add(self.rounds_list,2,wx.ALL|wx.EXPAND,8)
+        root.Add(body,1,wx.EXPAND)
+        self.details=wx.TextCtrl(panel,style=wx.TE_MULTILINE|wx.TE_READONLY|wx.TE_WORDWRAP)
+        self.details.SetName("Tournament or round details")
+        self.details.SetMinSize((-1,100)); root.Add(self.details,0,wx.ALL|wx.EXPAND,8)
+        row=wx.BoxSizer(wx.HORIZONTAL)
+        for label,handler in (("Create event",self._create_event),("Add / update round",self._add_round),
+                              ("Open linked game review",self._open_game_review),("Mark round reviewed",self._mark_reviewed),
+                              ("Prepare for opponent",self._prepare_opponent),
+                              ("Delete event",self._delete_event)):
+            button=wx.Button(panel,label=label); button.Bind(wx.EVT_BUTTON,handler); row.Add(button,0,wx.RIGHT,6)
+        close=wx.Button(panel,wx.ID_OK,"Close"); close.Bind(wx.EVT_BUTTON,lambda _event:self.EndModal(wx.ID_OK)); row.Add(close,0)
+        root.Add(row,0,wx.ALIGN_RIGHT|wx.ALL,8); panel.SetSizer(root)
+        self._refresh_events()
+
+    def _refresh_events(self,select_id=None):
+        self.events=self.database.get_tournaments(); self.events_list.DeleteAllItems()
+        for item in self.events:
+            row=self.events_list.InsertItem(self.events_list.GetItemCount(),item["name"])
+            self.events_list.SetItem(row,1,str(item["rounds"])); self.events_list.SetItem(row,2,str(item["played_rounds"] or 0))
+            self.events_list.SetItemData(row,item["id"])
+        if self.events:
+            index=next((i for i,x in enumerate(self.events) if x["id"]==select_id),0)
+            self.events_list.SetItemState(index,wx.LIST_STATE_SELECTED,wx.LIST_STATE_SELECTED)
+            self._load_rounds(index)
+        else:
+            self.rounds=[]; self.rounds_list.DeleteAllItems(); self.details.SetValue("No tournament events yet. Create one to plan rounds.")
+
+    def _selected_event(self):
+        index=self.events_list.GetFirstSelected()
+        return self.events[index] if 0<=index<len(self.events) else None
+
+    def _select_event(self,event): self._load_rounds(event.GetIndex())
+
+    def _load_rounds(self,index):
+        if not 0<=index<len(self.events): return
+        event=self.events[index]; self.rounds=self.database.get_tournament_rounds(event["id"])
+        self.rounds_list.DeleteAllItems()
+        for item in self.rounds:
+            row=self.rounds_list.InsertItem(self.rounds_list.GetItemCount(),item["round_label"])
+            for col,value in enumerate((item["opponent"],(item.get("color") or "unknown").title(),item["result"],item["status"]),1): self.rounds_list.SetItem(row,col,value)
+            self.rounds_list.SetItemData(row,item["id"])
+        self.details.SetValue(f"{event['name']}. {event.get('site') or 'Venue not recorded'}. Player: {event.get('player') or 'not set'}. "
+                              f"{len(self.rounds)} round(s) tracked. Notes: {event.get('notes') or 'none'}.")
+
+    def _select_round(self,event):
+        item=self.rounds[event.GetIndex()]
+        self.details.SetValue(f"{item['round_label']} versus {item['opponent'] or 'opponent not set'}. "
+                              f"Color {item.get('color') or 'unknown'}; result {item['result']}; status {item['status']}. "
+                              f"Linked game ID: {item.get('game_id') or 'none'}. Notes: {item.get('notes') or 'none'}.")
+
+    def _create_event(self,_event):
+        dialog=TournamentSetupDialog(self)
+        if dialog.ShowModal()==wx.ID_OK:
+            try: tournament_id=self.database.create_tournament(**dialog.get_values())
+            except (ValueError,sqlite3.Error) as exc: wx.MessageBox(str(exc),"Could not create event",wx.OK|wx.ICON_ERROR,self); dialog.Destroy(); return
+            self._refresh_events(tournament_id)
+        dialog.Destroy()
+
+    def _add_round(self,_event):
+        event=self._selected_event()
+        if not event: wx.MessageBox("Create or select a tournament first.","No event selected",wx.OK|wx.ICON_INFORMATION,self); return
+        index=self.rounds_list.GetFirstSelected()
+        existing=self.rounds[index] if 0<=index<len(self.rounds) else None
+        dialog=TournamentRoundDialog(self,existing,self.selected_game_id)
+        if dialog.ShowModal()==wx.ID_OK:
+            try: self.database.save_tournament_round(event["id"],**dialog.get_values())
+            except (ValueError,sqlite3.Error) as exc: wx.MessageBox(str(exc),"Could not save round",wx.OK|wx.ICON_ERROR,self); dialog.Destroy(); return
+            self._refresh_events(event["id"])
+        dialog.Destroy()
+
+    def _mark_reviewed(self,_event):
+        event=self._selected_event(); index=self.rounds_list.GetFirstSelected()
+        if not event or not 0<=index<len(self.rounds): return
+        item=self.rounds[index]
+        try:
+            self.database.save_tournament_round(event["id"],item["round_label"],item["opponent"],
+                color=item.get("color"),result=item["result"],status="reviewed",game_id=item.get("game_id"),notes=item.get("notes", ""))
+            self._refresh_events(event["id"])
+        except (ValueError,sqlite3.Error) as exc: wx.MessageBox(str(exc),"Could not update round",wx.OK|wx.ICON_ERROR,self)
+
+    def _open_game_review(self,_event):
+        index=self.rounds_list.GetFirstSelected()
+        if not 0<=index<len(self.rounds) or not self.rounds[index].get("game_id"):
+            wx.MessageBox("Select a round linked to an imported game.","No linked game",wx.OK|wx.ICON_INFORMATION,self); return
+        game_id=self.rounds[index]["game_id"]
+        game=self.database.get_game(game_id)
+        if not game: wx.MessageBox("The linked game no longer exists.","Game not found",wx.OK|wx.ICON_INFORMATION,self); return
+        owner=self.GetParent()
+        while owner and not isinstance(owner,wx.Frame): owner=owner.GetParent()
+        if owner is None: return
+        dialog=GameViewerDialog(owner,game,self.database.get_game_moves(game_id),self.database)
+        dialog.ShowModal(); dialog.Destroy()
+
+    def _prepare_opponent(self,_event):
+        index=self.rounds_list.GetFirstSelected()
+        initial=self.rounds[index]["opponent"] if 0<=index<len(self.rounds) else ""
+        dialog=wx.TextEntryDialog(self,"Enter the player name from imported games.","Opponent preparation",initial)
+        if dialog.ShowModal()!=wx.ID_OK: dialog.Destroy(); return
+        name=dialog.GetValue().strip(); dialog.Destroy()
+        try: report=self.database.opponent_preparation_summary(name)
+        except (ValueError,sqlite3.Error) as exc: wx.MessageBox(str(exc),"Preparation unavailable",wx.OK|wx.ICON_ERROR,self); return
+        view=TextDisplayDialog(self,f"Prepare for {name}",report); view.ShowModal(); view.Destroy()
+
+    def _delete_event(self,_event):
+        event=self._selected_event()
+        if not event: return
+        if wx.MessageBox(f"Delete event '{event['name']}' and its round plan? Imported games will remain.","Delete event",
+                         wx.YES_NO|wx.NO_DEFAULT|wx.ICON_WARNING,self)==wx.YES:
+            self.database.delete_tournament(event["id"]); self._refresh_events()
+
+
+class OpeningNotesDialog(AccessibleDialog):
+    def __init__(self,parent,name,notes):
+        super().__init__(parent,title=f"Preparation notes: {name}",size=(620,430))
+        panel=wx.Panel(self); root=wx.BoxSizer(wx.VERTICAL)
+        root.Add(wx.StaticText(panel,label="Record plans, model lines, transpositions, and opponent-specific ideas."),0,wx.ALL|wx.EXPAND,10)
+        self.value=wx.TextCtrl(panel,value=notes,style=wx.TE_MULTILINE|wx.TE_WORDWRAP)
+        self.value.SetName(f"Opening preparation notes for {name}")
+        root.Add(self.value,1,wx.ALL|wx.EXPAND,10)
+        buttons=wx.StdDialogButtonSizer(); save=wx.Button(panel,wx.ID_OK,"Save notes"); save.SetDefault()
+        buttons.AddButton(save); buttons.AddButton(wx.Button(panel,wx.ID_CANCEL,"Cancel")); buttons.Realize()
+        root.Add(buttons,0,wx.ALIGN_RIGHT|wx.ALL,8); panel.SetSizer(root)
+
+
+class OpeningPracticeDialog(AccessibleDialog):
+    """Rehearse a saved line by entering repertoire moves on the accessible board."""
+
+    def __init__(self,parent,item,database):
+        super().__init__(parent,title=f"Practice opening: {item['name']}",size=(660,700))
+        self.item,self.database=item,database
+        self.player_color=chess.WHITE if item["color"]=="white" else chess.BLACK
+        self.line=list(item["moves_san"]); self.index=0; self.source_square=None
+        self.errors=0; self.attempts=0; self.started=time.monotonic(); self.saved=False; self.completed=False
+        self.position=chess.Board(); panel=wx.Panel(self); root=wx.BoxSizer(wx.VERTICAL)
+        root.Add(wx.StaticText(panel,label=f"Play the {item['color']} repertoire line. Use arrow keys to a square, Enter to select, then Enter on the destination."),0,wx.ALL|wx.EXPAND,10)
+        self.board=ChessBoardPanel(panel,announce=self._announce,square_selected=self._square_selected)
+        self.board.set_position(self.position.fen()); root.Add(self.board,1,wx.ALL|wx.ALIGN_CENTER,10)
+        self.status=wx.TextCtrl(panel,style=wx.TE_MULTILINE|wx.TE_READONLY)
+        self.status.SetName("Opening practice progress and feedback"); root.Add(self.status,0,wx.ALL|wx.EXPAND,8)
+        close=wx.Button(panel,wx.ID_OK,"Finish practice"); close.Bind(wx.EVT_BUTTON,self._finish); root.Add(close,0,wx.ALIGN_RIGHT|wx.ALL,8)
+        panel.SetSizer(root); self._advance_line()
+        self.Bind(wx.EVT_CLOSE,self._finish)
+
+    def _announce(self,text):
+        self.status.SetValue(text)
+        window=self.GetParent()
+        while window and not hasattr(window,"announce_to_screen_reader"):
+            window=window.GetParent()
+        if window: window.announce_to_screen_reader(text)
+
+    def _advance_line(self):
+        while self.index<len(self.line) and self.position.turn!=self.player_color:
+            san=self.line[self.index]
+            try: move=self.position.parse_san(san)
+            except ValueError:
+                self._announce(f"Saved line is invalid at move {self.index+1}: {san}."); return
+            self.position.push(move); self.index+=1; self.board.set_position(self.position.fen(),move)
+            self._announce(f"Opponent line move: {san}.")
+        if self.index>=len(self.line):
+            self.completed=True; self._announce("Repertoire line completed. Review the move sequence or finish practice.")
+        elif self.position.turn==self.player_color:
+            self._announce(f"Your repertoire move {self.position.fullmove_number}{'.' if self.player_color else '...'} is next. Position {self.index+1} of {len(self.line)}.")
+        self.board.squares[self.board._cursor_square].SetFocus()
+
+    def _square_selected(self,square,description):
+        if self.completed: self._announce("The line is complete. Finish practice when ready."); return
+        piece=self.position.piece_at(square)
+        if self.source_square is None:
+            if piece is None or piece.color!=self.player_color:
+                self._announce(description); return
+            self.source_square=square; self._announce(f"Selected {chess.square_name(square)}. Choose the destination."); return
+        source=self.source_square; self.source_square=None
+        moves=[m for m in self.position.legal_moves if m.from_square==source and m.to_square==square]
+        if not moves: self._announce("Illegal move. Select the piece and destination again."); return
+        move=next((m for m in moves if m.promotion==chess.QUEEN),moves[0])
+        san=self.position.san(move); expected=self.line[self.index]
+        self.attempts+=1
+        if san!=expected:
+            self.errors+=1; self._announce(f"That is legal, but the repertoire move is {expected}. Try again."); return
+        self.position.push(move); self.index+=1; self.board.set_position(self.position.fen(),move)
+        self._announce(f"Correct repertoire move: {san}."); self._advance_line()
+
+    def _finish(self,_event):
+        if not self.saved and (self.attempts or self.completed):
+            try:
+                self.database.record_repertoire_practice(
+                    self.item["id"],self.attempts,self.errors,int((time.monotonic()-self.started)*1000),
+                    completed=self.completed,
+                )
+                self.saved=True
+            except (ValueError,KeyError,sqlite3.Error) as exc:
+                wx.MessageBox(str(exc),"Could not save practice progress",wx.OK|wx.ICON_ERROR,self); return
+        self.EndModal(wx.ID_OK)
