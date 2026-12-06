@@ -28,6 +28,7 @@ The application targets 64-bit Windows 10 and 11. It is not currently packaged f
 | **Library** | Store games in SQLite, import large PGNs, page through search results, compare players and selected games, filter by tags/collections/events, find and merge duplicate records, and export PGNs. |
 | **Opening preparation** | Maintain White and Black repertoires, add validated lines from a game or SAN, save preparation notes, review imported opponent tendencies, and rehearse lines on the accessible board. |
 | **Training** | Save tactics, endgames, strategy, defense, and calculation exercises from game positions. Practice legal moves on the board and track attempts and success over time. |
+| **Learn chess** | Follow 19 detailed lessons from board coordinates and rules through tactics and endgames. Retry accessible board challenges and save lesson progress locally; finishing each lesson unlocks the next. |
 | **Tournament desk** | Create events, plan rounds and opponents, link imported games, track results/review status, open the linked game review, and prepare from saved opponent games. |
 | **Personal coaching** | Save position-linked notes and measurable improvement goals, compare reviewed-game progress, choose response style and detail, and set custom instructions. |
 | **Speech** | Use NVDA's voice for chess and interface announcements when available, Piper HFC Female English (US) for AI commentary, and offline speech recognition for local push-to-talk moves. |
@@ -54,7 +55,7 @@ The application targets 64-bit Windows 10 and 11. It is not currently packaged f
 
 Use **File → Board keyboard shortcuts** to review or customize board bindings. The [keyboard guide](docs/keyboard_shortcuts.md) covers global shortcuts too.
 
-The main workspace presents library and study counts in an at-a-glance dashboard. The [Professional workflows guide](docs/professional_workflows.md) explains player comparison, repertoire setup and practice, and the other study tools.
+The main workspace presents library and study counts in an at-a-glance dashboard, including completed chess lessons. Choose **Teach me** to open the guided course. The [Professional workflows guide](docs/professional_workflows.md) explains player comparison, repertoire setup and practice, and the other study tools.
 
 ## Your games and privacy
 

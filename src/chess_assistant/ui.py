@@ -29,6 +29,7 @@ from .chess_data import (
     parse_pgn,
     parse_pgns,
 )
+from .chess_lessons import LESSONS, TEACHER_CHECKS
 from .comparison import build_game_comparison_report, build_postgame_history_comparison
 from .credentials import CredentialStore
 from .database import GameDatabase
@@ -2387,6 +2388,12 @@ class ChessFrame(wx.Frame):
 
     def _show_training_workspace(self, _event):
         dialog = TrainingWorkspaceDialog(self, self.database)
+        dialog.ShowModal()
+        dialog.Destroy()
+        self._update_library_metrics()
+
+    def _show_teach_me(self, _event):
+        dialog = ChessLessonsDialog(self, self.database)
         dialog.ShowModal()
         dialog.Destroy()
         self._update_library_metrics()
@@ -7601,11 +7608,12 @@ class DashboardDialog(AccessibleDialog):
         overview.SetFont(overview_font)
         root.Add(overview, 0, wx.LEFT | wx.RIGHT | wx.TOP, 12)
         metric_values = metrics or {}
-        grid = wx.FlexGridSizer(rows=2, cols=3, vgap=8, hgap=8)
-        grid.AddGrowableCol(0, 1); grid.AddGrowableCol(1, 1); grid.AddGrowableCol(2, 1)
+        grid = wx.FlexGridSizer(rows=2, cols=4, vgap=8, hgap=8)
+        grid.AddGrowableCol(0, 1); grid.AddGrowableCol(1, 1); grid.AddGrowableCol(2, 1); grid.AddGrowableCol(3, 1)
         for key, label in (("games", "Saved games"), ("players", "Players in library"),
                            ("reviewed_games", "Games reviewed"), ("opening_lines", "Saved repertoire lines"),
-                           ("training_positions", "Training exercises"), ("tournaments", "Tournament events")):
+                           ("training_positions", "Training exercises"), ("tournaments", "Tournament events"),
+                           ("lessons_completed", "Chess lessons completed")):
             card = wx.StaticBoxSizer(wx.VERTICAL, panel, label)
             value_text = f"{int(metric_values[key]):,}" if key in metric_values else "Loading"
             value = wx.StaticText(panel, label=value_text)
@@ -7619,6 +7627,7 @@ class DashboardDialog(AccessibleDialog):
         root.Add(grid, 0, wx.EXPAND | wx.ALL, 10)
         actions = wx.BoxSizer(wx.HORIZONTAL)
         for label, name, handler in (
+            ("Teach me", "Learn chess with guided lessons and accessible practice", "_show_teach_me"),
             ("Import games", "Import PGN games", "_import_pgn"),
             ("Saved repertoire", "Open saved opening lines", "_show_saved_repertoire"),
             ("Training", "Open training exercises", "_show_training_workspace"),
@@ -7964,6 +7973,231 @@ class TrainingPositionSetupDialog(AccessibleDialog):
         prompt = self.prompt.GetValue().strip()
         line = self.solution.GetValue().replace("\n", " ").split()
         return prompt, line, self.theme.GetStringSelection()
+
+
+class ChessLessonsDialog(AccessibleDialog):
+    """Sequential chess course with narrated lessons and persistent board practice."""
+
+    def __init__(self, parent, database):
+        super().__init__(parent, title="Teach me chess", size=(1040, 760))
+        self.database = database
+        self.progress = database.get_chess_lesson_progress([lesson["id"] for lesson in LESSONS])
+        panel = wx.Panel(self)
+        root = wx.BoxSizer(wx.VERTICAL)
+        root.Add(wx.StaticText(panel, label=(
+            "Learn in order: read each lesson, then complete its board challenge. Correct moves are counted and saved. "
+            "Finish a lesson to unlock the next one. Use the arrow keys and Enter on the board."
+        )), 0, wx.ALL | wx.EXPAND, 10)
+        body = wx.BoxSizer(wx.HORIZONTAL)
+        self.tree = wx.TreeCtrl(panel, style=wx.TR_HAS_BUTTONS | wx.TR_SINGLE | wx.TR_DEFAULT_STYLE)
+        self.tree.SetName("Chess course lessons and completion status")
+        self.tree.SetMinSize((320, 520))
+        self._lesson_items = {}
+        self._item_lessons = {}
+        course_root = self.tree.AddRoot("Chess course")
+        roots = {}
+        for index, lesson in enumerate(LESSONS):
+            if lesson["unit"] not in roots:
+                roots[lesson["unit"]] = self.tree.AppendItem(course_root, lesson["unit"])
+            status = self.progress[lesson["id"]]
+            previous_done = index == 0 or bool(self.progress[LESSONS[index - 1]["id"]]["completed"])
+            prefix = "Completed: " if status["completed"] else ("Available: " if previous_done else "Locked: ")
+            item = self.tree.AppendItem(roots[lesson["unit"]], prefix + lesson["title"])
+            self.tree.SetItemData(item, wx.TreeItemData(lesson["id"]))
+            self._lesson_items[lesson["id"]] = item
+            self._item_lessons[item.GetID()] = lesson
+        self.tree.ExpandAll()
+        self.tree.Bind(wx.EVT_TREE_SEL_CHANGED, self._select_lesson)
+        self.tree.Bind(wx.EVT_TREE_ITEM_ACTIVATED, self._start_selected)
+        self.tree.Bind(wx.EVT_KEY_DOWN, self._tree_key_down)
+        body.Add(self.tree, 0, wx.ALL | wx.EXPAND, 8)
+        right = wx.BoxSizer(wx.VERTICAL)
+        self.progress_label = wx.StaticText(panel, label="")
+        self.progress_label.SetName("Chess course completion and answer count")
+        right.Add(self.progress_label, 0, wx.ALL | wx.EXPAND, 8)
+        self.article = wx.TextCtrl(panel, style=wx.TE_MULTILINE | wx.TE_READONLY | wx.TE_WORDWRAP)
+        self.article.SetName("Selected chess lesson explanation")
+        right.Add(self.article, 1, wx.ALL | wx.EXPAND, 8)
+        actions = wx.BoxSizer(wx.HORIZONTAL)
+        self.practice_button = wx.Button(panel, label="Practice lesson")
+        self.practice_button.SetName("Start the selected lesson's accessible chessboard challenge")
+        self.practice_button.Bind(wx.EVT_BUTTON, self._start_selected)
+        actions.Add(self.practice_button, 0, wx.RIGHT, 8)
+        close = wx.Button(panel, wx.ID_OK, "Close")
+        close.Bind(wx.EVT_BUTTON, lambda _event: self.EndModal(wx.ID_OK))
+        actions.Add(close, 0)
+        right.Add(actions, 0, wx.ALIGN_RIGHT | wx.ALL, 8)
+        body.Add(right, 1, wx.EXPAND)
+        root.Add(body, 1, wx.EXPAND | wx.LEFT | wx.RIGHT, 4)
+        panel.SetSizer(root)
+        first = next((lesson for lesson in LESSONS
+                      if not self.progress[lesson["id"]]["completed"]
+                      and (lesson is LESSONS[0] or self.progress[LESSONS[LESSONS.index(lesson)-1]["id"]]["completed"])),
+                     LESSONS[-1])
+        self.tree.SelectItem(self._lesson_items[first["id"]])
+        self.tree.SetFocus()
+
+    def _selected_lesson(self):
+        item = self.tree.GetSelection()
+        return self._item_lessons.get(item.GetID()) if item and item.IsOk() else None
+
+    def _tree_key_down(self, event):
+        if event.GetKeyCode() in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER):
+            self._start_selected(event)
+            return
+        event.Skip()
+
+    def _select_lesson(self, _event):
+        lesson = self._selected_lesson()
+        if not lesson:
+            self.practice_button.Disable()
+            self.article.ChangeValue("Choose a lesson from the tree.")
+            return
+        index = LESSONS.index(lesson)
+        status = self.progress[lesson["id"]]
+        unlocked = index == 0 or bool(self.progress[LESSONS[index - 1]["id"]]["completed"])
+        self.practice_button.Enable(unlocked)
+        if not unlocked:
+            self.article.ChangeValue("This lesson is locked. Complete the previous lesson's board challenge to unlock it.")
+            self.progress_label.SetLabel(f"Locked lesson {index + 1} of {len(LESSONS)}.")
+            return
+        state = "Completed" if status["completed"] else "Ready to learn"
+        self.progress_label.SetLabel(
+            f"{lesson['unit']}  |  Lesson {index + 1} of {len(LESSONS)}  |  {state}  |  "
+            f"{status['correct_answers']} correct answers, {status['attempts']} attempts"
+        )
+        guided_review = TEACHER_CHECKS.get(lesson["id"], "")
+        self.article.ChangeValue(
+            f"{lesson['title']}\n\n{lesson['summary']}\n\n{lesson['text']}\n\n{guided_review}"
+        )
+
+    def _start_selected(self, _event):
+        lesson = self._selected_lesson()
+        if not lesson:
+            return
+        index = LESSONS.index(lesson)
+        previous_id = LESSONS[index - 1]["id"] if index else None
+        if previous_id and not self.progress[previous_id]["completed"]:
+            self._announce("Complete the previous lesson first.")
+            return
+        dialog = LessonPracticeDialog(self, lesson, self.database, previous_id)
+        dialog.ShowModal()
+        dialog.Destroy()
+        self.progress = self.database.get_chess_lesson_progress([item["id"] for item in LESSONS])
+        self.tree.SetItemText(self._lesson_items[lesson["id"]],
+                              ("Completed: " if self.progress[lesson["id"]]["completed"] else "Available: ") + lesson["title"])
+        self._select_lesson(None)
+        if index + 1 < len(LESSONS) and self.progress[lesson["id"]]["completed"]:
+            next_lesson = LESSONS[index + 1]
+            self.tree.SetItemText(self._lesson_items[next_lesson["id"]], "Available: " + next_lesson["title"])
+            self.tree.SelectItem(self._lesson_items[next_lesson["id"]])
+
+    def _announce(self, message):
+        frame = self.GetParent()
+        if hasattr(frame, "announce_to_screen_reader"):
+            frame.announce_to_screen_reader(message)
+
+
+class LessonPracticeDialog(AccessibleDialog):
+    """Keyboard accessible, retryable lesson challenge that saves every answer."""
+
+    def __init__(self, parent, lesson, database, previous_lesson_id):
+        super().__init__(parent, title=f"Practice: {lesson['title']}", size=(650, 740))
+        self.lesson = lesson
+        self.database = database
+        self.previous_lesson_id = previous_lesson_id
+        self.position = chess.Board(lesson["fen"])
+        self.solution = list(lesson["solution"])
+        self.line_index = 0
+        self.source_square = None
+        self.completed = False
+        self._started = time.monotonic()
+        panel = wx.Panel(self)
+        root = wx.BoxSizer(wx.VERTICAL)
+        root.Add(wx.StaticText(panel, label=lesson["prompt"]), 0, wx.ALL | wx.EXPAND, 10)
+        self.status = wx.TextCtrl(panel, style=wx.TE_MULTILINE | wx.TE_READONLY | wx.TE_WORDWRAP)
+        self.status.SetName("Lesson challenge instructions, answer count, and feedback")
+        root.Add(self.status, 0, wx.ALL | wx.EXPAND, 8)
+        self.board = ChessBoardPanel(panel, announce=self._announce, square_selected=self._select_square)
+        self.board.SetName("Chess lesson practice board; arrows explore squares, Enter selects source and destination")
+        self.board.set_position(self.position.fen())
+        root.Add(self.board, 1, wx.ALL | wx.ALIGN_CENTER, 8)
+        self.close_button = wx.Button(panel, wx.ID_OK, "Finish practice")
+        self.close_button.Bind(wx.EVT_BUTTON, lambda _event: self.EndModal(wx.ID_OK))
+        root.Add(self.close_button, 0, wx.ALIGN_RIGHT | wx.ALL, 8)
+        panel.SetSizer(root)
+        self._announce(f"{lesson['prompt']} White to move. Use arrows to explore; press Enter on a piece, then its destination.")
+        self.board.squares[self.board._cursor_square].SetFocus()
+
+    def _announce(self, message):
+        self.status.ChangeValue(message)
+        frame = self.GetParent()
+        if hasattr(frame, "_announce"):
+            frame._announce(message)
+
+    def _select_square(self, square, description):
+        if self.completed:
+            self._announce("This lesson is complete. Close practice to continue.")
+            return
+        piece = self.position.piece_at(square)
+        if self.source_square is None:
+            if piece is None or piece.color != self.position.turn:
+                self._announce(description)
+                return
+            self.source_square = square
+            self._announce(f"Selected {chess.square_name(square)}. Select a destination square.")
+            return
+        source, self.source_square = self.source_square, None
+        candidates = [move for move in self.position.legal_moves
+                      if move.from_square == source and move.to_square == square]
+        if not candidates:
+            _play_ui_sound("Error")
+            self._announce("That move is not legal. Select a piece and destination again.")
+            return
+        move = next((move for move in candidates if move.promotion == chess.QUEEN), candidates[0])
+        san = self.position.san(move)
+        expected = self.solution[self.line_index]
+        try:
+            progress = self.database.record_chess_lesson_answer(
+                self.lesson["id"], previous_lesson_id=self.previous_lesson_id,
+                correct=(san == expected), complete=(san == expected and self.line_index == len(self.solution) - 1),
+            )
+        except (ValueError, sqlite3.Error) as exc:
+            log.exception("Could not save chess lesson progress")
+            self._announce(f"Could not save this answer: {exc}")
+            return
+        if san != expected:
+            _play_ui_sound("Error")
+            self._announce(f"{san} is legal, but this is not the lesson answer. Try again. "
+                           f"Correct answers: {progress['correct_answers']}; attempts: {progress['attempts']}.")
+            return
+        self.position.push(move)
+        self.line_index += 1
+        self.board.set_position(self.position.fen(), move)
+        _play_ui_sound("Move")
+        # The opponent's scripted answer is played automatically. The learner
+        # must choose each of their own moves, and every answer is stored.
+        while self.line_index < len(self.solution) and self.position.turn != chess.WHITE:
+            reply_san = self.solution[self.line_index]
+            try:
+                reply = self.position.parse_san(reply_san)
+            except ValueError:
+                log.error("Invalid scripted reply %r in lesson %s", reply_san, self.lesson["id"])
+                self._announce("This lesson's saved reply is invalid. Please report the lesson title.")
+                return
+            self.position.push(reply)
+            self.line_index += 1
+            self.board.set_position(self.position.fen(), reply)
+            _play_ui_sound("Move")
+        if self.line_index >= len(self.solution):
+            self.completed = True
+            _play_ui_sound("Victory")
+            self._announce(f"Lesson complete: {self.lesson['title']}. Correct answers: {progress['correct_answers']}; "
+                           f"attempts: {progress['attempts']}. Your progress is saved. The next lesson is unlocked.")
+        else:
+            self._announce(f"Correct. The opponent replied {self.solution[self.line_index - 1]}. "
+                           f"Your next move is position {self.line_index + 1} of {len(self.solution)}. "
+                           f"Correct answers: {progress['correct_answers']}; attempts: {progress['attempts']}.")
 
 
 class TrainingWorkspaceDialog(AccessibleDialog):

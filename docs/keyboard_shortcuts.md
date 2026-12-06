@@ -58,5 +58,6 @@ While reviewing a saved game, toggle **AI commentary while reviewing** or press 
 - Escape: close a board or dialog and return to the previous view.
 - Ctrl+T: open the training workspace.
 - Ctrl+Shift+T: open tournament preparation and round tracking.
+- From the dashboard, select **Teach me** to open the course. Use Up/Down to select a lesson and Enter to start its challenge; lesson boards use arrows and Enter for source/destination moves.
 
 In the library, use **Next 200 games** and **Previous 200 games** to page through large databases. In training and opening practice, use the same arrow-key square navigation and Enter on source/destination as the game board.

@@ -37,6 +37,10 @@ After **Analyze whole game** finishes, Chess Assistant automatically creates up 
 
 Open **File → Training workspace** to filter by theme, practice an exercise, review recent attempts, and compare total attempts, successes, and success rate. The exercise board uses the same accessible square names, arrow-key navigation, and Enter-to-move interaction as game replay.
 
+## Guided chess course
+
+Choose **Teach me** on the dashboard for the sequential 19-lesson course. The lesson tree marks topics completed, available, or locked. Read each explanation in the read-only pane, then start its board challenge. Use arrow keys to explore squares and Enter on a piece followed by its destination. Incorrect legal moves can be retried; correct moves and attempts are saved to the SQLite lesson-progress table. Completing the line completes the lesson and unlocks the next topic. The course covers coordinates and algebraic notation, chess rules and piece values, all pieces and special pawn moves, tactical patterns, and pawn, rook, queen, bishop, and knight endings. The rules lesson links to FIDE's official Laws of Chess.
+
 ## Tournament preparation and round tracking
 
 Open **File → Tournament preparation and rounds** and create an event with dates, venue/link, player, and notes. Add or update rounds with an opponent, color, result, status, notes, and optional linked game ID. Select a linked round to open its saved game board and post-game review; mark it reviewed when finished. Delete an event only after confirming; imported games remain in the library.

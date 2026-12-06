@@ -19,7 +19,7 @@ import chess
 
 from .chess_data import ParsedGame
 
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 STANDARD_FEN = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
 _T = TypeVar("_T")
 
@@ -319,6 +319,20 @@ class GameDatabase:
                 CREATE INDEX games_white_nocase_idx ON games(white COLLATE NOCASE);
                 CREATE INDEX games_black_nocase_idx ON games(black COLLATE NOCASE);
                 PRAGMA user_version = 9;
+                COMMIT;
+            """)
+            version = 9
+        if version == 9:
+            self.connection.executescript("""BEGIN IMMEDIATE;
+                CREATE TABLE lesson_progress (
+                    lesson_id TEXT PRIMARY KEY,
+                    attempts INTEGER NOT NULL DEFAULT 0 CHECK(attempts >= 0),
+                    correct_answers INTEGER NOT NULL DEFAULT 0 CHECK(correct_answers >= 0),
+                    completed INTEGER NOT NULL DEFAULT 0 CHECK(completed IN (0,1)),
+                    completed_at TEXT,
+                    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                );
+                PRAGMA user_version = 10;
                 COMMIT;
             """)
 
@@ -649,6 +663,7 @@ class GameDatabase:
             "training_positions": {"id", "fen", "prompt", "solution_san", "source_game_id", "source_ply", "theme"},
             "training_attempts": {"id", "position_id", "attempted_san", "solved", "duration_ms"},
             "coach_journal": {"id", "kind", "title", "body", "status", "game_id", "fen"},
+            "lesson_progress": {"lesson_id", "attempts", "correct_answers", "completed", "completed_at"},
         }
         for table, columns in required.items():
             actual = {row["name"] for row in self.connection.execute(f"PRAGMA table_info({table})")}
@@ -1689,6 +1704,9 @@ class GameDatabase:
             )
         """).fetchone()[0])
         reviewed = int(self.connection.execute("SELECT COUNT(DISTINCT game_id) FROM move_reviews").fetchone()[0])
+        lessons_completed = int(self.connection.execute(
+            "SELECT COUNT(*) FROM lesson_progress WHERE completed=1"
+        ).fetchone()[0])
         return {
             "games": int(self.connection.execute("SELECT COUNT(*) FROM games").fetchone()[0]),
             "players": players,
@@ -1696,7 +1714,54 @@ class GameDatabase:
             "opening_lines": int(self.connection.execute("SELECT COUNT(*) FROM repertoire_entries").fetchone()[0]),
             "training_positions": int(self.connection.execute("SELECT COUNT(*) FROM training_positions").fetchone()[0]),
             "tournaments": int(self.connection.execute("SELECT COUNT(*) FROM tournaments").fetchone()[0]),
+            "lessons_completed": lessons_completed,
         }
+
+    @_database_locked
+    def get_chess_lesson_progress(self, lesson_ids: list[str]) -> dict[str, dict[str, Any]]:
+        """Return saved lesson status, filling in untouched lessons as locked defaults."""
+        if not lesson_ids or any(not item or len(item) > 80 for item in lesson_ids):
+            raise ValueError("A valid chess lesson list is required.")
+        rows = self.connection.execute(
+            "SELECT lesson_id,attempts,correct_answers,completed,completed_at FROM lesson_progress"
+        ).fetchall()
+        saved = {row["lesson_id"]: dict(row) for row in rows}
+        return {lesson_id: saved.get(lesson_id, {
+            "lesson_id": lesson_id, "attempts": 0, "correct_answers": 0,
+            "completed": 0, "completed_at": None,
+        }) for lesson_id in lesson_ids}
+
+    @_database_locked
+    def record_chess_lesson_answer(self, lesson_id: str, *, previous_lesson_id: str | None,
+                                   correct: bool, complete: bool = False) -> dict[str, Any]:
+        """Persist each answer and unlock completion only after the previous lesson."""
+        lesson_id = lesson_id.strip()
+        if not lesson_id or len(lesson_id) > 80:
+            raise ValueError("Lesson identifier is invalid.")
+        if complete and not correct:
+            raise ValueError("A lesson can only be completed by a correct answer.")
+        with self.connection:
+            if previous_lesson_id:
+                previous = self.connection.execute(
+                    "SELECT completed FROM lesson_progress WHERE lesson_id=?", (previous_lesson_id,)
+                ).fetchone()
+                if not previous or not previous["completed"]:
+                    raise ValueError("Complete the previous lesson before saving progress here.")
+            self.connection.execute("""
+                INSERT INTO lesson_progress(lesson_id,attempts,correct_answers,completed,completed_at)
+                VALUES (?,1,?,?,CASE WHEN ? THEN CURRENT_TIMESTAMP ELSE NULL END)
+                ON CONFLICT(lesson_id) DO UPDATE SET
+                    attempts=lesson_progress.attempts+1,
+                    correct_answers=lesson_progress.correct_answers+excluded.correct_answers,
+                    completed=MAX(lesson_progress.completed,excluded.completed),
+                    completed_at=CASE WHEN excluded.completed=1 THEN COALESCE(lesson_progress.completed_at,CURRENT_TIMESTAMP)
+                                      ELSE lesson_progress.completed_at END,
+                    updated_at=CURRENT_TIMESTAMP
+            """, (lesson_id, int(bool(correct)), int(bool(complete)), int(bool(complete))))
+        return dict(self.connection.execute(
+            "SELECT lesson_id,attempts,correct_answers,completed,completed_at FROM lesson_progress WHERE lesson_id=?",
+            (lesson_id,),
+        ).fetchone())
 
     @_database_locked
     def compare_player_records(self, first_name: str, second_name: str) -> dict[str, Any]:

@@ -2,6 +2,12 @@
 
 Notable changes to Chess Assistant are recorded here.
 
+## 0.4.3
+
+- Add a dashboard chess-teaching workspace with 19 sequenced lessons and accessible move challenges.
+- Save answer counts and completions in SQLite; completing a lesson unlocks the next topic.
+- Add retry, progress feedback, move/error/completion sounds, and course completion on the dashboard.
+
 ## Unreleased
 
 - Set `%APPDATA%\ChessAssistant` as the default data directory. Existing `%APPDATA%\NVDAChessAssistant` profiles and stored credentials continue to work without moving user data.

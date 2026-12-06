@@ -42,6 +42,12 @@ Keep speech enabled under **File → Speech and accessibility settings**. Chess 
 
 See [keyboard shortcuts](keyboard_shortcuts.md) and [installation](installation.md).
 
+## Teach me chess
+
+Choose **Teach me** on the dashboard to open the guided course. The lesson tree groups 19 ordered lessons into fundamentals, pieces and special rules, tactics, and endgames. Select an available lesson to read its teacher-style explanation in a read-only text area. The first lessons cover files, ranks, square names, and algebraic notation; later topics include piece values and movement, FIDE basics, castling, en passant, promotion, forks, double attacks, pins, skewers, discovered attacks, deflection, zwischenzug, checkmate, and endgames. The rules lesson links to the official [FIDE Laws of Chess](https://handbook.fide.com/chapter/e012023).
+
+Choose **Practice lesson** or press Enter on the selected topic. The board uses the same arrow-key square navigation and Enter on source and destination as other Chess Assistant boards. Scripted opponent replies play automatically. An incorrect legal move gives an error sound and lets you retry; illegal moves are rejected. Correct moves and attempts are counted and saved in the local SQLite library. Completing the full line completes the lesson and unlocks the next topic. Close practice to return to the lesson tree. Dashboard metrics show completed lessons. Progress persists across app restarts and is included in normal SQLite backups.
+
 ## Professional study workspace
 
 The main window shows library and study totals and includes quick access to saved repertoire, opening performance, training, and tournament preparation. Use **Compare players…** to compare two exact names from imported PGNs, or select rows and use **File → Compare selected games** for game-by-game comparison. **My saved repertoire** has instructions at the top: save a line from a replay board with **Save opening line**, or create one in the repertoire screen with **Add line by SAN…**. Select the row to read its move sequence and notes, then choose **Practice selected line** to launch its accessible board. Training exercises are generated after whole-game Stockfish reviews; the training screen can find older reviewed errors and missed chances with **Generate from reviewed games**. The workspace also includes tournament round preparation, tags and collections, duplicate merging, and personal coach notes/goals. Detailed operation is in the [professional workflows guide](professional_workflows.md).
