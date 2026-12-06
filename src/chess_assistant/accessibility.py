@@ -12,6 +12,7 @@ import tempfile
 import time
 import wave
 from pathlib import Path
+from collections.abc import Callable
 
 log = logging.getLogger(__name__)
 
@@ -41,6 +42,7 @@ class WindowsAccessibilityOutput:
         self._client = self._load_controller_client(self._nvda_process_root)
         self._speech_queue: queue.Queue[tuple[str, str, str, str | None] | None] = queue.Queue()
         self._speech_thread: threading.Thread | None = None
+        self.on_speech_error: Callable[[str, str, str], None] | None = None
 
     @staticmethod
     def _load_controller_client(process_root: Path | None = None):
@@ -201,7 +203,13 @@ class WindowsAccessibilityOutput:
                         finally:
                             Path(wav_path).unlink(missing_ok=True)
                         continue
-                    except Exception:
+                    except Exception as exc:
                         log.warning("Piper speech synthesis failed", exc_info=True)
+                        callback = self.on_speech_error
+                        if callback is not None:
+                            try:
+                                callback(engine, text, str(exc))
+                            except Exception:
+                                log.debug("Piper speech error callback failed", exc_info=True)
         except Exception:
             log.debug("Piper speech output is unavailable", exc_info=True)

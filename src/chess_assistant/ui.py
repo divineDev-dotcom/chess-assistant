@@ -385,6 +385,7 @@ class ChessFrame(wx.Frame):
         super().__init__(None, title="Chess Assistant", size=(760, 520))
         self.database = database
         self._accessibility_output = WindowsAccessibilityOutput()
+        self._accessibility_output.on_speech_error = self._on_piper_speech_error
         self._registered_windows_hotkeys = []
         if not database.get_setting("engine.path", ""):
             bundled_engine = bundled_stockfish_path()
@@ -975,8 +976,33 @@ class ChessFrame(wx.Frame):
             priority = "normal"
         from .accessibility import bundled_voice_asset
         voice_model = bundled_voice_asset("en_US-libritts-high.onnx")
-        return self._accessibility_output.announce_with_piper(
+        if not voice_model.is_file():
+            self.status.SetLabel("AI commentary was generated, but the bundled Piper voice model is missing.")
+            return False
+        queued = self._accessibility_output.announce_with_piper(
             text, priority=priority, voice_model=str(voice_model) if voice_model.is_file() else None,
+        )
+        if not queued:
+            self.status.SetLabel("AI commentary was generated, but Piper speech could not be queued.")
+        return queued
+
+    def _on_piper_speech_error(self, engine, text, error):
+        wx.CallAfter(self._finish_piper_speech_error, engine, text, error)
+
+    def _finish_piper_speech_error(self, engine, text, error):
+        if self._closing or self.IsBeingDeleted():
+            return
+        client = self._accessibility_output._client
+        delivered_to_nvda = False
+        if client is not None:
+            try:
+                if client.nvdaController_testIfRunning() == 0:
+                    delivered_to_nvda = client.nvdaController_speakText(text) == 0
+            except (OSError, AttributeError):
+                log.debug("NVDA fallback speech failed", exc_info=True)
+        self.status.SetLabel(
+            "Piper speech failed; commentary was sent to NVDA." if delivered_to_nvda
+            else f"Piper speech failed ({engine}): {error}. Commentary text is available in its output field."
         )
 
     def announce_to_screen_reader(self, text, *, force=False):
