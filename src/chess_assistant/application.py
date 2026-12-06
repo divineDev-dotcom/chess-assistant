@@ -48,6 +48,9 @@ def save_database_path(path: str | Path) -> Path:
 
 
 def main() -> None:
+    from .startup_errors import install_global_exception_handlers, report_exception
+
+    install_global_exception_handlers()
     try:
         import wx
     except ImportError as exc:
@@ -57,10 +60,28 @@ def main() -> None:
 
     class ChessApp(wx.App):
         def OnInit(self):
-            db = GameDatabase(default_database_path())
-            self.frame = ChessFrame(db)
-            self.frame.Show()
-            schedule_startup_view(self.frame)
-            return True
+            try:
+                db = GameDatabase(default_database_path())
+                self.frame = ChessFrame(db)
+                self.frame.Show()
+                schedule_startup_view(self.frame)
+                return True
+            except Exception as exc:
+                import sys
 
-    ChessApp(False).MainLoop()
+                report_exception(type(exc), exc, exc.__traceback__, context="Chess Assistant failed to start")
+                return False
+
+        def OnExceptionInMainLoop(self):
+            import sys
+
+            exc_type, exc, tb = sys.exc_info()
+            if exc_type is not None:
+                report_exception(exc_type, exc, tb, context="Chess Assistant UI error")
+            return False
+
+    try:
+        ChessApp(False).MainLoop()
+    except Exception as exc:
+        report_exception(type(exc), exc, exc.__traceback__, context="Chess Assistant main loop failed")
+        raise
