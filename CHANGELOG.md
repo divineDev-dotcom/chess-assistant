@@ -2,6 +2,12 @@
 
 Notable changes to Chess Assistant are recorded here.
 
+## 0.4.7
+
+- Fix AI coaching response handling and SDK loading, preserve PGN opening tags in repertoire reports, and accept full 12-character Lichess game links while using public IDs for API calls.
+- Make schema upgrades safe when existing databases already contain later migration objects; update accessibility and library expectations to match the current interface.
+- Keep package installation compatible with current setuptools by using the SPDX license declaration without the superseded license classifier.
+
 ## 0.4.6
 
 - Remove the obsolete license classifier that caused modern setuptools to reject package installation in GitHub Actions.

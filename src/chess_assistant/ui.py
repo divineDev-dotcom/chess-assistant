@@ -7284,7 +7284,7 @@ class GeneralSettingsDialog(AccessibleDialog):
         self.announcement_priority = wx.Choice(panel, choices=[
             "Normal", "Next (after the current utterance)", "Now (interrupt low-priority speech)",
         ])
-        self.announcement_priority.SetName("Speech priority for Chess Assistant announcements")
+        self.announcement_priority.SetName("Screen reader speech priority for Chess Assistant announcements")
         priorities = ("normal", "next", "now")
         saved_priority = database.get_setting("accessibility.announcement_priority", "normal")
         self.announcement_priority.SetSelection(priorities.index(saved_priority) if saved_priority in priorities else 0)

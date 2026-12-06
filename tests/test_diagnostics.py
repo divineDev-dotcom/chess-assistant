@@ -10,7 +10,7 @@ def test_diagnostics_reports_library_health_without_secrets_or_paths(tmp_path):
     report = collect_diagnostics(db)
 
     assert "Database quick check: ok" in report
-    assert "Database schema version: 6" in report
+    assert "Database schema version: 10" in report
     assert "Saved games: 0" in report
     assert "Configured Stockfish executable exists: False" in report
     assert "Credential values: not included" in report

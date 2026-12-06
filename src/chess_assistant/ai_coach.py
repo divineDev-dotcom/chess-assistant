@@ -12,8 +12,6 @@ import chess
 from .chess_data import validate_fen
 
 
-_OPENAI_CLASS = None
-
 PROMPT_PRESETS = {
     "coach": "Act as a clear, supportive chess coach. Explain plans in accessible language, point out the most important tactical idea, and give one practical recommendation.",
     "super_gm": "Analyze at grandmaster strength. Prioritize concrete candidate moves, forcing lines, strategic plans, and the opponent's strongest reply. Separate verified engine evidence from your own reasoning.",
@@ -65,12 +63,7 @@ def _position_snapshot(fen: str) -> dict:
 
 def _load_openai_class():
     """Load the OpenAI-compatible SDK from the standalone Python environment."""
-    global _OPENAI_CLASS
-    if _OPENAI_CLASS is not None:
-        return _OPENAI_CLASS
-
-    _OPENAI_CLASS = importlib.import_module("openai").OpenAI
-    return _OPENAI_CLASS
+    return importlib.import_module("openai").OpenAI
 
 
 @dataclass(frozen=True)
@@ -188,8 +181,9 @@ class AICoach:
                     if not chunk.choices:
                         continue
                     choice = chunk.choices[0]
-                    if choice.finish_reason:
-                        finish_reason = choice.finish_reason
+                    chunk_finish_reason = getattr(choice, "finish_reason", None)
+                    if chunk_finish_reason:
+                        finish_reason = chunk_finish_reason
                     content = self._plain_text(choice.delta.content)
                     if content:
                         parts.append(content)
@@ -204,7 +198,7 @@ class AICoach:
             response = self._client.chat.completions.create(**request)
             if response.choices:
                 choice = response.choices[0]
-                finish_reason = choice.finish_reason
+                finish_reason = getattr(choice, "finish_reason", None)
                 answer = self._plain_text(choice.message.content)
                 if not answer and getattr(choice.message, "refusal", None):
                     answer = f"The AI provider declined this request: {choice.message.refusal}"

@@ -205,36 +205,36 @@ class GameDatabase:
             """)
             version = 6
         if version == 6:
-            self.connection.executescript("""BEGIN IMMEDIATE;
-                ALTER TABLE analysis_candidates ADD COLUMN perspective TEXT NOT NULL DEFAULT 'unknown'
-                    CHECK(perspective IN ('white', 'black', 'unknown'));
-                CREATE INDEX analysis_candidates_position_idx
-                    ON analysis_candidates(game_id, ply, perspective, depth DESC, rank ASC);
-                PRAGMA user_version = 7;
-                COMMIT;
-            """)
+            columns = {row["name"] for row in self.connection.execute("PRAGMA table_info(analysis_candidates)")}
+            with self.connection:
+                if "perspective" not in columns:
+                    self.connection.execute("""ALTER TABLE analysis_candidates ADD COLUMN perspective TEXT NOT NULL DEFAULT 'unknown'
+                        CHECK(perspective IN ('white', 'black', 'unknown'))""")
+                self.connection.execute("""CREATE INDEX IF NOT EXISTS analysis_candidates_position_idx
+                    ON analysis_candidates(game_id, ply, perspective, depth DESC, rank ASC)""")
+                self.connection.execute("PRAGMA user_version = 7")
             version = 7
         if version == 7:
             self.connection.executescript("""BEGIN IMMEDIATE;
-                CREATE TABLE game_tags (
+                CREATE TABLE IF NOT EXISTS game_tags (
                     game_id INTEGER NOT NULL REFERENCES games(id) ON DELETE CASCADE,
                     tag TEXT NOT NULL COLLATE NOCASE,
                     PRIMARY KEY(game_id, tag)
                 );
-                CREATE INDEX game_tags_lookup_idx ON game_tags(tag COLLATE NOCASE, game_id);
-                CREATE TABLE game_collections (
+                CREATE INDEX IF NOT EXISTS game_tags_lookup_idx ON game_tags(tag COLLATE NOCASE, game_id);
+                CREATE TABLE IF NOT EXISTS game_collections (
                     id INTEGER PRIMARY KEY,
                     name TEXT NOT NULL UNIQUE COLLATE NOCASE,
                     description TEXT NOT NULL DEFAULT '',
                     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
                 );
-                CREATE TABLE collection_games (
+                CREATE TABLE IF NOT EXISTS collection_games (
                     collection_id INTEGER NOT NULL REFERENCES game_collections(id) ON DELETE CASCADE,
                     game_id INTEGER NOT NULL REFERENCES games(id) ON DELETE CASCADE,
                     added_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
                     PRIMARY KEY(collection_id, game_id)
                 );
-                CREATE TABLE tournaments (
+                CREATE TABLE IF NOT EXISTS tournaments (
                     id INTEGER PRIMARY KEY,
                     name TEXT NOT NULL,
                     site TEXT NOT NULL DEFAULT '',
@@ -244,7 +244,7 @@ class GameDatabase:
                     notes TEXT NOT NULL DEFAULT '',
                     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
                 );
-                CREATE TABLE tournament_games (
+                CREATE TABLE IF NOT EXISTS tournament_games (
                     tournament_id INTEGER NOT NULL REFERENCES tournaments(id) ON DELETE CASCADE,
                     game_id INTEGER NOT NULL REFERENCES games(id) ON DELETE CASCADE,
                     round_label TEXT NOT NULL DEFAULT '',
@@ -252,8 +252,8 @@ class GameDatabase:
                     status TEXT NOT NULL DEFAULT 'scheduled' CHECK(status IN ('scheduled','played','reviewed')),
                     PRIMARY KEY(tournament_id, game_id)
                 );
-                CREATE INDEX tournament_games_round_idx ON tournament_games(tournament_id, round_label);
-                CREATE TABLE tournament_rounds (
+                CREATE INDEX IF NOT EXISTS tournament_games_round_idx ON tournament_games(tournament_id, round_label);
+                CREATE TABLE IF NOT EXISTS tournament_rounds (
                     id INTEGER PRIMARY KEY,
                     tournament_id INTEGER NOT NULL REFERENCES tournaments(id) ON DELETE CASCADE,
                     round_label TEXT NOT NULL,
@@ -265,8 +265,8 @@ class GameDatabase:
                     notes TEXT NOT NULL DEFAULT '',
                     UNIQUE(tournament_id, round_label)
                 );
-                CREATE INDEX tournament_rounds_opponent_idx ON tournament_rounds(opponent COLLATE NOCASE);
-                CREATE TABLE training_positions (
+                CREATE INDEX IF NOT EXISTS tournament_rounds_opponent_idx ON tournament_rounds(opponent COLLATE NOCASE);
+                CREATE TABLE IF NOT EXISTS training_positions (
                     id INTEGER PRIMARY KEY,
                     fen TEXT NOT NULL,
                     prompt TEXT NOT NULL,
@@ -276,7 +276,7 @@ class GameDatabase:
                     theme TEXT NOT NULL DEFAULT 'Tactics',
                     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
                 );
-                CREATE TABLE training_attempts (
+                CREATE TABLE IF NOT EXISTS training_attempts (
                     id INTEGER PRIMARY KEY,
                     position_id INTEGER NOT NULL REFERENCES training_positions(id) ON DELETE CASCADE,
                     attempted_san TEXT NOT NULL,
@@ -284,8 +284,8 @@ class GameDatabase:
                     duration_ms INTEGER NOT NULL DEFAULT 0,
                     attempted_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
                 );
-                CREATE INDEX training_attempts_position_idx ON training_attempts(position_id, attempted_at);
-                CREATE TABLE coach_journal (
+                CREATE INDEX IF NOT EXISTS training_attempts_position_idx ON training_attempts(position_id, attempted_at);
+                CREATE TABLE IF NOT EXISTS coach_journal (
                     id INTEGER PRIMARY KEY,
                     kind TEXT NOT NULL CHECK(kind IN ('note','goal')),
                     title TEXT NOT NULL,
@@ -297,10 +297,7 @@ class GameDatabase:
                     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
                     updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
                 );
-                ALTER TABLE repertoire_entries ADD COLUMN notes TEXT NOT NULL DEFAULT '';
-                ALTER TABLE repertoire_entries ADD COLUMN practice_count INTEGER NOT NULL DEFAULT 0;
-                ALTER TABLE repertoire_entries ADD COLUMN last_practiced TEXT;
-                CREATE TABLE repertoire_practice_sessions (
+                CREATE TABLE IF NOT EXISTS repertoire_practice_sessions (
                     id INTEGER PRIMARY KEY,
                     repertoire_id INTEGER NOT NULL REFERENCES repertoire_entries(id) ON DELETE CASCADE,
                     attempted_moves INTEGER NOT NULL,
@@ -309,22 +306,32 @@ class GameDatabase:
                     completed INTEGER NOT NULL DEFAULT 0 CHECK(completed IN (0,1)),
                     practiced_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
                 );
-                CREATE INDEX repertoire_practice_line_idx ON repertoire_practice_sessions(repertoire_id,practiced_at);
+                CREATE INDEX IF NOT EXISTS repertoire_practice_line_idx ON repertoire_practice_sessions(repertoire_id,practiced_at);
                 PRAGMA user_version = 8;
                 COMMIT;
             """)
+            repertoire_columns = {row["name"] for row in self.connection.execute("PRAGMA table_info(repertoire_entries)")}
+            with self.connection:
+                if "notes" not in repertoire_columns:
+                    self.connection.execute("ALTER TABLE repertoire_entries ADD COLUMN notes TEXT NOT NULL DEFAULT ''")
+                if "practice_count" not in repertoire_columns:
+                    self.connection.execute("ALTER TABLE repertoire_entries ADD COLUMN practice_count INTEGER NOT NULL DEFAULT 0")
+                if "last_practiced" not in repertoire_columns:
+                    self.connection.execute("ALTER TABLE repertoire_entries ADD COLUMN last_practiced TEXT")
             version = 8
         if version == 8:
-            self.connection.executescript("""BEGIN IMMEDIATE;
-                CREATE INDEX games_white_nocase_idx ON games(white COLLATE NOCASE);
-                CREATE INDEX games_black_nocase_idx ON games(black COLLATE NOCASE);
-                PRAGMA user_version = 9;
-                COMMIT;
-            """)
+            game_columns = {row["name"] for row in self.connection.execute("PRAGMA table_info(games)")}
+            with self.connection:
+                for column in ("white", "black"):
+                    if column not in game_columns:
+                        self.connection.execute(f"ALTER TABLE games ADD COLUMN {column} TEXT")
+                self.connection.execute("CREATE INDEX IF NOT EXISTS games_white_nocase_idx ON games(white COLLATE NOCASE)")
+                self.connection.execute("CREATE INDEX IF NOT EXISTS games_black_nocase_idx ON games(black COLLATE NOCASE)")
+                self.connection.execute("PRAGMA user_version = 9")
             version = 9
         if version == 9:
             self.connection.executescript("""BEGIN IMMEDIATE;
-                CREATE TABLE lesson_progress (
+                CREATE TABLE IF NOT EXISTS lesson_progress (
                     lesson_id TEXT PRIMARY KEY,
                     attempts INTEGER NOT NULL DEFAULT 0 CHECK(attempts >= 0),
                     correct_answers INTEGER NOT NULL DEFAULT 0 CHECK(correct_answers >= 0),
@@ -1033,7 +1040,8 @@ class GameDatabase:
             eco_value = (row["eco"] or "").strip()
             eco = eco_value if eco_value not in {"-", "?"} else None
             if match is not None:
-                opening, eco = match.name, match.eco
+                opening = opening or match.name
+                eco = eco or match.eco
                 theory_line = list(match.line)
             else:
                 if opening in {"-", "?"}:

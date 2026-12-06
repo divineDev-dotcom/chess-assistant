@@ -145,7 +145,7 @@ def test_general_settings_persist_and_schedule_startup_dashboard(tmp_path, monke
     assert dialog.language.GetName() == "Chess Assistant interface language"
     assert dialog.position_style.GetName() == "Default position announcement detail"
     assert dialog.live_announcements.GetName() == "Announce live moves, status, and spectator analysis"
-    assert dialog.announcement_priority.GetName() == "NVDA speech priority for Chess Assistant announcements"
+    assert dialog.announcement_priority.GetName() == "Screen reader speech priority for Chess Assistant announcements"
     dialog.startup_view.SetSelection(1)
     dialog.position_style.SetSelection(3)
     dialog.live_announcements.SetValue(False)
@@ -184,7 +184,7 @@ def test_library_keyboard_entry_points_have_accessible_names(tmp_path):
     assert frame.import_button.GetLabelText() == "Import PGN…"
     assert frame.games.GetName() == "Saved chess games"
     assert [frame.games.GetColumn(i).GetText() for i in range(frame.games.GetColumnCount())] == [
-        "White", "Black", "Date", "Result", "Opening",
+        "White", "Black", "Date", "Result", "Opening", "Tags",
     ]
     assert frame.status.GetName() == "Status"
 
@@ -387,7 +387,7 @@ def test_accessible_frames_and_dialogs_construct_without_showing(tmp_path, monke
     assert "White king on e1" in replay.position.GetValue()
     assert replay.live_analysis_button.GetName() == "Start Stockfish live analysis of selected local position"
     assert replay.stop_live_analysis_button.GetName() == "Stop Stockfish live analysis"
-    assert replay.live_analysis_output.GetName() == "Live Stockfish analysis updates"
+    assert replay.live_analysis_output.GetName() == "Read-only Stockfish analysis results and live updates"
     assert replay.live_interval.GetName() == "Live Stockfish update interval"
     replay.live_interval.SetSelection(2)
     replay._save_live_interval(None)
@@ -469,7 +469,7 @@ def test_accessible_frames_and_dialogs_construct_without_showing(tmp_path, monke
     dashboard_reports = []
 
     class CapturedDashboard:
-        def __init__(self, _parent, _title, report):
+        def __init__(self, _parent, _title, report, **_kwargs):
             dashboard_reports.append(report)
 
         @staticmethod
