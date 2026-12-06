@@ -882,9 +882,9 @@ class ChessFrame(wx.Frame):
                 coach = AICoach(
                     api_key=api_key, model=model,
                     base_url=self.database.get_setting("ai.endpoint", "") or None,
-                    timeout=int(self.database.get_setting("ai.timeout", "30")),
+                    timeout=min(15, int(self.database.get_setting("ai.timeout", "30"))),
                     temperature=float(temperature) if temperature else None,
-                    max_output_tokens=int(self.database.get_setting("ai.max_output_tokens", "600")),
+                    max_output_tokens=min(120, int(self.database.get_setting("ai.max_output_tokens", "600"))),
                     streaming=self.database.get_setting("ai.streaming", "false").casefold() == "true",
                     custom_instructions=self.database.get_setting("ai.instructions", "") or "",
                     prompt_preset=prompt_preset,
@@ -896,13 +896,9 @@ class ChessFrame(wx.Frame):
                     engine_summary=payload.get("engine_summary"),
                 )
                 answer = coach.ask(
-                    f"Comment on move {payload['move_count']}, {payload['mover']} played {payload['san']}. "
-                    "Follow the selected AI response style and the user's coaching instructions. "
-                    "Explain what matters about this move and the current position, including both sides' plans "
-                    "or concrete continuations when the chosen style calls for them. Use the supplied Stockfish "
-                    "analysis as engine evidence; distinguish it from your own explanation. Ground the response "
-                    "in the exact FEN and PGN, and do not invent engine findings.",
-                    context,
+                    f"Briefly comment on move {payload['move_count']}: {payload['mover']} played {payload['san']}. "
+                    "Use supplied Stockfish analysis only as evidence, and ground the observation in this position.",
+                    context, concise=True,
                 )
                 wx.CallAfter(self._announce_live_commentary, payload, answer)
             except Exception as exc:
@@ -924,7 +920,13 @@ class ChessFrame(wx.Frame):
         local_target = payload.get("local_frame")
         if local_target is not None and (local_target._closing or local_target.IsBeingDeleted()):
             return
-        announcement = f"AI commentary after move {payload['move_count']}: {text}"
+        if local_target is not None and local_target.board_state.fen() != payload.get("fen"):
+            return
+        if review_frame is None:
+            snapshot_now = self._live_game_snapshot
+            if snapshot_now and snapshot_now.get("game_id") == payload.get("game_id") and snapshot_now.get("fen") != payload.get("fen"):
+                return
+        announcement = f"Move {payload['move_count']}. {text.strip()}"
         snapshot = self._live_game_snapshot
         if snapshot and snapshot.get("fen") == payload.get("fen"):
             snapshot["last_ai_commentary"] = text
@@ -963,6 +965,18 @@ class ChessFrame(wx.Frame):
     def _queue_ai_commentary(self, payload):
         enabled = payload.get("review_frame") is not None or self._live_commentary_item.IsChecked()
         if enabled and not self._live_commentary_stop.is_set():
+            if payload.get("review_frame") is None:
+                # Keep live commentary current instead of building a backlog.
+                preserved = []
+                while True:
+                    try:
+                        queued = self._live_commentary_queue.get_nowait()
+                    except queue.Empty:
+                        break
+                    if queued is None or queued.get("review_frame") is not None:
+                        preserved.append(queued)
+                for queued in preserved:
+                    self._live_commentary_queue.put_nowait(queued)
             self._live_commentary_queue.put_nowait(payload)
             return True
         return False
@@ -971,9 +985,7 @@ class ChessFrame(wx.Frame):
         mode = self.database.get_setting("accessibility.output_mode", "both")
         if mode not in {"both", "speech"}:
             return False
-        priority = self.database.get_setting("accessibility.announcement_priority", "normal")
-        if priority not in {"normal", "next", "now"}:
-            priority = "normal"
+        priority = "now"
         from .accessibility import bundled_voice_asset
         voice_model = bundled_voice_asset("en_US-libritts-high.onnx")
         if not voice_model.is_file():
@@ -4555,11 +4567,8 @@ class PlayStockfishFrame(AccessibleFrame):
         starting_fen = self.board_state.fen()
         released = threading.Event()
         self._voice_release_event = released
-        self._announce(
-            "Listening for a move. Click Stop voice input when you finish speaking."
-            if not until_key_release else
-            "Listening for a move. Release Ctrl Alt Shift V when you finish speaking."
-        )
+        ready = threading.Event()
+        self._announce("Opening the microphone. Wait for the listening cue, then say a move.")
         try:
             import ctypes
             key_code = self.GetParent()._windows_hotkey_parts(
@@ -4572,7 +4581,9 @@ class PlayStockfishFrame(AccessibleFrame):
             try:
                 from .voice_moves import recognize_move, resolve_spoken_move
                 board = chess.Board(starting_fen)
-                spoken = recognize_move(board, released)
+                spoken = recognize_move(board, released, on_ready=lambda: (
+                    ready.set(), wx.CallAfter(self._announce, "Listening. Say source and destination, for example e two to e four.")
+                ))
                 move = resolve_spoken_move(board, spoken)
                 result = (spoken, move, None)
             except Exception as exc:
@@ -4583,6 +4594,14 @@ class PlayStockfishFrame(AccessibleFrame):
             import ctypes
             user32 = ctypes.windll.user32
             virtual_key = key_code & 0xFF
+            # WM_HOTKEY arrives on key-down. Don't treat an initially-up key as
+            # a release; wait until the microphone is ready and observe key-down.
+            while not released.is_set() and not ready.wait(0.025):
+                pass
+            if released.is_set():
+                return
+            while not released.is_set() and not (user32.GetAsyncKeyState(virtual_key) & 0x8000):
+                released.wait(0.01)
             while not released.is_set():
                 if not (user32.GetAsyncKeyState(virtual_key) & 0x8000):
                     released.set()

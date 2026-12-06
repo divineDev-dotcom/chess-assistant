@@ -43,7 +43,7 @@ def _phrase(board, move):
     return coordinate
 
 
-def recognize_move(board, released: threading.Event) -> str:
+def recognize_move(board, released: threading.Event, on_ready=None) -> str:
     """Record microphone audio until released, then return Vosk's best utterance."""
     try:
         import sounddevice as sd
@@ -77,6 +77,8 @@ def recognize_move(board, released: threading.Event) -> str:
     completed: list[str] = []
     partial = ""
     with sd.RawInputStream(samplerate=16000, blocksize=4000, dtype="int16", channels=1) as stream:
+        if on_ready is not None:
+            on_ready()
         while not released.is_set():
             audio, _overflowed = stream.read(2000)
             data = bytes(audio)

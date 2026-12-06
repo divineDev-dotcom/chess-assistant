@@ -43,6 +43,7 @@ class WindowsAccessibilityOutput:
         self._speech_queue: queue.Queue[tuple[str, str, str, str | None] | None] = queue.Queue()
         self._speech_thread: threading.Thread | None = None
         self.on_speech_error: Callable[[str, str, str], None] | None = None
+        self._latest_piper_text: str | None = None
 
     @staticmethod
     def _load_controller_client(process_root: Path | None = None):
@@ -166,6 +167,26 @@ class WindowsAccessibilityOutput:
         return True
 
     def _enqueue_speech(self, text: str, priority: str, engine: str, voice_model: str | None) -> None:
+        if engine == "piper" and priority == "now":
+            self._latest_piper_text = text
+            try:
+                import winsound
+                winsound.PlaySound(None, winsound.SND_PURGE)
+            except (ImportError, RuntimeError):
+                pass
+            # Keep move commentary current when the provider is faster than TTS.
+            # Already-playing audio is interrupted by the worker's SND_PURGE;
+            # older Piper items waiting in the queue are replaced here.
+            pending = []
+            while True:
+                try:
+                    item = self._speech_queue.get_nowait()
+                except queue.Empty:
+                    break
+                if item is None or item[2] != "piper":
+                    pending.append(item)
+            for item in pending:
+                self._speech_queue.put_nowait(item)
         if self._speech_thread is None or not self._speech_thread.is_alive():
             self._speech_thread = threading.Thread(
                 target=self._speech_worker, name="chess-assistant-speech-output", daemon=True
@@ -197,6 +218,8 @@ class WindowsAccessibilityOutput:
                                 piper_voice.synthesize_wav(
                                     text, wav_file, syn_config=piper_synthesis_config,
                                 )
+                            if priority == "now" and text != self._latest_piper_text:
+                                continue
                             if priority == "now":
                                 winsound.PlaySound(None, winsound.SND_PURGE)
                             winsound.PlaySound(wav_path, winsound.SND_FILENAME | winsound.SND_SYNC)

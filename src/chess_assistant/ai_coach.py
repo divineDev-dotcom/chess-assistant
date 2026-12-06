@@ -16,7 +16,7 @@ PROMPT_PRESETS = {
     "coach": "Act as a clear, supportive chess coach. Explain plans in accessible language, point out the most important tactical idea, and give one practical recommendation.",
     "super_gm": "Analyze at grandmaster strength. Prioritize concrete candidate moves, forcing lines, strategic plans, and the opponent's strongest reply. Separate verified engine evidence from your own reasoning.",
     "move_by_move": "Review the supplied game move by move. For each important decision, explain the idea, identify tactical or strategic turning points, and state a practical improvement. Do not invent moves absent from the PGN.",
-    "commentator": "Write concise broadcast-style commentary for the current position and latest game events. Explain both players' plans and the key tension in natural spoken language. Keep it suitable to read aloud and do not claim engine certainty without supplied Stockfish analysis.",
+    "commentator": "Give brief, broadcast-style chess commentary on the latest move and the key tension. Speak naturally and do not claim engine certainty without supplied Stockfish analysis.",
 }
 
 
@@ -73,7 +73,7 @@ class AICoach:
         self.custom_instructions = custom_instructions.strip()
         self.prompt_preset = prompt_preset if prompt_preset in PROMPT_PRESETS else "coach"
 
-    def ask(self, question: str, context: CoachContext, on_chunk=None) -> str:
+    def ask(self, question: str, context: CoachContext, on_chunk=None, *, concise: bool = False) -> str:
         if not question.strip():
             raise ValueError("Enter a question for the chess coach.")
         validate_fen(context.fen)
@@ -89,6 +89,13 @@ class AICoach:
                          + PROMPT_PRESETS[self.prompt_preset])
         if self.custom_instructions:
             system_prompt += "\n\nAdditional coaching preferences: " + self.custom_instructions
+        if concise:
+            system_prompt += (
+                "\n\nLIVE COMMENTARY OUTPUT RULES: Reply in one or two short spoken sentences, "
+                "maximum 35 words. Discuss only the latest move and one key consequence. "
+                "Use plain language; no greetings, headings, lists, long variations, or repeated "
+                "position summaries. If the move is quiet, give one brief observation."
+            )
         messages = [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": "Verified chess context (JSON):\n" + json.dumps(context_data, ensure_ascii=False) + "\n\nQuestion: " + question.strip()},
