@@ -215,7 +215,9 @@ class WindowsAccessibilityOutput:
                                 )
                             if priority == "now" and text != self._latest_piper_text:
                                 continue
-                            winsound.PlaySound(wav_path, winsound.SND_FILENAME | winsound.SND_SYNC)
+                            # winsound is synchronous by default. There is no
+                            # SND_SYNC constant in Python's winsound module.
+                            winsound.PlaySound(wav_path, winsound.SND_FILENAME)
                         finally:
                             Path(wav_path).unlink(missing_ok=True)
                         continue

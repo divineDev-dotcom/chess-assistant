@@ -1006,9 +1006,14 @@ class ChessFrame(wx.Frame):
             return
         # AI commentary is explicitly assigned to Piper. Do not silently route
         # it through NVDA, which masks Piper failures and defeats that setting.
-        self.status.SetLabel(
-            f"Piper speech failed ({engine}): {error}. Commentary text is available in its output field."
-        )
+        failure = f"Piper speech failed ({engine}): {error}"
+        self.status.SetLabel(failure)
+        local_frame = self._stockfish_game_frame
+        if local_frame is not None and not local_frame._closing:
+            local_frame.commentary_output.ChangeValue(f"{failure}. Commentary: {text}")
+        viewer = getattr(self, "_active_game_viewer", None)
+        if viewer is not None and not viewer._closing:
+            viewer.ai_commentary_output.ChangeValue(f"{failure}. Commentary: {text}")
 
     def announce_to_screen_reader(self, text, *, force=False):
         """Send a non-blocking announcement through Windows accessibility output."""
