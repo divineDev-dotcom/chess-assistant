@@ -179,6 +179,13 @@ def main() -> None:
         import PyInstaller  # noqa: F401
     except ImportError as exc:
         raise SystemExit("Install the standalone extra first: python -m pip install -e '.[standalone]'") from exc
+    try:
+        import wx  # noqa: F401
+    except ImportError as exc:
+        raise SystemExit(
+            "wxPython is required in the build environment; install the standalone extra before packaging. "
+            "The build is stopped to prevent publishing an app that cannot open its interface."
+        ) from exc
     version = _version()
     parser = argparse.ArgumentParser(description="Build the portable Chess Assistant package.")
     parser.add_argument("--output-dir", type=Path, default=ROOT / "dist",
@@ -201,7 +208,7 @@ def main() -> None:
             "--name", "ChessAssistant", "--distpath", str(output_dir),
             "--workpath", str(temp / "work"), "--specpath", str(temp),
             "--paths", str(ROOT / "src"), "--collect-data", "chess_assistant",
-            "--collect-submodules", "openai", "--collect-all", "tzdata",
+            "--collect-submodules", "openai", "--collect-all", "wx", "--collect-all", "tzdata",
             "--collect-all", "piper", "--collect-all", "piper_tts",
             "--collect-all", "vosk", "--collect-all", "sounddevice",
             "--collect-all", "_sounddevice_data", "--add-data",

@@ -2,6 +2,12 @@
 
 Notable changes to Chess Assistant are recorded here.
 
+## 0.4.4
+
+- Expand the chess course to 31 lessons with opening main lines, middlegame planning and calculation, additional tactics, and specialized rook, bishop, knight, and mixed-piece endgames.
+- Keep course progression within each subject so completed foundational lessons remain saved and new lecture sections can be started independently.
+- Require wxPython in the packaging environment and explicitly collect the wx runtime so a successful release build cannot omit the desktop interface.
+
 ## 0.4.3
 
 - Add a dashboard chess-teaching workspace with 19 sequenced lessons and accessible move challenges.

@@ -354,6 +354,50 @@ TEACHER_CHECKS = {
     "minor_piece_endgames": """Teacher's guided review: A bishop never changes its square color; a knight alternates square colors on each move and can jump over blockers. Compare the actual pawn structure before deciding which piece is better. Fixed pawns on the bishop's color may restrict it, but the bishop can still attack a target or defend a weak square. A knight outpost is valuable when a pawn cannot chase it and it attacks useful squares. In opposite-colored bishop endings, each bishop controls squares the other cannot contest, which often supports a blockade, while extra major pieces may still create mating attacks. The bishop-and-knight mate requires cooperation: the king and pieces drive the lone king toward the corner controlled by the bishop. For everyday endings, activate your king, create a passed pawn, and improve the minor piece before rushing. During review, record why a piece is strong in this position: open diagonals, stable outpost, target access, or blockade. This explanation is more useful than memorizing 'bishop beats knight' or the reverse.""",
 }
 
+from .chess_lessons_advanced import (  # noqa: E402 - append the advanced chapters after the foundational course.
+    ENDGAMES as _ADVANCED_ENDGAMES,
+    MIDDLEGAME as _MIDDLEGAME_LESSONS,
+    OPENINGS as _OPENING_LESSONS,
+    TACTICS as _TACTICAL_LESSONS,
+    TEACHER_CHECKS as _ADVANCED_TEACHER_CHECKS,
+)
+
+_FOUNDATION_LESSONS = list(LESSONS)
+LESSONS[:] = (
+    _FOUNDATION_LESSONS[:3]
+    + _FOUNDATION_LESSONS[3:11]
+    + _OPENING_LESSONS
+    + _MIDDLEGAME_LESSONS
+    + _FOUNDATION_LESSONS[11:14]
+    + _TACTICAL_LESSONS
+    + _FOUNDATION_LESSONS[14:]
+    + _ADVANCED_ENDGAMES
+)
+TEACHER_CHECKS.update(_ADVANCED_TEACHER_CHECKS)
+
+
+def previous_lesson_id(lesson_id: str) -> str | None:
+    """Return the previous lesson in the same curriculum section, if any."""
+    index = lesson_index().get(lesson_id)
+    if index is None:
+        return None
+    unit = LESSONS[index]["unit"]
+    return next((lesson["id"] for lesson in reversed(LESSONS[:index])
+                 if lesson["unit"] == unit), None)
+
+
+def next_lesson_id(lesson_id: str) -> str | None:
+    """Return the next lesson in the same curriculum section, if any."""
+    index = lesson_index().get(lesson_id)
+    if index is None:
+        return None
+    unit = LESSONS[index]["unit"]
+    return next((lesson["id"] for lesson in LESSONS[index + 1:]
+                 if lesson["unit"] == unit), None)
+
+
+INDEPENDENT_REVIEW = """Independent teacher exercise: Before moving, say whose turn it is and name the piece and square involved. State the goal of your move in one short sentence. After the move, identify what changed: a line opened, a defender moved, a pawn structure changed, or a king became safer. Give the opponent one chance to respond and name its strongest legal reply. Then say whether your original plan still works. If you make a wrong move, return to the position and compare the piece's legal destinations before trying again. Replaying the line slowly is useful; memorizing a move without its reason is not. When you finish, summarize one idea from the lesson and one question you still have. The same routine works with a screen reader because every square, piece, and move can be described precisely by name."""
+
 
 def lesson_index() -> dict[str, int]:
     return {lesson["id"]: index for index, lesson in enumerate(LESSONS)}

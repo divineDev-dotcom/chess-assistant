@@ -39,7 +39,7 @@ Open **File → Training workspace** to filter by theme, practice an exercise, r
 
 ## Guided chess course
 
-Choose **Teach me** on the dashboard for the sequential 19-lesson course. The lesson tree marks topics completed, available, or locked. Read each explanation in the read-only pane, then start its board challenge. Use arrow keys to explore squares and Enter on a piece followed by its destination. Incorrect legal moves can be retried; correct moves and attempts are saved to the SQLite lesson-progress table. Completing the line completes the lesson and unlocks the next topic. The course covers coordinates and algebraic notation, chess rules and piece values, all pieces and special pawn moves, tactical patterns, and pawn, rook, queen, bishop, and knight endings. The rules lesson links to FIDE's official Laws of Chess.
+Choose **Teach me** on the dashboard for the 31-lesson course. The lesson tree marks topics completed, available, or locked. Each subject starts with an available lesson; completing a lecture unlocks the next lesson in that subject. Read its explanation in the read-only pane, then start its board challenge. Use arrow keys to explore squares and Enter on a piece followed by its destination. Incorrect legal moves can be retried; correct moves and attempts are saved to the SQLite lesson-progress table. The course covers opening principles and main lines for the Italian, Ruy Lopez, Queen's Gambit, and Sicilian; middlegame plans and calculation; tactical patterns; and pawn, Lucena/Philidor rook, bishop, knight, and mixed-piece endings. The rules lesson links to FIDE's official Laws of Chess.
 
 ## Tournament preparation and round tracking
 

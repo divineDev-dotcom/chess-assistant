@@ -29,7 +29,13 @@ from .chess_data import (
     parse_pgn,
     parse_pgns,
 )
-from .chess_lessons import LESSONS, TEACHER_CHECKS
+from .chess_lessons import (
+    INDEPENDENT_REVIEW,
+    LESSONS,
+    TEACHER_CHECKS,
+    next_lesson_id,
+    previous_lesson_id,
+)
 from .comparison import build_game_comparison_report, build_postgame_history_comparison
 from .credentials import CredentialStore
 from .database import GameDatabase
@@ -8000,7 +8006,8 @@ class ChessLessonsDialog(AccessibleDialog):
             if lesson["unit"] not in roots:
                 roots[lesson["unit"]] = self.tree.AppendItem(course_root, lesson["unit"])
             status = self.progress[lesson["id"]]
-            previous_done = index == 0 or bool(self.progress[LESSONS[index - 1]["id"]]["completed"])
+            previous_id = previous_lesson_id(lesson["id"])
+            previous_done = previous_id is None or bool(self.progress[previous_id]["completed"])
             prefix = "Completed: " if status["completed"] else ("Available: " if previous_done else "Locked: ")
             item = self.tree.AppendItem(roots[lesson["unit"]], prefix + lesson["title"])
             self.tree.SetItemData(item, wx.TreeItemData(lesson["id"]))
@@ -8032,9 +8039,11 @@ class ChessLessonsDialog(AccessibleDialog):
         panel.SetSizer(root)
         first = next((lesson for lesson in LESSONS
                       if not self.progress[lesson["id"]]["completed"]
-                      and (lesson is LESSONS[0] or self.progress[LESSONS[LESSONS.index(lesson)-1]["id"]]["completed"])),
+                      and (previous_lesson_id(lesson["id"]) is None
+                           or self.progress[previous_lesson_id(lesson["id"])]["completed"])),
                      LESSONS[-1])
         self.tree.SelectItem(self._lesson_items[first["id"]])
+        self._select_lesson(None)
         self.tree.SetFocus()
 
     def _selected_lesson(self):
@@ -8055,7 +8064,8 @@ class ChessLessonsDialog(AccessibleDialog):
             return
         index = LESSONS.index(lesson)
         status = self.progress[lesson["id"]]
-        unlocked = index == 0 or bool(self.progress[LESSONS[index - 1]["id"]]["completed"])
+        previous_id = previous_lesson_id(lesson["id"])
+        unlocked = previous_id is None or bool(self.progress[previous_id]["completed"])
         self.practice_button.Enable(unlocked)
         if not unlocked:
             self.article.ChangeValue("This lesson is locked. Complete the previous lesson's board challenge to unlock it.")
@@ -8069,6 +8079,7 @@ class ChessLessonsDialog(AccessibleDialog):
         guided_review = TEACHER_CHECKS.get(lesson["id"], "")
         self.article.ChangeValue(
             f"{lesson['title']}\n\n{lesson['summary']}\n\n{lesson['text']}\n\n{guided_review}"
+            f"\n\n{INDEPENDENT_REVIEW}"
         )
 
     def _start_selected(self, _event):
@@ -8076,7 +8087,7 @@ class ChessLessonsDialog(AccessibleDialog):
         if not lesson:
             return
         index = LESSONS.index(lesson)
-        previous_id = LESSONS[index - 1]["id"] if index else None
+        previous_id = previous_lesson_id(lesson["id"])
         if previous_id and not self.progress[previous_id]["completed"]:
             self._announce("Complete the previous lesson first.")
             return
@@ -8087,10 +8098,11 @@ class ChessLessonsDialog(AccessibleDialog):
         self.tree.SetItemText(self._lesson_items[lesson["id"]],
                               ("Completed: " if self.progress[lesson["id"]]["completed"] else "Available: ") + lesson["title"])
         self._select_lesson(None)
-        if index + 1 < len(LESSONS) and self.progress[lesson["id"]]["completed"]:
-            next_lesson = LESSONS[index + 1]
-            self.tree.SetItemText(self._lesson_items[next_lesson["id"]], "Available: " + next_lesson["title"])
-            self.tree.SelectItem(self._lesson_items[next_lesson["id"]])
+        next_id = next_lesson_id(lesson["id"])
+        if next_id and self.progress[lesson["id"]]["completed"]:
+            next_lesson = next(item for item in LESSONS if item["id"] == next_id)
+            self.tree.SetItemText(self._lesson_items[next_id], "Available: " + next_lesson["title"])
+            self.tree.SelectItem(self._lesson_items[next_id])
 
     def _announce(self, message):
         frame = self.GetParent()
