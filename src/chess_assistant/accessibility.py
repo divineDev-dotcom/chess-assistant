@@ -169,14 +169,9 @@ class WindowsAccessibilityOutput:
     def _enqueue_speech(self, text: str, priority: str, engine: str, voice_model: str | None) -> None:
         if engine == "piper" and priority == "now":
             self._latest_piper_text = text
-            try:
-                import winsound
-                winsound.PlaySound(None, winsound.SND_PURGE)
-            except (ImportError, RuntimeError):
-                pass
             # Keep move commentary current when the provider is faster than TTS.
-            # Already-playing audio is interrupted by the worker's SND_PURGE;
-            # older Piper items waiting in the queue are replaced here.
+            # Older Piper items waiting in the queue are replaced here. Avoid
+            # SND_PURGE: it is obsolete on current Windows and raises in winsound.
             pending = []
             while True:
                 try:
@@ -220,8 +215,6 @@ class WindowsAccessibilityOutput:
                                 )
                             if priority == "now" and text != self._latest_piper_text:
                                 continue
-                            if priority == "now":
-                                winsound.PlaySound(None, winsound.SND_PURGE)
                             winsound.PlaySound(wav_path, winsound.SND_FILENAME | winsound.SND_SYNC)
                         finally:
                             Path(wav_path).unlink(missing_ok=True)

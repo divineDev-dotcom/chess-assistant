@@ -22,11 +22,18 @@ class LichessError(RuntimeError):
     pass
 
 
-# Lichess has legacy 8-character IDs and newer 12-character IDs.
+# Lichess URLs can contain 8-character public IDs or 12-character private
+# links. API game endpoints use the public 8-character prefix.
 _GAME_ID = re.compile(r"^[A-Za-z0-9]{8}(?:[A-Za-z0-9]{4})?$")
 _STUDY_PATH = re.compile(r"^/study/([A-Za-z0-9]{8})(?:/([A-Za-z0-9]{8}))?/?$")
 _PGN_RESULT = re.compile(r"(?:1-0|0-1|1/2-1/2|\*)\s*$")
 _REQUEST_LOCK = Lock()
+
+
+def _public_game_id(game_id: str) -> str:
+    if not isinstance(game_id, str) or not _GAME_ID.fullmatch(game_id):
+        raise LichessError("Invalid Lichess game ID.")
+    return game_id[:8]
 
 
 def filter_games_for_user(games: tuple[ParsedGame, ...], username: str) -> tuple[tuple[ParsedGame, ...], int]:
@@ -58,7 +65,7 @@ def game_id_from_url(url: str) -> str:
         candidate = parts[0] if parts else ""
     if not _GAME_ID.fullmatch(candidate):
         raise LichessError("This URL does not identify a single exported Lichess game.")
-    return candidate
+    return _public_game_id(candidate)
 
 
 def broadcast_reference_from_url(url: str) -> tuple[str, str | None]:
@@ -575,9 +582,7 @@ class LichessClient:
                 return self._select_broadcast_game(pgn, game_id) if game_id else pgn
             if parsed.path.startswith("/study/"):
                 return self.export_study(game_id_or_url)
-        game_id = game_id_from_url(game_id_or_url) if "://" in game_id_or_url else game_id_or_url
-        if not _GAME_ID.fullmatch(game_id):
-            raise LichessError("Invalid Lichess game ID.")
+        game_id = game_id_from_url(game_id_or_url) if "://" in game_id_or_url else _public_game_id(game_id_or_url)
         return self._export_pgn(f"https://lichess.org/game/export/{game_id}", "game")
 
     def export_broadcast_round(self, round_id: str) -> str:
@@ -699,9 +704,7 @@ class LichessClient:
         Lichess delays this public ongoing-game feed by three moves. The stream is
         read-only and this client never submits moves or requests engine analysis.
         """
-        game_id = game_id_from_url(game_id_or_url) if "://" in game_id_or_url else game_id_or_url
-        if not _GAME_ID.fullmatch(game_id):
-            raise LichessError("Invalid Lichess game ID.")
+        game_id = game_id_from_url(game_id_or_url) if "://" in game_id_or_url else _public_game_id(game_id_or_url)
         yield from self._stream_ndjson(
             f"https://lichess.org/api/stream/game/{game_id}", stop_event, "public game stream"
         )
@@ -712,9 +715,7 @@ class LichessClient:
         Lichess requires the ``board:play`` scope for this stream. This client
         exposes only the GET stream endpoint; it has no move/chat/action methods.
         """
-        game_id = game_id_from_url(game_id_or_url) if "://" in game_id_or_url else game_id_or_url
-        if not _GAME_ID.fullmatch(game_id):
-            raise LichessError("Invalid Lichess game ID.")
+        game_id = game_id_from_url(game_id_or_url) if "://" in game_id_or_url else _public_game_id(game_id_or_url)
         if not self._headers.get("Authorization"):
             raise LichessError("Real-time Lichess position access requires a saved API token with the board:play scope.")
         yield from self._stream_ndjson(

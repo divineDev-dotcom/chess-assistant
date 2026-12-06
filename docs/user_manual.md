@@ -14,7 +14,7 @@ Import PGN files or clipboard text. Bulk imports process games in a worker threa
 
 ## Lichess
 
-Use **File → Import Lichess game by URL** for an individual game, study chapter, or broadcast game. Direct API import validates the host and game/chapter reference. Configure a username and optional token for history and live feeds. Public feeds need no token; authenticated real-time own-game positions require the appropriate scopes.
+Use **File → Import Lichess game by URL** for an individual game, study chapter, or broadcast game. Game links with 12 characters are accepted; the app converts a private link to its 8-character public game ID for API requests. Direct API import validates the host and game/chapter reference. Configure a username and optional token for history and live feeds. Public feeds need no token; authenticated real-time own-game positions require the appropriate scopes.
 
 Live monitoring can announce moves and status. Settings independently control live announcements, spectator Stockfish, and own-game Stockfish advice. Own-game analysis starts disabled and can be switched off in the File menu. The app never submits moves. There is no browser extension, native messaging, or browser-tab reader.
 

@@ -1004,17 +1004,10 @@ class ChessFrame(wx.Frame):
     def _finish_piper_speech_error(self, engine, text, error):
         if self._closing or self.IsBeingDeleted():
             return
-        client = self._accessibility_output._client
-        delivered_to_nvda = False
-        if client is not None:
-            try:
-                if client.nvdaController_testIfRunning() == 0:
-                    delivered_to_nvda = client.nvdaController_speakText(text) == 0
-            except (OSError, AttributeError):
-                log.debug("NVDA fallback speech failed", exc_info=True)
+        # AI commentary is explicitly assigned to Piper. Do not silently route
+        # it through NVDA, which masks Piper failures and defeats that setting.
         self.status.SetLabel(
-            "Piper speech failed; commentary was sent to NVDA." if delivered_to_nvda
-            else f"Piper speech failed ({engine}): {error}. Commentary text is available in its output field."
+            f"Piper speech failed ({engine}): {error}. Commentary text is available in its output field."
         )
 
     def announce_to_screen_reader(self, text, *, force=False):
@@ -1594,8 +1587,10 @@ class ChessFrame(wx.Frame):
                 game_id = broadcast_ref[1]
             else:
                 game_id = game_id_from_url(game_ref) if "://" in game_ref else game_ref
-            if game_id and not re.fullmatch(r"[A-Za-z0-9]{8}", game_id):
-                raise LichessError("Enter a valid Lichess game URL, broadcast game URL, or 8-character game ID.")
+            if game_id and not re.fullmatch(r"[A-Za-z0-9]{8}(?:[A-Za-z0-9]{4})?", game_id):
+                raise LichessError("Enter a valid Lichess game URL, broadcast game URL, or 8- or 12-character game ID.")
+            if game_id:
+                game_id = game_id[:8]
         except LichessError as exc:
             wx.MessageBox(str(exc), "Invalid Lichess game", wx.OK | wx.ICON_ERROR, self)
             return

@@ -231,9 +231,9 @@ class GameDatabase:
         if not remote_id and h.get("Site", "").startswith("https://lichess.org/"):
             remote_id = h["Site"].split("lichess.org/", 1)[1].split("/", 1)[0]
         if not remote_id and game_url and "lichess.org/" in game_url:
-            candidates = re.findall(r"(?<![A-Za-z0-9])[A-Za-z0-9]{8}(?![A-Za-z0-9])", game_url)
+            candidates = re.findall(r"(?<![A-Za-z0-9])[A-Za-z0-9]{8}(?:[A-Za-z0-9]{4})?(?![A-Za-z0-9])", game_url)
             if candidates:
-                remote_id = candidates[-1]
+                remote_id = candidates[-1][:8]
         identity = f"remote:{remote_id}" if remote_id else f"sha256:{hashlib.sha256(game.pgn.encode('utf-8')).hexdigest()}"
         cur = self.connection.execute("""
                 INSERT INTO games(game_key, game_id, game_url, white, black, white_elo, black_elo,
