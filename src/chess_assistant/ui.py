@@ -848,6 +848,18 @@ class ChessFrame(wx.Frame):
     def _toggle_live_commentary(self, _event):
         enabled = self._live_commentary_item.IsChecked()
         self.database.set_setting("ai.live_commentary_enabled", str(enabled).lower())
+        local_game = self._stockfish_game_frame
+        if local_game is not None and not local_game._closing:
+            local_game.commentary_toggle.SetValue(enabled)
+        if hasattr(self, "_active_game_viewer") and self._active_game_viewer is not None:
+            try:
+                viewer = self._active_game_viewer
+                viewer.review_commentary.SetValue(enabled)
+                self.database.set_setting("ai.review_commentary_enabled", str(enabled).lower())
+                if enabled:
+                    viewer._queue_review_commentary(max(0, viewer.move_list.GetSelection()))
+            except (AttributeError, RuntimeError):
+                pass
         self.announce_to_screen_reader(
             "Live AI commentary enabled for monitored and local game moves." if enabled
             else "Live AI commentary disabled."
@@ -944,8 +956,8 @@ class ChessFrame(wx.Frame):
             if self._live_game_snapshot is not None:
                 self._live_game_snapshot["last_ai_commentary"] = f"Commentary failed: {message}"
             self.announce_to_screen_reader(f"Live AI commentary failed: {message}", force=True)
-            self._live_commentary_item.Check(False)
-            self.database.set_setting("ai.live_commentary_enabled", "false")
+            # A transient/provider error must not silently disable commentary
+            # for every later move. Keep the user's opt-in and show the error.
 
     def _queue_ai_commentary(self, payload):
         enabled = payload.get("review_frame") is not None or self._live_commentary_item.IsChecked()
@@ -1451,6 +1463,11 @@ class ChessFrame(wx.Frame):
             "best_move": _spoken_move(self.database, best.san),
             "best_score": best.score,
             "candidate_lines": alternatives,
+            "candidates": [
+                {"san": candidate.san, "score": candidate.score, "score_cp": candidate.score_cp,
+                 "mate": candidate.mate}
+                for candidate in candidates[:3]
+            ],
         }
         pending_commentary = snapshot.get("_pending_ai_commentary")
         if pending_commentary:
@@ -1485,7 +1502,7 @@ class ChessFrame(wx.Frame):
             else:
                 classification = "good"
             move_quality = (f" {context['mover']}'s {context['san']} was a {classification}"
-                            f" (about {max(0, loss) / 100:.2f} pawns lost).")
+                            f" (evaluation loss {max(0, loss) / 100:.2f}).")
             snapshot["last_move_feedback"] = move_quality.strip()
         self._on_lichess_stream_announcement(
             f"{source_label}: White evaluation {white_eval}; Black evaluation {black_eval}. "
@@ -2562,7 +2579,7 @@ class ChessFrame(wx.Frame):
             if action == "_gesture_announce_best_move":
                 if analysis.get("fen") == live.get("fen"):
                     self.announce_to_screen_reader(
-                        f"Best move for the side to move: {analysis['best_move']}. {analysis['best_score']}."
+                        f"{analysis['best_move']} {_spoken_evaluation(analysis['best_score'])}"
                     )
                 else:
                     self.announce_to_screen_reader("Spectator Stockfish analysis is pending for this position.")
@@ -2571,7 +2588,7 @@ class ChessFrame(wx.Frame):
             if action == "_gesture_announce_evaluation":
                 if analysis.get("fen") == live.get("fen"):
                     self.announce_to_screen_reader(
-                        f"White evaluation {analysis['white_eval']}; Black evaluation {analysis['black_eval']}."
+                        f"{analysis['white_eval']}; {analysis['black_eval']}"
                     )
                 else:
                     self.announce_to_screen_reader("Spectator Stockfish evaluation is pending for this position.")
@@ -2580,7 +2597,10 @@ class ChessFrame(wx.Frame):
             if action == "_gesture_announce_candidates":
                 if analysis.get("fen") == live.get("fen"):
                     self.announce_to_screen_reader(
-                        f"Stockfish candidate lines: {analysis.get('candidate_lines') or 'unavailable'}."
+                        "; ".join(
+                            f"{item['san']} {_spoken_evaluation(item['score'])}"
+                            for item in analysis.get("candidates", [])
+                        ) or "No candidates available."
                     )
                 else:
                     self.announce_to_screen_reader("Stockfish candidate lines are pending for this position.")
@@ -3093,6 +3113,7 @@ class GameViewerDialog(AccessibleDialog):
             return
         self._speak_gesture_text("Game loaded. Starting automatic Stockfish review.")
         self._analyze_whole_game(None)
+        self._ensure_auto_stockfish_analysis(max(0, self.move_list.GetSelection()))
 
     def _set_active_line(self, end_node):
         path = []
@@ -3878,14 +3899,18 @@ class GameViewerDialog(AccessibleDialog):
             return
         fen = self._positions[ply]
         context = self._saved_engine_context(ply)
+        has_candidates = bool(
+            self._last_analysis and self._last_analysis[0] == fen and self._last_candidates
+        )
+        if not has_candidates and self._position_is_original_mainline(ply):
+            has_candidates = bool(self.database.get_analysis_candidates(self._game["id"], ply))
         if context:
             if self.move_list.GetSelection() == ply:
                 self._last_analysis = (fen, context)
                 self.current_engine_output.ChangeValue(context)
                 self.current_engine_output.SetInsertionPoint(0)
-            return
-        if getattr(self, "_game_analysis_cancel", None) is not None:
-            return
+            if has_candidates:
+                return
         key = (ply, fen)
         if self._auto_position_analysis_key == key:
             return
@@ -3898,7 +3923,13 @@ class GameViewerDialog(AccessibleDialog):
                 self.ai_commentary_output.ChangeValue("AI commentary is waiting for Stockfish. Configure the engine in File → Stockfish analysis settings.")
             return
         try:
-            depth, time_limit, multipv = _spectator_search_settings(self.database)
+            _depth, _time_limit, multipv = _spectator_search_settings(self.database)
+            # Browsing should return useful alternatives quickly; the full
+            # depth remains available through Analyze position / whole game.
+            time_limit = float(self.database.get_setting("engine.auto_analysis_seconds", "0.75"))
+            if not 0.1 <= time_limit <= 10:
+                raise ValueError("Automatic candidate analysis time must be between 0.1 and 10 seconds.")
+            depth = None
             threads = max(1, int(self.database.get_setting("engine.threads", "1")))
             hash_mb = max(16, int(self.database.get_setting("engine.hash_mb", "128")))
         except ValueError as exc:
@@ -3954,11 +3985,39 @@ class GameViewerDialog(AccessibleDialog):
             self._last_candidates = []
         else:
             summary = _stockfish_context(candidates, fen, depth=depth, perspective="White")
+            try:
+                reviews = self.database.get_game_review(self._game["id"])
+                previous_move = next((row for row in reviews if row["ply"] == ply), None)
+            except Exception:
+                previous_move = None
+            if previous_move:
+                loss = previous_move.get("loss_cp")
+                loss_text = f" Evaluation loss {_spoken_evaluation(loss / 100)}." if loss is not None else ""
+                summary += (
+                    f"\nLast move {previous_move['mover']} {previous_move['san']}: "
+                    f"{previous_move['classification']}.{loss_text}"
+                )
             self._last_candidates = candidates
         self._last_analysis = (fen, summary)
         if (self.move_list.GetSelection() == ply and self._positions[ply] == fen):
             self.current_engine_output.ChangeValue(summary)
             self.current_engine_output.SetInsertionPoint(0)
+            if candidates:
+                classification = ""
+                try:
+                    reviews = self.database.get_game_review(self._game["id"])
+                    previous_move = next((row for row in reviews if row["ply"] == ply), None)
+                    if previous_move:
+                        classification = f" Last move: {previous_move['classification']}."
+                except Exception:
+                    pass
+                self._speak_gesture_text(
+                    f"Evaluation {_spoken_evaluation(candidates[0].score)}. Candidates: "
+                    + "; ".join(
+                        f"{_spoken_move(self.database, candidate.san)} "
+                        f"{_spoken_evaluation(candidate.score)}" for candidate in candidates[:3]
+                    ) + classification
+                )
             if self.review_commentary.GetValue():
                 self._queue_review_commentary(ply)
 
@@ -4041,35 +4100,61 @@ class GameViewerDialog(AccessibleDialog):
     def _gesture_announce_evaluation(self, _event=None):
         index = max(0, self.move_list.GetSelection())
         fen = self._positions[index]
-        if self._last_analysis and self._last_analysis[0] == fen:
-            self._speak_gesture_text(self._last_analysis[1])
-            return
-        if not self._position_is_original_mainline(index):
-            self._speak_gesture_text("No saved main-line analysis applies to this variation. Choose Analyze position.")
-            return
-        rows = self.database.get_analysis_candidates(self._game["id"], index)
-        if rows:
-            text = ". ".join(
-                f"Candidate {rank}: {_spoken_move(self.database, row['san'])}, {_spoken_evaluation(row['score_cp'] / 100)}"
-                if row["score_cp"] is not None else f"Candidate {rank}: {_spoken_move(self.database, row['san'])}, mate in {row['mate_plies']}"
-                for rank, row in enumerate(rows, 1)
-            )
+        candidates = self._candidates_for_position(index, fen)
+        if candidates:
+            first = candidates[0]
+            if isinstance(first, dict):
+                score = (_spoken_evaluation(first["score_cp"] / 100) if first.get("score_cp") is not None
+                         else f"mate {first['mate_plies']}" if first.get("mate_plies") is not None else "unavailable")
+            else:
+                score = _spoken_evaluation(first.score)
+            self._speak_gesture_text(score)
         else:
-            text = "No Stockfish evaluation is saved for this position. Choose Analyze position first."
-        self._speak_gesture_text(text)
+            self._speak_gesture_text("Evaluation is being calculated." if self._auto_analysis_started
+                                     else "Evaluation unavailable.")
+            self._ensure_auto_stockfish_analysis(index)
+
+    def _candidates_for_position(self, index, fen=None):
+        fen = fen or self._positions[index]
+        if self._last_analysis and self._last_analysis[0] == fen and self._last_candidates:
+            return self._last_candidates
+        if self._position_is_original_mainline(index):
+            return self.database.get_analysis_candidates(self._game["id"], index)
+        return []
+
+    def _gesture_announce_candidates(self, _event=None):
+        index = max(0, self.move_list.GetSelection())
+        candidates = self._candidates_for_position(index)
+        if not candidates:
+            self._speak_gesture_text("Candidate moves are being calculated.")
+            self._ensure_auto_stockfish_analysis(index)
+            return
+        parts = []
+        for candidate in candidates[:3]:
+            if isinstance(candidate, dict):
+                san, cp, mate = candidate.get("san", ""), candidate.get("score_cp"), candidate.get("mate_plies")
+                score = f"mate {mate}" if mate is not None else _spoken_evaluation(cp / 100) if cp is not None else "unavailable"
+            else:
+                san = candidate.san
+                score = _spoken_evaluation(candidate.score)
+            parts.append(f"{_spoken_move(self.database, san)} {score}")
+        self._speak_gesture_text("; ".join(parts))
 
     def _gesture_announce_best_move(self, _event=None):
         index = max(0, self.move_list.GetSelection())
-        fen = self._positions[index]
-        if self._last_analysis and self._last_analysis[0] == fen:
-            candidates = getattr(self, "_last_candidates", [])
-            text = (f"Top Stockfish candidate: {_spoken_move(self.database, candidates[0].san)}. {candidates[0].score}."
-                    if candidates else "The engine returned no candidate move.")
+        candidates = self._candidates_for_position(index)
+        if candidates:
+            first = candidates[0]
+            if isinstance(first, dict):
+                san = first["san"]
+                score = (_spoken_evaluation(first["score_cp"] / 100) if first.get("score_cp") is not None
+                         else f"mate {first['mate_plies']}" if first.get("mate_plies") is not None else "")
+            else:
+                san, score = first.san, _spoken_evaluation(first.score)
+            text = f"{_spoken_move(self.database, san)} {score}".strip()
         else:
-            rows = (self.database.get_analysis_candidates(self._game["id"], index)
-                    if self._position_is_original_mainline(index) else [])
-            text = (f"Top saved Stockfish candidate: {_spoken_move(self.database, rows[0]['san'])}." if rows
-                    else "No Stockfish candidate is saved for this position.")
+            self._ensure_auto_stockfish_analysis(index)
+            text = "Best move is being calculated."
         self._speak_gesture_text(text)
 
     def _play_best_move(self, _event=None):
@@ -4167,7 +4252,7 @@ class GameViewerDialog(AccessibleDialog):
             "best": lambda: self._gesture_announce_best_move(None),
             "play_best": self._play_best_move,
             "evaluation": lambda: self._gesture_announce_evaluation(None),
-            "candidates": lambda: self._gesture_announce_evaluation(None),
+            "candidates": lambda: self._gesture_announce_candidates(None),
             "legal": lambda: self._show_legal_moves(None),
             "position": lambda: self._gesture_announce_position(None),
             "opening": lambda: self._gesture_announce_opening(None),
@@ -4224,9 +4309,9 @@ class StockfishGameConfigurationDialog(AccessibleDialog):
         self.depth = wx.SpinCtrl(panel, min=1, max=99)
         self.depth.SetName("Stockfish move search depth for this game")
         try:
-            self.depth.SetValue(int(database.get_setting("engine.play_depth", database.get_setting("engine.depth", "16"))))
+            self.depth.SetValue(int(database.get_setting("engine.play_depth", "12")))
         except ValueError:
-            self.depth.SetValue(16)
+            self.depth.SetValue(12)
         row = wx.BoxSizer(wx.HORIZONTAL)
         row.Add(wx.StaticText(panel, label="Stockfish search depth"), 1, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 8)
         row.Add(self.depth, 0)
@@ -4300,6 +4385,10 @@ class PlayStockfishFrame(AccessibleFrame):
         self._analysis_cancel = None
         self._closing = False
         self._voice_listening = False
+        self._local_position_analysis_cancel = None
+        self._local_position_analysis_fen = None
+        self._local_position_eval = None
+        self._local_position_candidates = []
         self._clock_enabled = bool(clock_enabled)
         self._clock_initial_seconds = max(60, int(clock_seconds))
         self._clock_increment_seconds = max(0, int(clock_increment))
@@ -4339,6 +4428,18 @@ class PlayStockfishFrame(AccessibleFrame):
         self.commentary_output.SetName("AI move commentary for this Stockfish game")
         self.commentary_output.SetMinSize((-1, 54))
         root.Add(self.commentary_output, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
+        self.commentary_toggle = wx.CheckBox(panel, label="AI commentary for each move")
+        self.commentary_toggle.SetName("Enable or disable AI commentary during this Stockfish game")
+        self.commentary_toggle.SetValue(parent._live_commentary_item.IsChecked())
+        self.commentary_toggle.Bind(wx.EVT_CHECKBOX, self._toggle_commentary)
+        root.Add(self.commentary_toggle, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 6)
+        self.engine_output = wx.TextCtrl(
+            panel, value="Stockfish will automatically show evaluation and candidate moves.",
+            style=wx.TE_MULTILINE | wx.TE_READONLY | wx.TE_WORDWRAP,
+        )
+        self.engine_output.SetName("Automatic Stockfish evaluation, candidate moves, and last move classification")
+        self.engine_output.SetMinSize((-1, 56))
+        root.Add(self.engine_output, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
         buttons = wx.BoxSizer(wx.HORIZONTAL)
         self.undo_button = wx.Button(panel, label="Undo last turn")
         self.undo_button.SetName("Undo the last Stockfish game turn")
@@ -4484,6 +4585,8 @@ class PlayStockfishFrame(AccessibleFrame):
             return
         if not self._finish_clock_move(self.board_state.turn):
             return
+        if self._local_position_analysis_cancel is not None:
+            self._local_position_analysis_cancel.set()
         source = chess.square_name(move.from_square)
         destination = chess.square_name(move.to_square)
         self._selected_square = None
@@ -4498,7 +4601,9 @@ class PlayStockfishFrame(AccessibleFrame):
             self._queue_ai_commentary_for_local_move(san)
             self._announce("Game over. " + self.board_state.result(claim_draw=True))
         else:
-            self._pending_move_commentary = (san, self.board_state.fen())
+            cached = self._local_position_eval
+            before_score = cached[1] if cached and cached[0] == starting_fen else None
+            self._pending_move_commentary = (san, self.board_state.fen(), before_score)
             self.commentary_output.ChangeValue("Stockfish is analyzing the position before AI commentary.")
             self._request_engine_move()
 
@@ -4603,10 +4708,16 @@ class PlayStockfishFrame(AccessibleFrame):
             self._refresh_clock_label()
             self._announce("Game clock disabled.")
 
+    def _toggle_commentary(self, _event):
+        parent = self.GetParent()
+        enabled = self.commentary_toggle.GetValue()
+        parent._live_commentary_item.Check(enabled)
+        parent._toggle_live_commentary(None)
+
     def _game_configuration(self):
         color = "White" if self.human_color == chess.WHITE else "Black"
         try:
-            depth = int(self.database.get_setting("engine.play_depth", self.database.get_setting("engine.depth", "16")))
+            depth = int(self.database.get_setting("engine.play_depth", "12"))
             threads = int(self.database.get_setting("engine.threads", "1"))
             hash_mb = int(self.database.get_setting("engine.hash_mb", "128"))
         except ValueError:
@@ -4625,6 +4736,10 @@ class PlayStockfishFrame(AccessibleFrame):
         self.config_summary.SetLabel(self._game_configuration())
         self.board_state = chess.Board()
         self.moves.clear()
+        self._local_position_eval = None
+        self._local_position_candidates = []
+        if self._local_position_analysis_cancel is not None:
+            self._local_position_analysis_cancel.set()
         self._clock_expired_color = None
         self._clock_remaining = {
             chess.WHITE: float(self._clock_initial_seconds),
@@ -4634,6 +4749,86 @@ class PlayStockfishFrame(AccessibleFrame):
         self._refresh("New game. You are " + ("White." if self.human_color else "Black."))
         if self.board_state.turn != self.human_color:
             self._request_engine_move()
+        else:
+            self._start_local_position_analysis()
+
+    def _start_local_position_analysis(self, *, before_score=None, last_san=None,
+                                       mover_color=None, commentary_move=None):
+        if self._closing or self.board_state.is_game_over(claim_draw=True):
+            return
+        fen = self.board_state.fen()
+        if self._local_position_analysis_cancel is not None:
+            self._local_position_analysis_cancel.set()
+        cancel = threading.Event()
+        self._local_position_analysis_cancel = cancel
+        self._local_position_analysis_fen = fen
+        self.engine_output.ChangeValue("Stockfish is checking this position.")
+        engine_path = self.engine_path
+        try:
+            seconds = float(self.database.get_setting("engine.auto_analysis_seconds", "0.75"))
+            multipv = min(3, max(1, int(self.database.get_setting("engine.multipv", "3"))))
+            threads = max(1, int(self.database.get_setting("engine.threads", "1")))
+            hash_mb = max(16, int(self.database.get_setting("engine.hash_mb", "128")))
+            if not 0.1 <= seconds <= 10:
+                raise ValueError("Automatic analysis time must be between 0.1 and 10 seconds.")
+        except ValueError as exc:
+            self.engine_output.ChangeValue(f"Automatic Stockfish analysis settings are invalid: {exc}")
+            return
+
+        def work():
+            try:
+                with Stockfish(engine_path, threads=threads, hash_mb=hash_mb) as engine:
+                    candidates = engine.analyse(
+                        fen, depth=None, time_limit=seconds, multipv=multipv,
+                        perspective=chess.WHITE, cancel=cancel,
+                    )
+                result = (candidates, None)
+            except Exception as exc:
+                log.exception("Automatic Stockfish game-position analysis failed")
+                result = ([], str(exc))
+            wx.CallAfter(self._finish_local_position_analysis, fen, cancel, result,
+                         before_score, last_san, mover_color, commentary_move)
+
+        threading.Thread(target=work, name="automatic-stockfish-game-position", daemon=True).start()
+
+    def _finish_local_position_analysis(self, fen, cancel, result, before_score,
+                                        last_san, mover_color, commentary_move):
+        if self._closing or self.IsBeingDeleted() or cancel.is_set() or self.board_state.fen() != fen:
+            return
+        if self._local_position_analysis_cancel is cancel:
+            self._local_position_analysis_cancel = None
+        candidates, error = result
+        if error or not candidates:
+            self.engine_output.ChangeValue(f"Automatic Stockfish analysis failed: {error or 'no candidates returned.'}")
+            return
+        self._local_position_eval = (fen, candidates[0].score_cp)
+        self._local_position_candidates = candidates
+        parts = []
+        for candidate in candidates[:3]:
+            score = (f"mate {candidate.mate}" if candidate.mate is not None
+                     else _spoken_evaluation(candidate.score_cp / 100)
+                     if candidate.score_cp is not None else "unavailable")
+            parts.append(f"{_spoken_move(self.database, candidate.san)} {score}")
+        summary = f"White {_spoken_evaluation(candidates[0].score_cp / 100) if candidates[0].score_cp is not None else candidates[0].score}; "
+        summary += f"Black {_spoken_evaluation(-candidates[0].score_cp / 100) if candidates[0].score_cp is not None else 'unavailable'}. "
+        summary += "Candidates: " + "; ".join(parts)
+        if before_score is not None and candidates[0].score_cp is not None and mover_color is not None:
+            loss = max(0, before_score - candidates[0].score_cp) if mover_color == chess.WHITE else max(0, candidates[0].score_cp - before_score)
+            try:
+                inaccuracy = int(self.database.get_setting("analysis.inaccuracy_cp", "50"))
+                mistake = int(self.database.get_setting("analysis.mistake_cp", "100"))
+                blunder = int(self.database.get_setting("analysis.blunder_cp", "300"))
+            except ValueError:
+                inaccuracy, mistake, blunder = 50, 100, 300
+            quality = "blunder" if loss >= blunder else "mistake" if loss >= mistake else "inaccuracy" if loss >= inaccuracy else "good"
+            summary = f"{('White' if mover_color else 'Black')} {last_san}: {quality}. " + summary
+        self.engine_output.ChangeValue(summary)
+        self._announce(summary)
+        if commentary_move:
+            engine_summary = _stockfish_context(candidates, fen, depth=candidates[0].depth, perspective="White")
+            self._queue_ai_commentary_for_local_move(
+                commentary_move, engine_summary=engine_summary, position_fen=fen
+            )
 
     def _select_square(self, square, description):
         if self._thinking or self._clock_expired_color is not None or self.board_state.is_game_over(claim_draw=True):
@@ -4663,7 +4858,12 @@ class PlayStockfishFrame(AccessibleFrame):
         move = next((candidate for candidate in candidates if candidate.promotion == chess.QUEEN), candidates[0])
         if not self._finish_clock_move(self.board_state.turn):
             return
+        if self._local_position_analysis_cancel is not None:
+            self._local_position_analysis_cancel.set()
         san = self.board_state.san(move)
+        before_fen = self.board_state.fen()
+        cached = self._local_position_eval
+        before_score = cached[1] if cached and cached[0] == before_fen else None
         spoken_move = _spoken_move(self.database, san)
         self.board_state.push(move)
         self.moves.append(move)
@@ -4675,7 +4875,7 @@ class PlayStockfishFrame(AccessibleFrame):
             self._queue_ai_commentary_for_local_move(san)
             self._announce("Game over. " + self.board_state.result(claim_draw=True))
         else:
-            self._pending_move_commentary = (san, self.board_state.fen())
+            self._pending_move_commentary = (san, self.board_state.fen(), before_score)
             self.commentary_output.ChangeValue("Stockfish is analyzing the position before AI commentary.")
             self._request_engine_move()
 
@@ -4692,10 +4892,9 @@ class PlayStockfishFrame(AccessibleFrame):
         cancel = threading.Event()
         self._engine_cancel = cancel
         try:
-            depth = int(self.database.get_setting("engine.play_depth", self.database.get_setting("engine.depth", "16")))
+            depth = int(self.database.get_setting("engine.play_depth", "12"))
             threads = int(self.database.get_setting("engine.threads", "1"))
             hash_mb = int(self.database.get_setting("engine.hash_mb", "128"))
-            multipv = min(3, max(1, int(self.database.get_setting("engine.multipv", "3"))))
         except ValueError as exc:
             self._thinking = False
             self.board.Enable()
@@ -4707,7 +4906,7 @@ class PlayStockfishFrame(AccessibleFrame):
             try:
                 with Stockfish(engine_path, threads=threads, hash_mb=hash_mb) as engine:
                     result = engine.analyse(
-                        fen, depth=depth, multipv=multipv, cancel=cancel,
+                        fen, depth=depth, multipv=1, cancel=cancel,
                         progress=lambda candidates: wx.CallAfter(
                             self._show_thinking_line, fen, candidates[0]
                         ) if candidates else None,
@@ -4762,17 +4961,30 @@ class PlayStockfishFrame(AccessibleFrame):
             self.board.Disable()
             return
         move_uci, _last_candidate, error = payload
+        candidates = (_last_candidate if isinstance(_last_candidate, (list, tuple))
+                      else [_last_candidate] if _last_candidate is not None else [])
         pending = getattr(self, "_pending_move_commentary", None)
         if pending and pending[1] == self.board_state.fen():
             self._pending_move_commentary = None
-            candidates = (_last_candidate if isinstance(_last_candidate, (list, tuple))
-                          else [_last_candidate] if _last_candidate is not None else [])
             summary = (_stockfish_context(candidates, pending[1],
                                           depth=getattr(candidates[0], "depth", None),
                                           perspective="White")
                        if candidates and not error else None)
             self._queue_ai_commentary_for_local_move(pending[0], engine_summary=summary,
                                                      position_fen=pending[1])
+            if candidates and candidates[0].score_cp is not None and pending[2] is not None:
+                loss = (max(0, pending[2] - candidates[0].score_cp) if self.human_color == chess.WHITE
+                        else max(0, candidates[0].score_cp - pending[2]))
+                try:
+                    inaccuracy = int(self.database.get_setting("analysis.inaccuracy_cp", "50"))
+                    mistake = int(self.database.get_setting("analysis.mistake_cp", "100"))
+                    blunder = int(self.database.get_setting("analysis.blunder_cp", "300"))
+                except ValueError:
+                    inaccuracy, mistake, blunder = 50, 100, 300
+                quality = ("blunder" if loss >= blunder else "mistake" if loss >= mistake
+                           else "inaccuracy" if loss >= inaccuracy else "good")
+                self.engine_output.ChangeValue(f"Your move {pending[0]}: {quality}. Evaluation change {loss / 100:.2f}.")
+                self._announce(f"Your move {pending[0]}: {quality}. Evaluation loss {loss / 100:.2f}.")
         if error:
             _play_ui_sound("Error")
             self._announce(f"Stockfish move failed: {error}")
@@ -4789,6 +5001,8 @@ class PlayStockfishFrame(AccessibleFrame):
         if not self._finish_clock_move(self.board_state.turn):
             return
         san = self.board_state.san(move)
+        mover_color = self.board_state.turn
+        before_score = candidates[0].score_cp if candidates else None
         spoken_move = _spoken_move(self.database, san)
         self.board_state.push(move)
         self.moves.append(move)
@@ -4796,9 +5010,14 @@ class PlayStockfishFrame(AccessibleFrame):
         self._refresh(f"Stockfish played {spoken_move}.")
         self.board.squares[move.to_square].SetFocus()
         self._start_clock_for_turn()
-        self._queue_ai_commentary_for_local_move(san)
         if self.board_state.is_game_over(claim_draw=True):
+            self._queue_ai_commentary_for_local_move(san)
             self._announce("Game over. " + self.board_state.result(claim_draw=True))
+        else:
+            self._start_local_position_analysis(
+                before_score=before_score, last_san=san, mover_color=mover_color,
+                commentary_move=san,
+            )
 
     def _undo(self, _event):
         if self._thinking:
@@ -4813,6 +5032,7 @@ class PlayStockfishFrame(AccessibleFrame):
             self.moves.pop()
         self._refresh("Last turn undone. Your move.")
         self._start_clock_for_turn()
+        self._start_local_position_analysis()
 
     def _save_game(self, _event):
         game = chess.pgn.Game()
@@ -4857,10 +5077,10 @@ class PlayStockfishFrame(AccessibleFrame):
         actions = {
             "undo": self._undo, "new_game": self._new_game, "save_game": self._save_game,
             "analyze": lambda _event: self._request_play_analysis("analysis"),
-            "best": lambda _event: self._request_play_analysis("best"),
+            "best": lambda _event: self._announce_cached_play_analysis("best"),
             "play_best": lambda _event: self._request_play_analysis("best_play"),
-            "evaluation": lambda _event: self._request_play_analysis("evaluation"),
-            "candidates": lambda _event: self._request_play_analysis("candidates"),
+            "evaluation": lambda _event: self._announce_cached_play_analysis("evaluation"),
+            "candidates": lambda _event: self._announce_cached_play_analysis("candidates"),
             "last_move": lambda _event: self._announce_last_move(),
         }
         for action, callback in actions.items():
@@ -4873,6 +5093,30 @@ class PlayStockfishFrame(AccessibleFrame):
                 callback(None)
                 return True
         return False
+
+    def _announce_cached_play_analysis(self, action):
+        cached = self._local_position_eval
+        candidates = (self._local_position_candidates
+                      if cached and cached[0] == self.board_state.fen() else [])
+        if not candidates:
+            self._announce("Stockfish is calculating this position.")
+            self._start_local_position_analysis()
+            return
+        best = candidates[0]
+        if action == "best":
+            message = f"{_spoken_move(self.database, best.san)} {_spoken_evaluation(best.score)}"
+        elif action == "evaluation":
+            if best.score_cp is None:
+                message = _spoken_evaluation(best.score)
+            else:
+                message = (f"{_spoken_evaluation(best.score_cp / 100)}; "
+                           f"{_spoken_evaluation(-best.score_cp / 100)}")
+        else:
+            message = "; ".join(
+                f"{_spoken_move(self.database, candidate.san)} {_spoken_evaluation(candidate.score)}"
+                for candidate in candidates[:3]
+            )
+        self._announce(message)
 
     def _announce_last_move(self):
         if not self.moves:
@@ -5016,7 +5260,7 @@ class PlayStockfishFrame(AccessibleFrame):
                 self._request_engine_move()
             return
         if action == "best":
-            message = f"Best move: {_spoken_move(self.database, best.san)}. {_spoken_evaluation(best.score)}."
+            message = f"{_spoken_move(self.database, best.san)} {_spoken_evaluation(best.score)}."
         elif action == "evaluation":
             if best.score_cp is None:
                 message = f"Evaluation: {_spoken_evaluation(best.score)}."
@@ -5024,14 +5268,14 @@ class PlayStockfishFrame(AccessibleFrame):
                 message = (f"Evaluation: White {_spoken_evaluation(best.score_cp / 100)}; "
                            f"Black {_spoken_evaluation(-best.score_cp / 100)}.")
         elif action == "candidates":
-            message = "Candidate moves: " + "; ".join(
-                f"{_spoken_move(self.database, candidate.san)}, {_spoken_evaluation(candidate.score)}, "
-                f"{_spoken_line(self.database, candidate.pv)}" for candidate in candidates
+            message = "; ".join(
+                f"{_spoken_move(self.database, candidate.san)} {_spoken_evaluation(candidate.score)}"
+                for candidate in candidates[:3]
             )
         else:
-            message = (f"Position analysis. Best move {_spoken_move(self.database, best.san)}; evaluation {_spoken_evaluation(best.score)}. "
-                       + "; ".join(f"{_spoken_move(self.database, candidate.san)}: "
-                                    f"{_spoken_line(self.database, candidate.pv)}" for candidate in candidates))
+            message = (f"{_spoken_move(self.database, best.san)} {_spoken_evaluation(best.score)}. "
+                       + "; ".join(f"{_spoken_move(self.database, candidate.san)} "
+                                    f"{_spoken_evaluation(candidate.score)}" for candidate in candidates[:3]))
         self._announce(message)
         _play_ui_sound("GenericNotify")
 
@@ -5039,6 +5283,8 @@ class PlayStockfishFrame(AccessibleFrame):
         self._closing = True
         self._thinking_flash_timer.Stop()
         self._clock_timer.Stop()
+        if self._local_position_analysis_cancel is not None:
+            self._local_position_analysis_cancel.set()
         if getattr(self, "_voice_release_event", None) is not None:
             self._voice_release_event.set()
         if self._engine_cancel is not None:
