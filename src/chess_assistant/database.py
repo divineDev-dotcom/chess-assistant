@@ -846,29 +846,43 @@ class GameDatabase:
 
     @_database_locked
     def opening_repertoire(self, username: str) -> list[dict[str, Any]]:
-        """Summarize the configured player's saved results by opening and color."""
+        """Summarize the player's opening results, inferring absent PGN tags from moves."""
         player = username.strip()
         if not player:
             return []
+        from .openings import recognize_game_opening
+
         rows = self.connection.execute("""
-            SELECT white, black, result, opening, eco, date FROM games
-            WHERE white=? COLLATE NOCASE OR black=? COLLATE NOCASE
-        """, (player, player)).fetchall()
+            SELECT g.id, g.white, g.black, g.result, g.opening, g.eco, g.date,
+                   g.white_elo, g.black_elo, g.initial_fen, m.ply, m.san
+            FROM games AS g LEFT JOIN moves AS m ON m.game_id=g.id
+            WHERE g.white=? COLLATE NOCASE OR g.black=? COLLATE NOCASE
+            ORDER BY g.id, m.ply
+        """, (player, player))
         groups: dict[tuple[str, str | None, str], dict[str, Any]] = {}
-        for row in rows:
+        current = None
+        moves: list[str] = []
+
+        def add_game(row, game_moves):
             color = "white" if (row["white"] or "").casefold() == player.casefold() else "black"
+            match = recognize_game_opening(row["initial_fen"], game_moves)
             opening = (row["opening"] or "").strip()
             eco_value = (row["eco"] or "").strip()
             eco = eco_value if eco_value not in {"-", "?"} else None
-            if opening in {"-", "?"}:
-                opening = ""
-            if not opening and not eco:
-                continue
-            label = opening or f"ECO {eco}"
+            if match is not None:
+                opening, eco = match.name, match.eco
+                theory_line = list(match.line)
+            else:
+                if opening in {"-", "?"}:
+                    opening = ""
+                theory_line = []
+            label = opening or (f"ECO {eco}" if eco else "Unclassified opening")
             key = (label, eco, color)
             item = groups.setdefault(key, {
                 "opening": label, "eco": eco, "color": color, "games": 0,
-                "wins": 0, "draws": 0, "losses": 0, "unfinished": 0, "last_played": None,
+                "wins": 0, "draws": 0, "losses": 0, "unfinished": 0,
+                "last_played": None, "theory_line": theory_line,
+                "opponent_rating_total": 0, "opponent_rating_games": 0,
             })
             item["games"] += 1
             result = row["result"]
@@ -879,6 +893,10 @@ class GameDatabase:
                 item["wins" if won else "losses"] += 1
             else:
                 item["unfinished"] += 1
+            opponent_rating = row["black_elo"] if color == "white" else row["white_elo"]
+            if opponent_rating:
+                item["opponent_rating_total"] += int(opponent_rating)
+                item["opponent_rating_games"] += 1
             raw_date = (row["date"] or "").replace(".", "-")
             try:
                 played = date.fromisoformat(raw_date).isoformat()
@@ -886,10 +904,25 @@ class GameDatabase:
                 played = None
             if played and (item["last_played"] is None or played > item["last_played"]):
                 item["last_played"] = played
+
+        for row in rows:
+            if current is None or row["id"] != current["id"]:
+                if current is not None:
+                    add_game(current, moves)
+                current = row
+                moves = []
+            if row["san"]:
+                moves.append(row["san"])
+        if current is not None:
+            add_game(current, moves)
         summaries = list(groups.values())
         for item in summaries:
             decided = item["wins"] + item["draws"] + item["losses"]
             item["score_percent"] = round((item["wins"] + 0.5 * item["draws"]) * 100 / decided, 1) if decided else None
+            item["average_opponent_rating"] = (
+                round(item["opponent_rating_total"] / item["opponent_rating_games"])
+                if item["opponent_rating_games"] else None
+            )
         return sorted(summaries, key=lambda item: (-item["games"], item["opening"].casefold(), item["color"]))
 
     @_database_locked

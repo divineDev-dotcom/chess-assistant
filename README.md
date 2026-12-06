@@ -1,6 +1,6 @@
 # Chess Assistant
 
-Chess Assistant is a keyboard-first Windows desktop app for accessible chess study, local Stockfish play, game recording, Lichess import/live feeds, and AI coaching. Standard Windows controls expose the interface through accessibility APIs. Chess move and interface announcements use NVDA's configured voice when NVDA is running; AI move commentary is spoken with the bundled Piper LibriTTS high-quality English female voice (reader p3922).
+Chess Assistant is a keyboard-first Windows desktop app for accessible chess study, local Stockfish play, game recording, Lichess import/live feeds, and AI coaching. Standard Windows controls expose the interface through accessibility APIs. Chess move and interface announcements use NVDA's configured voice when NVDA is running; AI move commentary is spoken with the bundled Piper HFC Female English (United States) voice.
 
 ## Features
 
@@ -9,15 +9,17 @@ Chess Assistant is a keyboard-first Windows desktop app for accessible chess stu
 - Direct Lichess API imports for games, studies, broadcasts, and authorized game history/live feeds.
 - Optional live analysis for spectator games and a separate opt-in for your own games.
 - SQLite library with bulk PGN import, search, filters, backups, opening explorer, repertoire, and statistics.
+- Opening repertoire statistics inferred from your actual saved game moves, even when PGN opening tags are missing.
+- Detailed selected-game reports combining fixed-depth Stockfish evidence with AI coaching, plus PDF export.
 - OpenAI-compatible coaching, NVIDIA endpoints, selectable Coach/Super GM/Move-by-move/Commentator presets, and custom instructions.
 - Configurable Windows-wide shortcuts while the app is running.
 - Push-to-talk legal move input on the local Stockfish board, using offline English speech recognition. Hold Ctrl+Alt+Shift+V or use the accessible Start/Stop voice move button.
 - Optional Stockfish game clocks with configurable starting time and increment; toggle the clock during a game.
-- Bundled offline Piper LibriTTS high-quality English female speech, plus optional AI commentary for local Stockfish games, Lichess live streams, and saved-game review.
+- Bundled offline Piper HFC Female English (United States) medium speech, plus optional AI commentary for local Stockfish games, Lichess live streams, and saved-game review.
 
 ## Install
 
-Download `ChessAssistant-<version>-windows-x64.zip` from Releases, extract the complete folder, then run `ChessAssistant.exe`. The portable build includes Python dependencies, Stockfish, Piper speech, and Vosk speech recognition. Do not separate the executable from its `_internal` directory. The Piper LibriTTS high-quality voice model is about 137 MB; the complete package is larger because it also includes the app and offline recognition model.
+Download `ChessAssistant-<version>-windows-x64.zip` from Releases, extract the complete folder, then run `ChessAssistant.exe`. The portable build includes Python dependencies, Stockfish, Piper speech, and Vosk speech recognition. Do not separate the executable from its `_internal` directory. The Piper HFC Female medium voice model is about 63 MB; the complete package is larger because it also includes the app and offline recognition model. This voice model is licensed CC BY-NC-SA 4.0 and is restricted to non-commercial use; its model card and attribution are included in `VoiceModels`.
 
 Settings and the default game library use the existing `%APPDATA%\NVDAChessAssistant` profile so current libraries and credentials remain available. Use **File → Change game library location** to select another database.
 
@@ -54,5 +56,5 @@ Build the portable folder with `python tools/build_standalone.py`. See [installa
 - API credentials stay outside the database in Windows Credential Manager.
 - Lichess features use read endpoints and never submit moves.
 - Stockfish runs as a hidden child process. Bundled engine licensing and source notices are shipped with the package.
-- The bundled Piper LibriTTS high-quality voice uses female reader p3922 (speaker ID 0) and is licensed CC BY 4.0. The model card and attribution ship with the app in `VoiceModels`. The Piper engine is GPL-3.0-or-later. Vosk model/license notices are included with the offline speech model.
+- The bundled Piper HFC Female English (United States) medium voice and its model card/attribution ship in `VoiceModels`. The voice asset is CC BY-NC-SA 4.0 and is restricted to non-commercial use; this is separate from the app's GPL-3.0-or-later code license. The Piper engine is GPL-3.0-or-later. Vosk model/license notices are included with the offline speech model.
 - NV Access's x64 NVDA Controller Client is bundled under LGPL-2.1, with its license and upstream source information in the app's `Accessibility` folder.

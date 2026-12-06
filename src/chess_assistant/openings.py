@@ -64,6 +64,29 @@ def recognize_position(fen: str) -> OpeningMatch | None:
     return _position_index().get(_position_key(fen))
 
 
+def recognize_game_opening(initial_fen: str, moves_san: list[str], max_plies: int = 32) -> OpeningMatch | None:
+    """Infer the deepest bundled opening match from a game's actual moves.
+
+    PGN Opening/ECO tags are often absent. Matching each resulting position also
+    recognizes transpositions and returns the database's validated SAN line.
+    """
+    board = chess.Board(initial_fen)
+    if not board.is_valid() or board.fen().split()[:4] != chess.STARTING_FEN.split()[:4]:
+        return None
+    index = _position_index()
+    best = None
+    for san in moves_san[:max_plies]:
+        try:
+            move = board.parse_san(san)
+        except (ValueError, TypeError):
+            break
+        board.push(move)
+        match = index.get(_position_key(board.fen()))
+        if match is not None and (best is None or match.matched_ply > best.matched_ply):
+            best = match
+    return best
+
+
 @lru_cache(maxsize=1)
 def _opening_lines() -> tuple[OpeningLine, ...]:
     lines = []

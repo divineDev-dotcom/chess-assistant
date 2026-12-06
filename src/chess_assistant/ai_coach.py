@@ -73,7 +73,8 @@ class AICoach:
         self.custom_instructions = custom_instructions.strip()
         self.prompt_preset = prompt_preset if prompt_preset in PROMPT_PRESETS else "coach"
 
-    def ask(self, question: str, context: CoachContext, on_chunk=None, *, concise: bool = False) -> str:
+    def ask(self, question: str, context: CoachContext, on_chunk=None, *, concise: bool = False,
+            game_report: bool = False) -> str:
         if not question.strip():
             raise ValueError("Enter a question for the chess coach.")
         validate_fen(context.fen)
@@ -95,6 +96,17 @@ class AICoach:
                 "maximum 35 words. Discuss only the latest move and one key consequence. "
                 "Use plain language; no greetings, headings, lists, long variations, or repeated "
                 "position summaries. If the move is quiet, give one brief observation."
+            )
+        if game_report:
+            system_prompt += (
+                "\n\nPOST-GAME REPORT RULES: Write a detailed, evidence-grounded report with these sections: "
+                "Overall assessment; opening and early plans; turning points; the named player's play; "
+                "the opponent's play; strengths and praise supported by the record; three prioritized "
+                "training improvements; and a short next-session practice plan. Explain complicated ideas "
+                "clearly and use concrete alternatives from supplied Stockfish lines. Separate engine facts "
+                "from coaching interpretation. Analyze the named player only if their exact PGN name is "
+                "provided and matched; otherwise assess both sides evenly. Do not invent ratings, plans, "
+                "or engine findings. Praise only specific decisions that the evidence supports."
             )
         messages = [
             {"role": "system", "content": system_prompt},

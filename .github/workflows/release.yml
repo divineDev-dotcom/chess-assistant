@@ -20,7 +20,7 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: build/voice-cache
-          key: voice-models-piper-libritts-high-v1-vosk-small-en-us-0.15
+          key: voice-models-piper-hfc-female-medium-v1-vosk-small-en-us-0.15
       - run: python -m pip install -e ".[standalone]"
       - run: python tools/build_standalone.py
       - uses: softprops/action-gh-release@v2

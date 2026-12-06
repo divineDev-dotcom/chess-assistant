@@ -9,7 +9,7 @@ Thanks for helping improve Chess Assistant. Keep changes keyboard-operable, scre
 3. Run `python -m pytest` and `python -m ruff check src tools` before submitting.
 4. Build the portable app with `python tools/build_standalone.py`.
 
-Do not commit API keys, Lichess tokens, game data, voice model binaries, or local databases. The Windows build downloads pinned Piper LibriTTS high-quality and Vosk voice assets into an ignored cache and includes them with license notices. Record sources and licenses for bundled assets. Preserve the Stockfish checksum and GPL notices.
+Do not commit API keys, Lichess tokens, game data, voice model binaries, or local databases. The Windows build downloads pinned Piper HFC Female and Vosk voice assets into an ignored cache and includes their model cards and license notices. The HFC Female voice is CC BY-NC-SA 4.0 for non-commercial use; keep its attribution intact. Record sources and licenses for bundled assets. Preserve the Stockfish checksum and GPL notices.
 
 ## Pull requests
 

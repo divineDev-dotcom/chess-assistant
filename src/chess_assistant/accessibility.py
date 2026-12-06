@@ -204,7 +204,7 @@ class WindowsAccessibilityOutput:
                             from piper.voice import PiperVoice
                             from piper.config import SynthesisConfig
                             piper_voice = PiperVoice.load(voice_model)
-                            piper_synthesis_config = SynthesisConfig(speaker_id=0)
+                            piper_synthesis_config = SynthesisConfig()
                         import winsound
                         with tempfile.NamedTemporaryFile(prefix="chess-voice-", suffix=".wav", delete=False) as temp:
                             wav_path = temp.name

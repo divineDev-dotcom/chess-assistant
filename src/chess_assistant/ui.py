@@ -50,6 +50,9 @@ from .lichess import (
     validate_game_stream_event,
 )
 from .openings import recognize_position, search_openings
+from .openings import recognize_game_opening
+from .pdf_export import write_text_pdf
+from .postgame_report import build_engine_evidence, build_game_report, player_color_for_game
 from .time_management import summarize_clock_usage
 from .variations import PGNVariation, read_pgn_variations
 from .voice_moves import preload_model
@@ -396,6 +399,7 @@ class ChessFrame(wx.Frame):
         self._history_import_in_progress = False
         self._history_stats_in_progress = False
         self._database_maintenance_in_progress = False
+        self._opening_repertoire_in_progress = False
         self._stockfish_setup_in_progress = False
         self._stockfish_game_frame = None
         self._pgn_import_in_progress = False
@@ -482,6 +486,7 @@ class ChessFrame(wx.Frame):
         ai_item = file_menu.Append(wx.ID_ANY, "Configure AI coach…")
         coaching_history_item = file_menu.Append(wx.ID_ANY, "AI coaching history…")
         export_item = file_menu.Append(wx.ID_ANY, "Export selected game(s) as PGN…")
+        game_report_item = file_menu.Append(wx.ID_ANY, "Create AI + Stockfish report for selected game…")
         compare_item = file_menu.Append(wx.ID_ANY, "Compare selected games…")
         filter_item = file_menu.Append(wx.ID_ANY, "Filter saved games…")
         clear_filter_item = file_menu.Append(wx.ID_ANY, "Clear game filters")
@@ -524,6 +529,7 @@ class ChessFrame(wx.Frame):
         self.Bind(wx.EVT_MENU, self._configure_ai, ai_item)
         self.Bind(wx.EVT_MENU, self._show_all_coaching_history, coaching_history_item)
         self.Bind(wx.EVT_MENU, self._export_selected, export_item)
+        self.Bind(wx.EVT_MENU, self._create_selected_game_report, game_report_item)
         self.Bind(wx.EVT_MENU, self._compare_selected_games, compare_item)
         self.Bind(wx.EVT_MENU, self._configure_game_filters, filter_item)
         self.Bind(wx.EVT_MENU, self._clear_game_filters, clear_filter_item)
@@ -987,7 +993,7 @@ class ChessFrame(wx.Frame):
             return False
         priority = "now"
         from .accessibility import bundled_voice_asset
-        voice_model = bundled_voice_asset("en_US-libritts-high.onnx")
+        voice_model = bundled_voice_asset("en_US-hfc_female-medium.onnx")
         if not voice_model.is_file():
             self.status.SetLabel("AI commentary was generated, but the bundled Piper voice model is missing.")
             return False
@@ -1034,7 +1040,7 @@ class ChessFrame(wx.Frame):
             external_announce(text, priority=priority)
             return True
         from .accessibility import bundled_voice_asset
-        model_path = bundled_voice_asset("en_US-libritts-high.onnx")
+        model_path = bundled_voice_asset("en_US-hfc_female-medium.onnx")
         tts_engine = "piper"
         return self._accessibility_output.announce(
             text, mode=mode, priority=priority, engine=tts_engine,
@@ -2166,6 +2172,26 @@ class ChessFrame(wx.Frame):
         dialog.ShowModal()
         dialog.Destroy()
 
+    def _create_selected_game_report(self, _event):
+        game_id = self._selected_game_id()
+        if game_id is None:
+            wx.MessageBox("Select one saved game first.", "No game selected", wx.OK | wx.ICON_INFORMATION, self)
+            return
+        game = self.database.get_game(game_id)
+        if game is None:
+            wx.MessageBox("The selected game is no longer in the library.", "Game not found",
+                          wx.OK | wx.ICON_INFORMATION, self)
+            return
+        dialog = GameViewerDialog(self, game, self.database.get_game_moves(game_id), self.database)
+        self._active_game_viewer = dialog
+        try:
+            # Let the modal event loop start, then launch the report directly.
+            wx.CallAfter(dialog._create_game_report)
+            dialog.ShowModal()
+        finally:
+            self._active_game_viewer = None
+            dialog.Destroy()
+
     def _delete_selected(self, _event):
         game_ids = self._selected_game_ids()
         if not game_ids:
@@ -2385,16 +2411,39 @@ class ChessFrame(wx.Frame):
         dialog.Destroy()
 
     def _show_opening_explorer(self, _event):
-        username = self.database.get_setting("lichess.username", "divine-9552") or ""
-        records = self.database.opening_repertoire(username)
+        if self._opening_repertoire_in_progress:
+            return
+        self._opening_repertoire_in_progress = True
+        username = (self.database.get_setting("lichess.username", "divine-9552") or "").strip()
+        self.status.SetLabel("Building your opening repertoire from saved games…")
+
+        def work():
+            try:
+                result = (self.database.opening_repertoire(username), None)
+            except Exception as exc:
+                log.exception("Could not build the opening repertoire")
+                result = (None, str(exc))
+            wx.CallAfter(self._finish_opening_explorer, username, result)
+
+        threading.Thread(target=work, name="opening-repertoire", daemon=True).start()
+
+    def _finish_opening_explorer(self, username, result):
+        self._opening_repertoire_in_progress = False
+        if self._closing or self.IsBeingDeleted():
+            return
+        records, error = result
+        if error:
+            self.status.SetLabel(f"Opening repertoire could not be built: {error}")
+            return
+        self.status.SetLabel(f"Opening repertoire ready: {sum(item['games'] for item in records)} games grouped.")
         dialog = OpeningExplorerDialog(self, records, username)
         dialog.ShowModal()
         dialog.Destroy()
 
     def _show_repertoire(self, _event):
-        dialog = OpeningRepertoireDialog(self, self.database)
-        dialog.ShowModal()
-        dialog.Destroy()
+        # The primary repertoire view is generated from the player's actual
+        # saved games; manual study lines remain available from that view.
+        self._show_opening_explorer(_event)
 
     def _set_analysis_thresholds(self, _event):
         dialog = GameAnalysisSettingsDialog(self, self.database)
@@ -3080,6 +3129,10 @@ class GameViewerDialog(AccessibleDialog):
         self.whole_game_button.SetName("Analyze every position in the saved game")
         self.whole_game_button.Bind(wx.EVT_BUTTON, self._analyze_whole_game)
         controls.Add(self.whole_game_button, 0, wx.ALL, 4)
+        self.create_report_button = wx.Button(panel, label="Create AI + Stockfish report")
+        self.create_report_button.SetName("Create a detailed AI and Stockfish report for this saved game")
+        self.create_report_button.Bind(wx.EVT_BUTTON, self._create_game_report)
+        controls.Add(self.create_report_button, 0, wx.ALL, 4)
         self.game_review_button = wx.Button(panel, label="Whole-game review")
         self.game_review_button.SetName("Read the saved whole-game engine review")
         self.game_review_button.Bind(wx.EVT_BUTTON, self._show_game_review)
@@ -3661,6 +3714,175 @@ class GameViewerDialog(AccessibleDialog):
             self._speak_gesture_text(message)
             return
         self._display_game_review(reviews)
+
+    def _create_game_report(self, _event=None):
+        """Run/reuse a complete Stockfish review, then request a grounded AI report."""
+        if getattr(self, "_game_analysis_cancel", None) is not None:
+            self._speak_gesture_text("A whole-game analysis is already running.")
+            return
+        engine_path = (self.database.get_setting("engine.path", "") or "").strip()
+        if not engine_path:
+            self.live_analysis_output.ChangeValue("Choose a Stockfish engine in File → Stockfish settings before creating a combined report.")
+            self._speak_gesture_text("Stockfish is not configured. Choose an engine first.")
+            return
+        try:
+            depth = int(self.database.get_setting("engine.game_depth", "14"))
+            threads = int(self.database.get_setting("engine.threads", "1"))
+            hash_mb = int(self.database.get_setting("engine.hash_mb", "128"))
+            inaccuracy_cp = int(self.database.get_setting("analysis.inaccuracy_cp", "50"))
+            mistake_cp = int(self.database.get_setting("analysis.mistake_cp", "100"))
+            blunder_cp = int(self.database.get_setting("analysis.blunder_cp", "300"))
+            if not 1 <= depth <= 99 or not 0 <= inaccuracy_cp < mistake_cp < blunder_cp:
+                raise ValueError("Review depth or move-classification thresholds are invalid.")
+        except ValueError as exc:
+            self.live_analysis_output.ChangeValue(f"Invalid game-report settings: {exc}")
+            return
+
+        cancel = threading.Event()
+        self._game_analysis_cancel = cancel
+        self.create_report_button.Disable()
+        self.whole_game_button.Disable()
+        self.analyze_button.Disable()
+        self.live_analysis_button.Disable()
+        self.cancel_review_button.Enable()
+        self.SetTitle("Preparing detailed game report…")
+        game = dict(self._game)
+        moves = list(self.database.get_game_moves(game["id"]))
+        username = (self.database.get_setting("lichess.username", "divine-9552") or "").strip()
+        database = self.database
+
+        def work():
+            reviews = []
+            try:
+                reviews = database.get_game_review(game["id"])
+                complete_saved_review = (
+                    len(reviews) == len(moves)
+                    and all(review.get("san") == move.get("san") for review, move in zip(reviews, moves))
+                )
+                if complete_saved_review:
+                    depth_used = int(reviews[0]["depth"]) if reviews else depth
+                    reviews_for_report = reviews
+                else:
+                    def report_progress(done, total):
+                        wx.CallAfter(self._update_game_report_progress, done, total, "Stockfish")
+
+                    with Stockfish(engine_path, threads=threads, hash_mb=hash_mb) as engine:
+                        analyzed = analyze_game(
+                            engine, game["initial_fen"], moves, depth=depth,
+                            inaccuracy_cp=inaccuracy_cp, mistake_cp=mistake_cp, blunder_cp=blunder_cp,
+                            cancel=cancel, progress=report_progress,
+                        )
+                    database.save_game_review(game["id"], depth, analyzed)
+                    reviews_for_report = [asdict(item) for item in analyzed]
+                    depth_used = depth
+                if cancel.is_set():
+                    raise AnalysisCancelled("Game report was cancelled.")
+                opening_match = recognize_game_opening(
+                    game["initial_fen"], [move["san"] for move in moves],
+                )
+                opening_name = (opening_match.name if opening_match else
+                                game.get("opening") or game.get("eco"))
+                report_game = dict(game)
+                if opening_name and not (report_game.get("opening") or "").strip():
+                    report_game["opening"] = opening_name
+                engine_evidence = build_engine_evidence(report_game, reviews_for_report, username, depth_used)
+                own_color = player_color_for_game(game, username)
+                final_fen = game.get("final_fen") or game["initial_fen"]
+                historical = None
+                if own_color and username:
+                    try:
+                        historical = database.historical_summary(username)
+                    except (sqlite3.Error, ValueError):
+                        log.exception("Could not add the player's history to the game report")
+                from .ai_coach import AICoach, CoachContext
+                from .credentials import CredentialStore
+                model = (database.get_setting("ai.model", "") or "").strip()
+                api_key = CredentialStore().get("openai_api_key")
+                ai_analysis = None
+                ai_error = None
+                if not model or not api_key:
+                    ai_error = "Configure an AI model and API key in File → Configure AI coach, then create the report again to add coaching analysis."
+                else:
+                    try:
+                        requested_tokens = int(database.get_setting("ai.max_output_tokens", "600"))
+                        max_tokens = max(2400, min(6000, requested_tokens))
+                        temperature_value = (database.get_setting("ai.temperature", "") or "").strip()
+                        coach = AICoach(
+                            api_key=api_key,
+                            model=model,
+                            base_url=database.get_setting("ai.endpoint", "") or None,
+                            timeout=min(120, int(database.get_setting("ai.timeout", "60"))),
+                            temperature=float(temperature_value) if temperature_value else None,
+                            max_output_tokens=max_tokens,
+                            streaming=False,
+                            custom_instructions=database.get_setting("ai.instructions", "") or "",
+                            prompt_preset=database.get_setting("ai.prompt_preset", "super_gm") or "super_gm",
+                        )
+                        context = CoachContext(
+                            fen=final_fen,
+                            player_color=own_color,
+                            pgn=game.get("pgn"),
+                            opening=opening_name,
+                            engine_summary=engine_evidence,
+                            historical_context=historical,
+                        )
+                        question = (
+                            f"Create a detailed post-game coaching report for {game.get('white') or 'Unknown'} "
+                            f"versus {game.get('black') or 'Unknown'} (result {game.get('result') or '*'}). "
+                            f"The user's configured account name is {username or 'not configured'!r}; exact matched side: "
+                            f"{own_color or 'unknown'}. Use the full PGN and the supplied fixed-depth Stockfish move review. "
+                            "Explain the opening choices, key tactical and strategic turning points, conversion or defense, "
+                            "specific strengths worth praising, and the three most useful improvements. Give concrete "
+                            "alternatives only when supported by engine lines, explain why, and finish with a practical "
+                            "training plan. Assess both players when the account side is unverified."
+                        )
+                        wx.CallAfter(self._update_game_report_phase, "Generating the detailed AI coaching analysis…")
+                        ai_analysis = coach.ask(question, context, game_report=True)
+                    except Exception as exc:  # noqa: BLE001 - provider exceptions vary.
+                        log.exception("AI section of the post-game report failed")
+                        ai_error = str(exc)
+                report = build_game_report(report_game, reviews_for_report, username, depth_used, ai_analysis, ai_error)
+                result = (report, None)
+            except AnalysisCancelled:
+                result = (None, "cancelled")
+            except Exception as exc:  # noqa: BLE001 - engine/database failures vary.
+                log.exception("Could not create the AI and Stockfish game report")
+                result = (None, str(exc))
+            wx.CallAfter(self._finish_game_report, result)
+
+        threading.Thread(target=work, name="ai-stockfish-game-report", daemon=True).start()
+
+    def _update_game_report_progress(self, done, total, phase):
+        if not self._closing:
+            self.SetTitle(f"{phase} report: position {done} of {total}")
+
+    def _update_game_report_phase(self, message):
+        if not self._closing:
+            self.SetTitle(message)
+
+    def _finish_game_report(self, result):
+        self._game_analysis_cancel = None
+        if self._closing or self.IsBeingDeleted():
+            return
+        self.create_report_button.Enable()
+        self.whole_game_button.Enable()
+        self.analyze_button.Enable()
+        self.live_analysis_button.Enable()
+        self.cancel_review_button.Disable()
+        self.SetTitle(f"Game: {self._game.get('white') or 'Unknown'} versus {self._game.get('black') or 'Unknown'}")
+        report, error = result
+        if error == "cancelled":
+            self.live_analysis_output.ChangeValue("Game report cancelled.")
+            self._speak_gesture_text("Game report cancelled.")
+            return
+        if error:
+            self.live_analysis_output.ChangeValue(f"Game report failed: {error}")
+            self._speak_gesture_text(f"Game report failed: {error}")
+            return
+        self.live_analysis_output.ChangeValue("Detailed AI and Stockfish report is ready. The report window is open.")
+        dialog = GameReportDialog(self, report)
+        dialog.ShowModal()
+        dialog.Destroy()
 
     def _browse_pgn_variations(self, _event):
         try:
@@ -5580,7 +5802,10 @@ class OpeningExplorerDialog(AccessibleDialog):
         self._visible_records = []
         panel = wx.Panel(self)
         root = wx.BoxSizer(wx.VERTICAL)
-        root.Add(wx.StaticText(panel, label=f"Saved opening results for {username or 'configured player'}; grouped by color."),
+        root.Add(wx.StaticText(panel, label=(
+            f"Opening results for {username or 'the configured player'}; openings are inferred from actual moves "
+            "when PGN tags are missing. Results and average opponent rating are grouped by color."
+        )),
                  0, wx.ALL | wx.EXPAND, 8)
         self.search = wx.TextCtrl(panel, style=wx.TE_PROCESS_ENTER)
         self.search.SetName("Search openings by name or ECO code")
@@ -5603,6 +5828,10 @@ class OpeningExplorerDialog(AccessibleDialog):
         browse_theory.SetName("Browse bundled theoretical openings")
         browse_theory.Bind(wx.EVT_BUTTON, self._browse_theory)
         buttons.Add(browse_theory, 0, wx.RIGHT, 8)
+        saved_lines = wx.Button(panel, label="Saved study lines…")
+        saved_lines.SetName("Browse manually saved repertoire study lines")
+        saved_lines.Bind(wx.EVT_BUTTON, self._browse_saved_lines)
+        buttons.Add(saved_lines, 0, wx.RIGHT, 8)
         close = wx.Button(panel, wx.ID_OK, "Close")
         close.Bind(wx.EVT_BUTTON, lambda _event: self.EndModal(wx.ID_OK))
         buttons.Add(close, 0)
@@ -5616,13 +5845,23 @@ class OpeningExplorerDialog(AccessibleDialog):
         dialog.ShowModal()
         dialog.Destroy()
 
+    def _browse_saved_lines(self, _event):
+        dialog = OpeningRepertoireDialog(self, self.GetParent().database)
+        dialog.ShowModal()
+        dialog.Destroy()
+
     def _refresh(self, _event=None):
         term = self.search.GetValue().strip().casefold()
         self._visible_records = [record for record in self.records
                                  if not term or term in record["opening"].casefold()
                                  or term in (record["eco"] or "").casefold()]
         self.list.DeleteAllItems()
-        self.details.SetValue(f"{len(self._visible_records)} opening record(s). Select a row for results by outcome.")
+        if self._visible_records:
+            self.details.SetValue(f"{len(self._visible_records)} opening record(s). Select a row for results by outcome, sample size, and the matching theory line.")
+        elif not self.username:
+            self.details.SetValue("Configure your Lichess username under File → Configure Lichess account, or import PGNs that contain your exact player name. Then reopen this report.")
+        else:
+            self.details.SetValue(f"No saved games match {self.username} yet. Import your PGN files or Lichess game history; openings will be identified from moves even if the PGN has no Opening or ECO tags.")
         for record in self._visible_records:
             row = self.list.InsertItem(self.list.GetItemCount(), record["opening"])
             score = "No completed games" if record["score_percent"] is None else f"{record['score_percent']:.1f}%"
@@ -5641,7 +5880,9 @@ class OpeningExplorerDialog(AccessibleDialog):
             f"{item['opening']}. ECO {item['eco'] or 'not recorded'}. Played as {item['color']}. "
             f"{item['games']} games: {item['wins']} wins, {item['draws']} draws, "
             f"{item['losses']} losses, {item['unfinished']} unfinished. Score: {score}. "
-            f"Last played: {item['last_played'] or 'date unknown'}."
+            f"Last played: {item['last_played'] or 'date unknown'}. "
+            f"Average opponent rating: {item['average_opponent_rating'] or 'not recorded'}. "
+            f"Bundled theory line: {' '.join(item.get('theory_line') or []) or 'No matching theory line was found.'}"
         )
 
 
@@ -6482,13 +6723,13 @@ class SpeechSettingsDialog(AccessibleDialog):
         self.output_mode.SetSelection(mode_values.index(current_mode))
         root.Add(self.output_mode, 0, wx.ALL | wx.EXPAND, 12)
         root.Add(wx.StaticText(panel, label="Speech voice"), 0, wx.LEFT | wx.RIGHT | wx.TOP, 12)
-        self.tts_engine = wx.Choice(panel, choices=["Piper LibriTTS English female (high quality, offline)"])
+        self.tts_engine = wx.Choice(panel, choices=["Piper HFC Female English (United States), offline"])
         self.tts_engine.SetName("Speech voice engine")
         self.tts_engine.SetSelection(0)
         root.Add(self.tts_engine, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 12)
         root.Add(wx.StaticText(
             panel,
-            label="Chess move and interface announcements use NVDA's configured voice while NVDA is running. AI move commentary uses bundled Piper LibriTTS high-quality English female speaker p3922. Turn speech off here to mute both. Chessboard squares expose names and roles through Windows accessibility APIs.",
+            label="Chess move and interface announcements use NVDA's configured voice while NVDA is running. AI move commentary uses the bundled Piper HFC Female English (United States) voice. Turn speech off here to mute both. Chessboard squares expose names and roles through Windows accessibility APIs.",
         ), 0, wx.ALL | wx.EXPAND, 12)
         buttons = wx.StdDialogButtonSizer()
         save = wx.Button(panel, wx.ID_OK, "Save")
@@ -7041,6 +7282,45 @@ class TextDisplayDialog(AccessibleDialog):
         root.Add(close, 0, wx.ALIGN_RIGHT | wx.ALL, 8)
         panel.SetSizer(root)
         self.content.SetFocus()
+
+
+class GameReportDialog(AccessibleDialog):
+    """Selectable text report with a native PDF export action."""
+
+    def __init__(self, parent, report: str):
+        super().__init__(parent, title="AI and Stockfish post-game report", size=(900, 700))
+        panel = wx.Panel(self)
+        root = wx.BoxSizer(wx.VERTICAL)
+        self.content = wx.TextCtrl(panel, value=report,
+                                   style=wx.TE_MULTILINE | wx.TE_READONLY | wx.TE_DONTWRAP)
+        self.content.SetName("Detailed AI coaching and Stockfish game report")
+        root.Add(self.content, 1, wx.ALL | wx.EXPAND, 10)
+        buttons = wx.BoxSizer(wx.HORIZONTAL)
+        save = wx.Button(panel, label="Export PDF…")
+        save.SetName("Export this game report as a PDF document")
+        save.Bind(wx.EVT_BUTTON, self._export_pdf)
+        buttons.Add(save, 0, wx.RIGHT, 8)
+        close = wx.Button(panel, wx.ID_OK, "Close")
+        close.Bind(wx.EVT_BUTTON, lambda _event: self.EndModal(wx.ID_OK))
+        buttons.Add(close, 0)
+        root.Add(buttons, 0, wx.ALIGN_RIGHT | wx.ALL, 8)
+        panel.SetSizer(root)
+        self.content.SetFocus()
+
+    def _export_pdf(self, _event):
+        with wx.FileDialog(
+            self, "Save game report as PDF", wildcard="PDF files (*.pdf)|*.pdf",
+            style=wx.FD_SAVE | wx.FD_OVERWRITE_PROMPT,
+        ) as dialog:
+            if dialog.ShowModal() != wx.ID_OK:
+                return
+            try:
+                path = write_text_pdf(self.content.GetValue(), dialog.GetPath())
+            except OSError as exc:
+                wx.MessageBox(f"Could not export the PDF: {exc}", "PDF export failed",
+                              wx.OK | wx.ICON_ERROR, self)
+                return
+        wx.MessageBox(f"Report saved to {path}.", "PDF exported", wx.OK | wx.ICON_INFORMATION, self)
 
 
 class PGNVariationDialog(AccessibleDialog):
