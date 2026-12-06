@@ -17,8 +17,9 @@ import chess
 import chess.pgn
 import wx
 
-from .application import save_database_path
 from .accessibility import WindowsAccessibilityOutput
+from .ai_coach import score_for_coach
+from .application import save_database_path
 from .chess_data import (
     ChessDataError,
     describe_position,
@@ -48,11 +49,13 @@ from .lichess import (
     stream_player_context,
     validate_game_stream_event,
 )
-from .openings import recognize_position, search_openings
-from .openings import recognize_game_opening
+from .openings import recognize_game_opening, recognize_position, search_openings
 from .pdf_export import write_text_pdf
-from .postgame_report import build_engine_evidence, build_game_report, player_color_for_game
-from .ai_coach import score_for_coach
+from .postgame_report import (
+    build_engine_evidence,
+    build_game_report,
+    player_color_for_game,
+)
 from .time_management import summarize_clock_usage
 from .variations import PGNVariation, read_pgn_variations
 from .voice_moves import preload_model
@@ -2644,8 +2647,22 @@ class ChessFrame(wx.Frame):
     def _show_opening_explorer(self, _event):
         if self._opening_repertoire_in_progress:
             return
+        username = (self.database.get_setting("lichess.username", "") or "").strip()
+        if not username:
+            dialog = wx.TextEntryDialog(
+                self,"Enter the exact player name used in your imported PGN headers.",
+                "Opening performance", "",
+            )
+            if dialog.ShowModal() != wx.ID_OK:
+                dialog.Destroy()
+                return
+            username = dialog.GetValue().strip()
+            dialog.Destroy()
+        if not username:
+            wx.MessageBox("Enter your exact PGN player name to build an opening performance report.",
+                          "Player name required", wx.OK | wx.ICON_INFORMATION, self)
+            return
         self._opening_repertoire_in_progress = True
-        username = (self.database.get_setting("lichess.username", "divine-9552") or "").strip()
         self.status.SetLabel("Building your opening repertoire from saved games…")
 
         def work():
@@ -2665,6 +2682,8 @@ class ChessFrame(wx.Frame):
         records, error = result
         if error:
             self.status.SetLabel(f"Opening repertoire could not be built: {error}")
+            wx.MessageBox(error,"Opening performance unavailable",wx.OK|wx.ICON_ERROR,self)
+            self.announce_to_screen_reader(f"Opening performance unavailable: {error}")
             return
         self.status.SetLabel(f"Opening repertoire ready: {sum(item['games'] for item in records)} games grouped.")
         dialog = OpeningExplorerDialog(self, records, username)
@@ -3987,6 +4006,17 @@ class GameViewerDialog(AccessibleDialog):
             self._ensure_auto_stockfish_analysis(max(0, self.move_list.GetSelection()))
             return
         self._display_game_review(reviews)
+        try:
+            created = self.database.generate_training_exercises_from_reviews(
+                game_id=self._game["id"],limit=25,
+            )
+        except (sqlite3.Error,ValueError):
+            log.exception("Could not create training exercises from the completed game review")
+            created = 0
+        if created:
+            notice = f"\n\nTraining workspace: {created} new exercise(s) created from this engine review."
+            self.live_analysis_output.AppendText(notice)
+            self.live_analysis_output.SetInsertionPoint(0)
         self._ensure_auto_stockfish_analysis(max(0, self.move_list.GetSelection()))
         if self.review_commentary.GetValue():
             self._queue_review_commentary(max(0, self.move_list.GetSelection()))
@@ -6066,6 +6096,7 @@ class OpeningRepertoireDialog(AccessibleDialog):
         search_row.Add(self.search, 1, wx.RIGHT, 8)
         self.color_filter = wx.Choice(panel, choices=["All lines", "White repertoire", "Black repertoire"])
         self.color_filter.SetName("Filter saved repertoire by side")
+        self.color_filter.SetSelection(0)
         self.color_filter.Bind(wx.EVT_CHOICE, self._refresh)
         search_row.Add(self.color_filter, 0)
         root.Add(search_row, 0, wx.ALL | wx.EXPAND, 8)
@@ -6204,6 +6235,7 @@ class OpeningExplorerDialog(AccessibleDialog):
     def __init__(self, parent, records, username):
         super().__init__(parent, title="Opening explorer", size=(820, 560))
         self.records = records
+        self.username = username.strip()
         self._visible_records = []
         panel = wx.Panel(self)
         root = wx.BoxSizer(wx.VERTICAL)
@@ -7912,6 +7944,7 @@ class TrainingPositionSetupDialog(AccessibleDialog):
         self.solution.SetName("Expected solution line in SAN, separated by spaces")
         self.theme = wx.Choice(panel, choices=["Tactics", "Endgame", "Strategy", "Defense", "Calculation", "Other"])
         self.theme.SetName("Training exercise theme")
+        self.theme.SetSelection(0)
         for label, control in (("Exercise prompt", self.prompt), ("Theme", self.theme),
                                ("Solution line (SAN moves)", self.solution)):
             root.Add(wx.StaticText(panel, label=label), 0, wx.LEFT | wx.RIGHT | wx.TOP, 10)
@@ -7937,15 +7970,21 @@ class TrainingWorkspaceDialog(AccessibleDialog):
     """Browse saved puzzles and track success rates over practice sessions."""
 
     def __init__(self, parent, database):
-        super().__init__(parent, title="Training workspace", size=(850, 550))
+        super().__init__(parent, title="Training workspace", size=(900, 620))
         self.database = database
         self.items = []
+        self._generation_active = False
         panel = wx.Panel(self)
         root = wx.BoxSizer(wx.VERTICAL)
+        root.Add(wx.StaticText(panel,label=(
+            "Exercises are generated from Stockfish-reviewed inaccuracies, mistakes, and missed wins. "
+            "Analyze a saved game to add more automatically, or generate from reviews already in your library."
+        )),0,wx.ALL|wx.EXPAND,8)
         self.list = wx.ListCtrl(panel, style=wx.LC_REPORT | wx.LC_SINGLE_SEL)
         self.list.SetName("Saved chess training exercises and practice results")
         self.theme_filter = wx.Choice(panel, choices=["All themes", "Tactics", "Endgame", "Strategy", "Defense", "Calculation", "Other"])
         self.theme_filter.SetName("Filter training exercises by theme")
+        self.theme_filter.SetSelection(0)
         self.theme_filter.Bind(wx.EVT_CHOICE,lambda _event:self._refresh())
         root.Add(self.theme_filter,0,wx.ALL|wx.EXPAND,8)
         for col, (title, width) in enumerate((("Exercise", 280), ("Theme", 100), ("Source game", 210),
@@ -7958,6 +7997,10 @@ class TrainingWorkspaceDialog(AccessibleDialog):
         self.details.SetMinSize((-1, 100))
         root.Add(self.details, 0, wx.ALL | wx.EXPAND, 10)
         row = wx.BoxSizer(wx.HORIZONTAL)
+        self.generate_button=wx.Button(panel,label="Generate from reviewed games")
+        self.generate_button.SetName("Create training exercises from saved Stockfish review positions")
+        self.generate_button.Bind(wx.EVT_BUTTON,self._generate_from_reviews)
+        row.Add(self.generate_button,0,wx.RIGHT,8)
         practice = wx.Button(panel, label="Practice selected")
         practice.Bind(wx.EVT_BUTTON, self._practice)
         row.Add(practice, 0, wx.RIGHT, 8)
@@ -7971,6 +8014,7 @@ class TrainingWorkspaceDialog(AccessibleDialog):
         panel.SetSizer(root)
         self._refresh()
         self.list.SetFocus()
+        wx.CallAfter(self._generate_from_reviews,None)
 
     def _refresh(self):
         selected_theme=self.theme_filter.GetStringSelection() if hasattr(self,"theme_filter") else "All themes"
@@ -7985,7 +8029,54 @@ class TrainingWorkspaceDialog(AccessibleDialog):
             for col, value in enumerate((item["theme"], source, str(attempts), str(successes), rate), 1):
                 self.list.SetItem(row, col, value)
             self.list.SetItemData(row, item["id"])
-        self.details.SetValue(f"{len(self.items)} exercise(s). Select one and press Practice selected.")
+        if self.items:
+            self.details.SetValue(f"{len(self.items)} exercise(s) in this view. Select one and press Practice selected.")
+        else:
+            self.details.SetValue(
+                "No exercises for this theme yet. The workspace is generating puzzles from saved Stockfish reviews. "
+                "To create source material, open a game, choose Analyze whole game, then return here. "
+                "You can also save a position from a game board with Save training exercise."
+            )
+
+    def _generate_from_reviews(self,_event):
+        if self._generation_active:
+            return
+        self._generation_active=True
+        self.generate_button.Disable()
+        self.details.SetValue("Looking for reviewed critical positions and building validated exercises…")
+
+        def work():
+            try:
+                created=self.database.generate_training_exercises_from_reviews(limit=250)
+                error=None
+            except Exception as exc:
+                log.exception("Could not generate training exercises from saved reviews")
+                created,error=0,str(exc)
+            wx.CallAfter(self._finish_generation,created,error)
+
+        threading.Thread(target=work,name="training-exercise-generation",daemon=True).start()
+
+    def _finish_generation(self,created,error):
+        self._generation_active=False
+        if self.IsBeingDeleted():
+            return
+        self.generate_button.Enable()
+        self._refresh()
+        if error:
+            self.details.SetValue(f"Exercise generation failed: {error}. You can still save an exercise from a game board.")
+            return
+        if created:
+            self.details.SetValue(f"Created {created} validated exercise(s) from saved Stockfish reviews. Select one and press Practice selected.")
+        elif not self.items:
+            self.details.SetValue(
+                "No reviewed critical positions are saved yet. Open a game, choose Analyze whole game, and return here; "
+                "the review will create exercises automatically. You can also choose Save training exercise on a game board."
+            )
+        owner=self.GetParent()
+        while owner and not hasattr(owner,"_update_library_metrics"):
+            owner=owner.GetParent()
+        if owner:
+            owner._update_library_metrics()
 
     def _selected(self):
         index = self.list.GetFirstSelected()
@@ -8109,6 +8200,7 @@ class CoachJournalEntryDialog(AccessibleDialog):
         root = wx.BoxSizer(wx.VERTICAL)
         self.kind = wx.Choice(panel, choices=["Personal note", "Improvement goal"])
         self.kind.SetName("Journal entry type")
+        self.kind.SetSelection(0)
         self.title = wx.TextCtrl(panel)
         self.title.SetName("Note or goal title")
         self.body = wx.TextCtrl(panel, style=wx.TE_MULTILINE | wx.TE_WORDWRAP)
@@ -8512,7 +8604,9 @@ class TournamentWorkspaceDialog(AccessibleDialog):
         if dialog.ShowModal()!=wx.ID_OK: dialog.Destroy(); return
         name=dialog.GetValue().strip(); dialog.Destroy()
         try: report=self.database.opponent_preparation_summary(name)
-        except (ValueError,sqlite3.Error) as exc: wx.MessageBox(str(exc),"Preparation unavailable",wx.OK|wx.ICON_ERROR,self); return
+        except Exception as exc:
+            log.exception("Opponent preparation report failed for %r",name)
+            wx.MessageBox(f"Could not prepare for {name}: {exc}","Preparation unavailable",wx.OK|wx.ICON_ERROR,self); return
         view=TextDisplayDialog(self,f"Prepare for {name}",report); view.ShowModal(); view.Destroy()
 
     def _delete_event(self,_event):

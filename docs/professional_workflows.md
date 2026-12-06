@@ -19,7 +19,7 @@ Reports identify the strongest engine moments, missed winning opportunities, and
 
 ## Opening preparation
 
-- **Opening performance from saved games…** summarizes your results from imported games and recognizes openings from their moves when PGN tags are absent.
+- **Opening performance from saved games…** summarizes your results from imported games and recognizes openings from their moves when PGN tags are absent. If no account name is configured, enter the exact player name from your PGN headers. The report shows a clear import/configuration message when that player has no saved games.
 - **My saved repertoire** on the main workspace opens lines you have saved. To build one, open a saved game, navigate to the end of your prepared line, and choose **Save opening line** on the board; enter the line name and the side it prepares. Or choose **Add line by SAN…** in My saved repertoire and enter a legal move sequence from the standard starting position. Standard move numbers such as `1. e4 e5 2. Nf3` and attached forms such as `1.e4` are accepted; every move is validated before saving.
 - Search by opening name or ECO and filter to **White repertoire** or **Black repertoire**. Select a saved line to read its full SAN sequence, notes, and practice history. Choose **Edit preparation notes** to add plans, then **Practice selected line**. The board follows the opponent's saved moves automatically; play your moves using arrows and Enter on the source and destination squares. Wrong legal moves, completion, attempts, and elapsed time are tracked.
 - **Tournament preparation and rounds → Prepare for opponent** summarizes imported games, colors, results, ratings, opening choices, and common early moves. Tendencies describe the imported sample and do not predict an opponent's next move.
@@ -33,7 +33,7 @@ Reports identify the strongest engine moments, missed winning opportunities, and
 
 ## Training workspace
 
-From a saved-game board, navigate to a position and choose **Save training exercise**. Select a theme (Tactics, Endgame, Strategy, Defense, Calculation, or Other), enter a short prompt, and provide a legal SAN solution line. Stockfish's best line is offered as a starting point when analysis is available. The first move is scored; the remaining line is revealed after a correct move.
+After **Analyze whole game** finishes, Chess Assistant automatically creates up to 25 validated exercises from that game's saved Stockfish inaccuracies, mistakes, blunders, and missed wins. It uses the engine's strongest legal line and labels positions as Tactics, Calculation, or Endgame. Open **Training workspace** to practice them. **Generate from reviewed games** also finds exercises in older saved reviews. If it reports no exercises, analyze a game first or create one manually: on a saved-game board, navigate to a position and choose **Save training exercise**, select a theme, enter a short prompt, and provide a legal SAN solution line. The first move is scored; the remaining line is revealed after a correct move.
 
 Open **File → Training workspace** to filter by theme, practice an exercise, review recent attempts, and compare total attempts, successes, and success rate. The exercise board uses the same accessible square names, arrow-key navigation, and Enter-to-move interaction as game replay.
 

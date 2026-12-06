@@ -8,6 +8,7 @@ import re
 import sqlite3
 import tempfile
 import threading
+from collections import Counter
 from collections.abc import Callable
 from datetime import date
 from functools import wraps
@@ -1398,6 +1399,74 @@ class GameDatabase:
     def delete_training_position(self, position_id: int) -> None:
         with self.connection:
             self.connection.execute("DELETE FROM training_positions WHERE id=?", (position_id,))
+
+    @_database_locked
+    def generate_training_exercises_from_reviews(self, *, game_id: int | None = None,
+                                                  limit: int = 100) -> int:
+        """Create board-ready exercises from distinct, engine-reviewed critical moves."""
+        if not 1 <= limit <= 1000:
+            raise ValueError("Generate between 1 and 1,000 exercises at a time.")
+        params: list[Any] = []
+        game_filter = ""
+        if game_id is not None:
+            game_filter = "AND g.id=?"
+            params.append(int(game_id))
+        params.append(limit)
+        rows = self.connection.execute(f"""
+            SELECT g.id AS game_id,g.initial_fen,g.white,g.black,r.ply,r.mover,r.san,
+                   r.best_move,r.principal_variation,r.classification,r.loss_cp,
+                   CASE WHEN r.ply<=1 THEN g.initial_fen ELSE
+                       (SELECT m.fen FROM moves m WHERE m.game_id=g.id AND m.ply=r.ply-1)
+                   END AS before_fen
+            FROM move_reviews r JOIN games g ON g.id=r.game_id
+            WHERE r.depth=(SELECT MAX(r2.depth) FROM move_reviews r2
+                           WHERE r2.game_id=r.game_id AND r2.ply=r.ply)
+              AND r.classification IN ('Inaccuracy threshold','Mistake threshold',
+                                       'Blunder threshold','Missed winning opportunity',
+                                       'Mate evaluation worsened')
+              AND NOT EXISTS (SELECT 1 FROM training_positions p
+                              WHERE p.source_game_id=g.id AND p.source_ply=r.ply-1)
+              {game_filter}
+            ORDER BY CASE r.classification WHEN 'Blunder threshold' THEN 0
+                 WHEN 'Missed winning opportunity' THEN 1 WHEN 'Mate evaluation worsened' THEN 2
+                 WHEN 'Mistake threshold' THEN 3 ELSE 4 END,
+                 COALESCE(r.loss_cp,0) DESC,r.game_id DESC,r.ply
+            LIMIT ?
+        """, params).fetchall()
+        created = 0
+        with self.connection:
+            for row in rows:
+                if not row["before_fen"] or not row["best_move"]:
+                    continue
+                variation = (row["principal_variation"] or "").split()[:30]
+                line = [row["best_move"]]
+                if variation and variation[0] == row["best_move"]:
+                    line = variation
+                board = chess.Board(row["before_fen"])
+                if not board.is_valid():
+                    continue
+                no_queens = not board.pieces(chess.QUEEN, chess.WHITE) and not board.pieces(chess.QUEEN, chess.BLACK)
+                non_pawn_material = sum(
+                    len(board.pieces(piece_type, color)) * value
+                    for piece_type, value in ((chess.ROOK,5),(chess.BISHOP,3),(chess.KNIGHT,3))
+                    for color in (chess.WHITE,chess.BLACK)
+                )
+                theme = ("Endgame" if no_queens and non_pawn_material <= 13 else
+                         "Tactics" if row["classification"] in {"Blunder threshold","Missed winning opportunity","Mate evaluation worsened"}
+                         else "Calculation")
+                mover = row["mover"] or ("White" if board.turn else "Black")
+                prompt = f"Find the best move for {mover} in this position."
+                try:
+                    self.save_training_position(
+                        row["before_fen"],prompt,line,source_game_id=int(row["game_id"]),
+                        source_ply=max(0,int(row["ply"])-1),theme=theme,
+                    )
+                except (ValueError,sqlite3.Error):
+                    # A malformed imported review must not prevent exercises from
+                    # being made from other valid, saved review positions.
+                    continue
+                created += 1
+        return created
 
     @_database_locked
     def save_journal_entry(self, kind: str, title: str, body: str = "", *, due_date: str | None = None,

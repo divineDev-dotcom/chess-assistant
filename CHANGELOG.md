@@ -9,6 +9,13 @@ Notable changes to Chess Assistant are recorded here.
 - Refresh the project README, add a branded banner and security policy, and improve repository metadata and Git hygiene.
 - Keep the application version and Lichess User-Agent aligned with the package version.
 
+## 0.4.2
+
+- Fix opponent preparation when imported move histories need frequency counts.
+- Fix empty opening-performance views and request the player's exact PGN name when it is not configured.
+- Generate validated training exercises automatically from saved Stockfish critical-move reviews and add a manual generation action.
+- Skip incomplete Stockfish candidate records that do not include a score instead of failing whole-game review.
+
 ## 0.4.1
 
 - Redesign the main workspace with a clearer library header, study tool shortcuts, and asynchronous library overview cards.

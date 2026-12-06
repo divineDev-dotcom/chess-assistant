@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
+import subprocess
+import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-import subprocess
-import sys
 from threading import Event
 from time import monotonic
 
@@ -181,9 +181,10 @@ class Stockfish:
         candidates = []
         for info in infos:
             pv = info.get("pv", [])
-            if not pv:
+            score_info = info.get("score")
+            if not pv or score_info is None:
                 continue
-            score = info["score"].pov(perspective)
+            score = score_info.pov(perspective)
             cp = score.score()
             mate = score.mate()
             if mate is not None:
