@@ -83,6 +83,30 @@ def _stage_nvda_controller_client(destination: Path) -> None:
         f"SHA-256: {NVDA_CONTROLLER_CLIENT_SHA256}\n", encoding="utf-8")
 
 
+def _stage_maia3(app_dir: Path) -> None:
+    """Include the independently frozen Maia-3 CPU UCI engine and its license."""
+    built_engine = ROOT / "build" / "maia3-dist" / "maia3-uci"
+    executable = built_engine / "maia3-uci.exe"
+    license_file = ROOT / "vendor" / "maia3" / "LICENSE"
+    provenance = ROOT / "vendor" / "maia3" / "CHESS_ASSISTANT_UPSTREAM.txt"
+    if not executable.is_file():
+        raise SystemExit(
+            "The bundled Maia-3 engine has not been built. Run "
+            "tools/build_maia3_uci.ps1 before packaging Chess Assistant."
+        )
+    if not license_file.is_file() or not provenance.is_file():
+        raise SystemExit("The Maia-3 license or upstream attribution file is missing.")
+    destination = app_dir / "_internal" / "Maia3"
+    shutil.copytree(built_engine, destination, dirs_exist_ok=True)
+    shutil.copy2(license_file, destination / "MAIA3_LICENSE.txt")
+    shutil.copy2(provenance, destination / "MAIA3_UPSTREAM.txt")
+    (destination / "MAIA3_CHECKPOINTS.txt").write_text(
+        "Maia-3 checkpoint files are not bundled. On first use, Maia downloads the selected model from Hugging Face and caches it locally.\n"
+        "Model choices: Maia-3 5M (CPU recommended), 23M, or 79M.\n",
+        encoding="utf-8",
+    )
+
+
 def _download(url: str, path: Path, expected_sha256: str = "") -> None:
     if path.is_file() and path.stat().st_size:
         digest = hashlib.sha256(path.read_bytes()).hexdigest()
@@ -143,6 +167,7 @@ def _stage_documentation(app_dir: Path) -> None:
         ROOT / "SECURITY.md": documentation / "SECURITY.md",
         ROOT / "docs" / "installation.md": documentation / "Installation.md",
         ROOT / "docs" / "user_manual.md": documentation / "User_Manual.md",
+        ROOT / "docs" / "on_device_ml.md": documentation / "On_Device_ML.md",
         ROOT / "docs" / "professional_workflows.md": documentation / "Professional_Workflows.md",
         ROOT / "docs" / "keyboard_shortcuts.md": documentation / "Keyboard_Shortcuts.md",
         ROOT / "docs" / "troubleshooting.md": documentation / "Troubleshooting.md",
@@ -153,6 +178,8 @@ def _stage_documentation(app_dir: Path) -> None:
         app_dir / "_internal" / "Accessibility" / "NVDA_CONTROLLER_CLIENT_LICENSE.txt": documentation / "NVDA_CONTROLLER_CLIENT_LICENSE.txt",
         app_dir / "_internal" / "VoiceModels" / "VOSK_COPYING.txt": documentation / "VOSK_COPYING.txt",
         app_dir / "_internal" / "VoiceModels" / "PIPER_HFC_FEMALE_MODEL_CARD.txt": documentation / "PIPER_HFC_FEMALE_MODEL_CARD.txt",
+        app_dir / "_internal" / "Maia3" / "MAIA3_LICENSE.txt": documentation / "MAIA3_LICENSE.txt",
+        app_dir / "_internal" / "Maia3" / "MAIA3_UPSTREAM.txt": documentation / "MAIA3_UPSTREAM.txt",
     }
     attribution = app_dir / "_internal" / "VoiceModels" / "PIPER_HFC_FEMALE_ATTRIBUTION.txt"
     files[attribution] = documentation / "PIPER_HFC_FEMALE_ATTRIBUTION.txt"
@@ -223,6 +250,7 @@ def main() -> None:
         subprocess.run(command, cwd=ROOT, check=True)
     if not (app_dir / "ChessAssistant.exe").is_file():
         raise SystemExit("PyInstaller completed without creating ChessAssistant.exe.")
+    _stage_maia3(app_dir)
     _stage_documentation(app_dir)
     archive = output_dir / f"ChessAssistant-{version}-windows-x64.zip"
     _write_release_archive(app_dir, archive)

@@ -22,10 +22,11 @@ class LichessError(RuntimeError):
     pass
 
 
-# Lichess URLs can contain 8-character public IDs or 12-character private
-# links. API game endpoints use the public 8-character prefix.
-_GAME_ID = re.compile(r"^[A-Za-z0-9]{8}(?:[A-Za-z0-9]{4})?$")
-_BROADCAST_ID = re.compile(r"^[A-Za-z0-9]{8}$")
+# Lichess IDs are opaque alphanumeric identifiers. Public links have commonly
+# used 8 characters, while shared/private game links can be longer. Broadcast
+# round links use the same opaque ID format.
+_GAME_ID = re.compile(r"^[A-Za-z0-9]{8}(?:[A-Za-z0-9]{2}|[A-Za-z0-9]{4})?$")
+_BROADCAST_ID = _GAME_ID
 _STUDY_PATH = re.compile(r"^/study/([A-Za-z0-9]{8})(?:/([A-Za-z0-9]{8}))?/?$")
 _PGN_RESULT = re.compile(r"(?:1-0|0-1|1/2-1/2|\*)\s*$")
 _REQUEST_LOCK = Lock()
@@ -85,12 +86,12 @@ def broadcast_reference_from_url(url: str) -> tuple[str, str | None]:
     game_id = parts[4] if len(parts) == 5 else None
     if not _BROADCAST_ID.fullmatch(round_id):
         raise LichessError(
-            f"Invalid Lichess broadcast round ID {round_id!r}: it must be exactly 8 letters or digits. "
-            "Open the broadcast on Lichess and copy its valid round or game link."
+            f"Invalid Lichess broadcast round ID {round_id!r}: expected an 8-, 10-, or 12-character ID. "
+            "Paste the broadcast round link copied from Lichess."
         )
     if game_id is not None and not _BROADCAST_ID.fullmatch(game_id):
         raise LichessError(
-            f"Invalid Lichess broadcast game ID {game_id!r}: it must be exactly 8 letters or digits. "
+            f"Invalid Lichess broadcast game ID {game_id!r}: expected an 8-, 10-, or 12-character ID. "
             "Use the link for a single game, not just its round."
         )
     return round_id, game_id
@@ -319,7 +320,13 @@ class BroadcastStreamNormalizer:
         page_parts = [part for part in urlparse(page).path.split("/") if part] if page else []
         if not page_parts:
             raise LichessError("The broadcast PGN did not identify its game URL; refusing to guess the selected game.")
-        if page_parts[-1] != self.game_id:
+        # Some share links expose an extended ID while the PGN GameURL uses
+        # its public 8-character ID. Compare both forms without matching on a
+        # partial, shorter-than-public identifier.
+        if page_parts[-1] != self.game_id and not (
+            len(page_parts[-1]) >= 8 and len(self.game_id) >= 8
+            and page_parts[-1][:8] == self.game_id[:8]
+        ):
             return ()
         variant = (game.headers.get("Variant") or "standard").casefold()
         if variant not in {"standard", "chess"}:
@@ -588,13 +595,47 @@ class LichessClient:
         if "://" in game_id_or_url:
             parsed = urlparse(game_id_or_url)
             if "/broadcast/" in parsed.path:
-                round_id, game_id = broadcast_reference_from_url(game_id_or_url)
+                try:
+                    round_id, game_id = broadcast_reference_from_url(game_id_or_url)
+                except LichessError as direct_link_error:
+                    # Lichess's share link can be a short tournament URL that
+                    # redirects to its current round. Resolve that public page
+                    # without forwarding the user's API token, then use the
+                    # documented round PGN endpoint as usual.
+                    resolved_url = self._resolve_broadcast_share_url(game_id_or_url)
+                    if resolved_url == game_id_or_url:
+                        raise direct_link_error
+                    round_id, game_id = broadcast_reference_from_url(resolved_url)
                 pgn = self.export_broadcast_round(round_id)
                 return self._select_broadcast_game(pgn, game_id) if game_id else pgn
             if parsed.path.startswith("/study/"):
                 return self.export_study(game_id_or_url)
         game_id = _public_game_id(game_id_from_url(game_id_or_url)) if "://" in game_id_or_url else _public_game_id(game_id_or_url)
         return self._export_pgn(f"https://lichess.org/game/export/{game_id}", "game")
+
+    def _resolve_broadcast_share_url(self, url: str) -> str:
+        """Follow only HTTPS redirects that remain on Lichess, without auth headers."""
+        parsed = urlparse(url)
+        if (parsed.scheme != "https" or parsed.hostname not in {"lichess.org", "www.lichess.org"}
+                or parsed.username or parsed.password or parsed.port):
+            raise LichessError("Paste an HTTPS broadcast link copied from lichess.org.")
+        request = Request(url, headers={"User-Agent": self._headers["User-Agent"], "Accept": "text/html"})
+        try:
+            opener = build_opener(_LichessOnlyRedirect())
+            with _REQUEST_LOCK, opener.open(request, timeout=self.timeout) as response:
+                resolved = response.geturl()
+        except HTTPError as exc:
+            if exc.code in {301, 302, 303, 307, 308}:
+                raise LichessError(
+                    "Lichess redirected this broadcast outside its HTTPS site; the redirect was refused."
+                ) from exc
+            raise LichessError(f"Lichess returned HTTP {exc.code} while resolving the broadcast link.") from exc
+        except (URLError, TimeoutError, OSError) as exc:
+            raise LichessError(f"The Lichess broadcast link could not be opened: {exc}") from exc
+        resolved_parts = urlparse(resolved)
+        if resolved_parts.scheme != "https" or resolved_parts.hostname not in {"lichess.org", "www.lichess.org"}:
+            raise LichessError("Lichess resolved this broadcast to an unsupported destination.")
+        return resolved
 
     def export_broadcast_round(self, round_id: str) -> str:
         """Export every game in a public Lichess broadcast round as PGN."""
@@ -609,7 +650,7 @@ class LichessClient:
         while game := chess.pgn.read_game(stream):
             page = game.headers.get("GameURL", "")
             parts = [part for part in urlparse(page).path.split("/") if part]
-            if parts and parts[-1] == game_id:
+            if parts and (parts[-1] == game_id or (len(parts[-1]) >= 8 and game_id[:8] == parts[-1][:8])):
                 exporter = chess.pgn.StringExporter(headers=True, variations=True, comments=True)
                 return game.accept(exporter)
         raise LichessError("The broadcast round export did not contain the game ID from this URL.")
@@ -869,6 +910,22 @@ class LichessClient:
 
     def __exit__(self, *_: object) -> None:
         self.close()
+
+
+class _LichessOnlyRedirect(HTTPRedirectHandler):
+    """Follow public Lichess page redirects without ever forwarding credentials."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        old = urlparse(req.full_url)
+        new = urlparse(newurl)
+        if (old.scheme != "https" or old.hostname not in {"lichess.org", "www.lichess.org"}
+                or new.scheme != "https" or new.hostname not in {"lichess.org", "www.lichess.org"}
+                or req.get_method() != "GET"):
+            return None
+        return Request(newurl, headers={
+            "User-Agent": req.get_header("User-agent") or "Chess-Assistant",
+            "Accept": "text/html",
+        })
 
 
 class _NoRedirect(HTTPRedirectHandler):

@@ -108,6 +108,18 @@ def test_analyzes_checkmate_terminal_position_without_asking_engine_for_a_move()
     assert review[-1].classification == "Mate evaluation held or improved"
 
 
+def test_automatically_drawn_fivefold_repetition_position_skips_engine_search():
+    cycle = ["Nf3", "Nf6", "Ng1", "Ng8"]
+    moves = positions_from_san(chess.STARTING_FEN, cycle * 4)
+    engine = SequenceAnalyzer([candidate(0) for _ in moves])
+
+    review = analyze_game(engine, chess.STARTING_FEN, moves)
+
+    assert len(review) == len(moves)
+    assert len(engine.calls) == len(moves)
+    assert review[-1].score_after == "Terminal draw"
+
+
 def test_evaluation_timeline_formats_white_perspective_text_plot_and_mate_labels():
     report = format_evaluation_timeline([
         {"ply": 1, "mover": "White", "san": "e4", "score_before": "+0.00 pawns",

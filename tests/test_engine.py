@@ -4,7 +4,7 @@ import chess
 import chess.engine
 import pytest
 
-from chess_assistant.engine import Stockfish, bundled_stockfish_path
+from chess_assistant.engine import Maia3Predictor, Stockfish, bundled_stockfish_path
 
 
 def test_bundled_stockfish_path_is_detected_in_application_layout(tmp_path):
@@ -54,6 +54,30 @@ def test_analysis_formats_legal_candidate_and_orients_score(monkeypatch, tmp_pat
     assert fake.multipv_values == [1]
     assert fake.limits[0].depth == 10
     assert candidate.depth == 8
+
+
+def test_maia_startup_quits_process_when_option_configuration_fails(monkeypatch, tmp_path):
+    binary = tmp_path / "maia3"
+    binary.write_bytes(b"fake executable")
+
+    class FailingEngine:
+        def __init__(self):
+            self.options = {"Elo": object()}
+            self.closed = False
+
+        def configure(self, _options):
+            raise RuntimeError("bad UCI option")
+
+        def quit(self):
+            self.closed = True
+
+    fake = FailingEngine()
+    monkeypatch.setattr(chess.engine.SimpleEngine, "popen_uci", lambda *_a, **_k: fake)
+    predictor = Maia3Predictor(binary)
+    with pytest.raises(RuntimeError, match="bad UCI option"):
+        predictor.predict(chess.Board())
+    assert fake.closed
+    assert predictor._engine is None
 
 
 def test_analysis_rejects_invalid_fen(monkeypatch, tmp_path):

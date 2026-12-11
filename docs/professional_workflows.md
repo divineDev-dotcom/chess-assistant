@@ -15,7 +15,7 @@ Use **Compare players…** to choose or type two PGN player names. The report co
 3. Choose **Analyze whole game** or **Create AI + Stockfish report**. Reports reuse a complete saved review at its recorded depth or run a fresh review at the configured depth.
 4. Open **Whole-game review** to inspect move classifications and the evaluation timeline. For the combined report, choose **Export PDF** after reviewing the text.
 
-Reports identify the strongest engine moments, missed winning opportunities, and score changes. Phase labels use a practical heuristic: the first 20 plies are opening; later positions are split using queen and remaining piece material. They are useful navigation aids, not formal ECO or tablebase classifications. Engine thresholds are estimates at the selected depth, so verify critical lines on the board.
+Reports identify the strongest engine moments, missed winning opportunities, and score changes. Each move's loss compares fixed-depth Stockfish evaluations from White's perspective before and after the move, then reverses the direction for Black. Phase labels are practical heuristics: positions with 15 or fewer points of non-pawn material are endgames; otherwise positions through full move 12 are openings, with later positions classed as middlegames. The phase accuracy index is `100 × exp(-centipawn loss / 300)`, averaged over moves with numeric scores. These are navigation aids, not formal ECO/tablebase classifications, official player ratings, or win probabilities. Engine thresholds are estimates at the selected depth, so verify critical lines on the board.
 
 ## Opening preparation
 
@@ -50,6 +50,8 @@ Open **File → Tournament preparation and rounds** and create an event with dat
 **File → Personal coach notes and goals** stores notes and measurable improvement goals with optional due dates and links to a selected game/position. On a saved-game board, **Coach note or goal** automatically attaches the current game and FEN. Mark entries open/done, review their details, or delete them. **Compare progress across reviewed games** summarizes saved classifications and repeated patterns for the exact Lichess username configured in the imported PGN headers.
 
 Under **File → Configure AI coach**, select a coaching preset and default detail (Concise, Standard, or Detailed), then enter custom instructions if desired. The provider sees the current FEN and a square-by-square piece map, available PGN history, and matching Stockfish evidence when available. AI explanations are coaching suggestions; legal moves and engine results remain separately verifiable.
+
+For offline personalized study, open **Chess intelligence** from the dashboard or a saved-game board. It ranks Maia-3 human-like moves, incrementally learns from newly imported games for trained profiles, compares recent engine-reviewed performance with an earlier baseline, derives training themes and exercises from saved game reviews, and summarizes opponent and mistake patterns. Updates use a bounded pure-Python learner; see the [on-device ML guide](on_device_ml.md) for keyboard controls, privacy, and prediction limits.
 
 ## Accessibility and responsiveness
 

@@ -7,9 +7,9 @@ Thanks for helping improve Chess Assistant. Keep changes keyboard-operable, scre
 1. Install Python 3.11 on Windows and create a virtual environment.
 2. Install `python -m pip install -e ".[dev,standalone]"`.
 3. Run `python -m pytest` and `python -m ruff check src tools` before submitting.
-4. Build the portable app with `python tools/build_standalone.py`.
+4. Build the Maia-3 UCI executable with `pwsh -File tools/build_maia3_uci.ps1`, then build the portable app with `python tools/build_standalone.py`.
 
-Do not commit API keys, Lichess tokens, game data, voice model binaries, or local databases. The Windows build downloads pinned Piper HFC Female and Vosk voice assets into an ignored cache and includes their model cards and license notices. The HFC Female voice is CC BY-NC-SA 4.0 for non-commercial use; keep its attribution intact. Record sources and licenses for bundled assets. Preserve the Stockfish checksum and GPL notices.
+Do not commit API keys, Lichess tokens, game data, engine binaries, voice model binaries, or local databases. The Windows build downloads pinned Piper HFC Female and Vosk voice assets into an ignored cache and includes their model cards and license notices. The HFC Female voice is CC BY-NC-SA 4.0 for non-commercial use; keep its attribution intact. Record sources and licenses for bundled assets. Preserve the Stockfish checksum and GPL notices. The Maia-3 UCI executable is built from the pinned AGPL-3.0 source in `vendor/maia3`; retain its source, license, and attribution notices.
 
 ## Pull requests
 

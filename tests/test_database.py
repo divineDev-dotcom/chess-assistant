@@ -4,6 +4,7 @@ from chess_assistant.chess_data import parse_pgn
 from chess_assistant.database import GameDatabase
 from chess_assistant.engine import Candidate
 from chess_assistant.game_analysis import MoveReview
+from chess_assistant.player_style import FEATURES
 
 PGN = '[Event "Test"]\n[White "Alice"]\n[Black "Bob"]\n[Date "2026.01.02"]\n[Result "1-0"]\n\n1. e4 e5 1-0'
 
@@ -44,6 +45,10 @@ def test_game_library_filters_and_sorting(tmp_path):
     assert [row["white"] for row in db.search_games(sort_by="white")] == ["Carol", "divine-9552", "Eve"]
     assert [row["white"] for row in db.search_games(sort_by="date_asc")] == ["divine-9552", "Carol", "Eve"]
     assert db.search_games(min_rating=1650, max_rating=1700) == []
+    with pytest.raises(ValueError, match="whole number"):
+        db.search_games(min_rating=1650.5)
+    with pytest.raises(ValueError, match="Minimum rating"):
+        db.search_games(min_rating="invalid")
     assert [row["white"] for row in db.search_games(time_control="300+")] == ["divine-9552"]
     assert [row["white"] for row in db.search_games(player_color="white")] == ["divine-9552"]
     assert [row["black"] for row in db.search_games(player_color="black")] == ["DIVINE-9552"]
@@ -54,6 +59,22 @@ def test_game_library_filters_and_sorting(tmp_path):
         db.search_games(date_from="2026-03-01", date_to="2026-02-01")
     with pytest.raises(ValueError, match="sort order"):
         db.search_games(sort_by="date DESC; DROP TABLE games")
+    db.close()
+
+
+def test_position_rating_range_must_match_one_players_rating(tmp_path):
+    db = GameDatabase(tmp_path / "games.sqlite3")
+    outside = parse_pgn('[Event "Outside"]\n[White "High"]\n[Black "Low"]\n[WhiteElo "2600"]\n[BlackElo "1000"]\n[Result "*"]\n\n1. e4 *')
+    inside = parse_pgn('[Event "Inside"]\n[White "Mid"]\n[Black "Other"]\n[WhiteElo "2000"]\n[BlackElo "1500"]\n[Result "*"]\n\n1. d4 *')
+    db.import_game(outside)
+    db.import_game(inside)
+
+    result = db.search_position(outside.positions[0], min_rating=1800, max_rating=2400)
+
+    assert result["stats"]["games"] == 1
+    assert result["occurrences"][0]["white"] == "Mid"
+    with pytest.raises(ValueError, match="whole number"):
+        db.search_position(outside.positions[0], max_rating=True)
     db.close()
 
 
@@ -87,6 +108,43 @@ def test_settings_round_trip(tmp_path):
     assert db.get_setting("missing", "fallback") == "fallback"
     with pytest.raises(ValueError, match="credential store"):
         db.set_setting("lichess.api_token", "secret")
+    db.close()
+
+
+def test_player_filtered_exercises_only_use_that_players_reviewed_moves(tmp_path):
+    db = GameDatabase(tmp_path / "games.sqlite3")
+    game_id = db.import_game(parse_pgn(PGN))
+    db.save_game_review(game_id, 12, [
+        MoveReview(1, "e4", "White", "d4", "0.0", "-3.0", 300,
+                  "Blunder threshold", "d4 d5"),
+        MoveReview(2, "e5", "Black", "c5", "0.0", "-3.0", 300,
+                  "Blunder threshold", "c5 Nf3"),
+    ])
+    assert db.generate_training_exercises_from_reviews(player="Alice") == 1
+    row = db.connection.execute(
+        "SELECT source_game_id,source_ply FROM training_positions"
+    ).fetchone()
+    assert (row["source_game_id"], row["source_ply"]) == (game_id, 0)
+    db.close()
+
+
+def test_player_style_model_validation_and_stale_training_guard(tmp_path):
+    db = GameDatabase(tmp_path / "games.sqlite3")
+    game_id = db.import_game(parse_pgn(PGN))
+    model = {"version": 1, "features": list(FEATURES), "weights": [0.0] * len(FEATURES),
+             "games": 50, "positions": 10, "comparisons": 20}
+    signature = db.player_style_signature("Alice")
+    db.save_player_style_model("Alice", model, expected_signature=signature)
+    assert db.get_player_style_model("Alice") == {**model, "last_game_id": game_id}
+    db.connection.execute(
+        "UPDATE player_style_models SET model_json=? WHERE player='Alice'",
+        ('{"version":1,"features":[],"weights":[NaN]}',),
+    )
+    assert db.get_player_style_model("Alice") is None
+    db.connection.execute("DELETE FROM player_style_models WHERE player='Alice'")
+    db.import_game(parse_pgn('[Event "Later"]\n[White "Alice"]\n[Black "Eve"]\n[Result "*"]\n\n1. d4 *'))
+    with pytest.raises(RuntimeError, match="changed during training"):
+        db.save_player_style_model("Alice", model, expected_signature=signature)
     db.close()
 
 
@@ -187,7 +245,7 @@ def test_existing_schema_v1_migrates(tmp_path):
     """)
     connection.close()
     db = GameDatabase(path)
-    assert db.connection.execute("PRAGMA user_version").fetchone()[0] == 10
+    assert db.connection.execute("PRAGMA user_version").fetchone()[0] == 12
     columns = {row["name"] for row in db.connection.execute("PRAGMA table_info(games)")}
     assert "initial_fen" in columns
     assert db.connection.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='coaching_sessions'").fetchone()
@@ -205,7 +263,7 @@ def test_schema_v2_migrates_to_coaching_tables(tmp_path):
     """)
     connection.close()
     db = GameDatabase(path)
-    assert db.connection.execute("PRAGMA user_version").fetchone()[0] == 10
+    assert db.connection.execute("PRAGMA user_version").fetchone()[0] == 12
     assert db.connection.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='analysis_candidates'").fetchone()
     assert db.connection.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='move_reviews'").fetchone()
     db.close()
@@ -221,7 +279,7 @@ def test_schema_v3_migrates_to_move_reviews(tmp_path):
     db.connection.execute("PRAGMA user_version=3")
     db.close()
     upgraded = GameDatabase(path)
-    assert upgraded.connection.execute("PRAGMA user_version").fetchone()[0] == 10
+    assert upgraded.connection.execute("PRAGMA user_version").fetchone()[0] == 12
     assert upgraded.connection.execute(
         "SELECT name FROM sqlite_master WHERE type='table' AND name='move_reviews'"
     ).fetchone()
@@ -237,7 +295,7 @@ def test_schema_v4_migrates_to_recording_sessions(tmp_path):
     db.connection.execute("PRAGMA user_version=4")
     db.close()
     upgraded = GameDatabase(path)
-    assert upgraded.connection.execute("PRAGMA user_version").fetchone()[0] == 10
+    assert upgraded.connection.execute("PRAGMA user_version").fetchone()[0] == 12
     assert upgraded.get_open_recordings() == []
     upgraded.close()
 
@@ -249,7 +307,7 @@ def test_schema_v5_migrates_to_repertoire_storage(tmp_path):
     db.connection.execute("PRAGMA user_version=5")
     db.close()
     upgraded = GameDatabase(path)
-    assert upgraded.connection.execute("PRAGMA user_version").fetchone()[0] == 10
+    assert upgraded.connection.execute("PRAGMA user_version").fetchone()[0] == 12
     assert upgraded.connection.execute(
         "SELECT name FROM sqlite_master WHERE type='table' AND name='repertoire_entries'"
     ).fetchone()

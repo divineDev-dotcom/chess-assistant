@@ -20,11 +20,24 @@ On every chessboard, use **Alt+K/Q/R/B/N/P** to jump to a king, queen, rook, bis
 | R | Flip board orientation |
 | Escape | Close the board or return to the library |
 | Shift+L | Speak the last move at the selected/current position |
-| Shift+C | Toggle AI commentary while reviewing a saved game; responses use the bundled Piper voice |
+| Shift+C | Toggle AI commentary for a saved review, local Stockfish game, or monitored live game |
+| Alt+I | Open Chess intelligence settings at the current position |
+| Alt+M | Predict human-like moves with the configured Maia-3 model |
+| Ctrl+Alt+M | Turn automatic Maia-3 predictions on or off after each board position changes |
+| Ctrl+Shift+P | Predict the player-to-move's likely moves from their local style model |
+| Ctrl+Alt+P | Train or update the player-to-move's model in the background |
+| Ctrl+Alt+L | Turn automatic learning for previously trained player models on or off |
+| Alt+U | Compare a player's recent reviewed-game trend with their earlier baseline |
+| Alt+T | Read that player's review-based training plan |
+| Alt+X | Create exercises from that player's reviewed critical moves |
+| Alt+O | Read opponent preparation from imported games |
+| Alt+E | Read the player's saved mistake profile |
 
-Use **File → Board keyboard shortcuts** to view and customize board actions. Conflicting assignments are rejected.
+These chess-intelligence shortcuts work directly from saved-game review, local Stockfish game, and live-board views. Results are announced and shown in that board's analysis output. Maia must first be configured with **Alt+I**; its automatic toggle is saved and follows the board as positions update. Player-specific commands use the player whose turn it is and the imported games/reviews in your local library. Automatic learning defaults on and incrementally refreshes models you have already trained after imports; it processes small batches in the background. **File → Automatically update trained player models after imports** or **Ctrl+Alt+L** turns it on or off. Use **File → Board keyboard shortcuts** to view and customize board actions. Conflicting assignments are rejected.
 
-In Teach Me lessons and training exercises, general board actions remain available, including legal moves (L), position description (P), opening (O), status (G), AI coach (Q), board flip (R), and last move (Shift+L). Engine actions (A, B, C, E, and Shift+B) are intentionally inactive there; practice positions do not start Stockfish.
+In local games, the selected player color is placed at the bottom when the board opens and when a new game starts. In a monitored Lichess game, the board turns to your side after the account color is identified. Press **R** to flip manually; press it again to restore the normal orientation.
+
+In Teach Me lessons and training exercises, general board actions remain available, including legal moves (L), position description (P), opening (O), status (G), AI coach (Q), board flip (R), and last move (Shift+L). In a lesson challenge, Shift+T repeats the task; H or Shift+H gives a hint for the current move. The same actions are available as visible buttons. Engine actions (A, B, C, E, and Shift+B) are intentionally inactive there; practice positions do not start Stockfish.
 
 ## Windows global shortcuts
 
@@ -52,7 +65,7 @@ Live AI commentary is off by default. Toggle it with Ctrl+Alt+Shift+J, the local
 
 Local games use one Stockfish line for the reply to reduce move wait time, then analyze the resulting position in the background for evaluation, up to three candidates, and an approximate inaccuracy/mistake/blunder classification. Saved-game review analyzes candidates for the selected position while the full-game classification runs. Automatic candidate searches use a short 0.75-second budget; use A or the analysis buttons for a deeper search.
 
-While reviewing a saved game, toggle **AI commentary while reviewing** or press Shift+C. The app comments on each selected move using that move's FEN and the PGN history up to it. Only the selected move is spoken if you move on before the AI responds. This review toggle is remembered in settings.
+Press Shift+C to toggle AI commentary for a saved review, a local Stockfish game, or a monitored Lichess game. In a saved review it comments on the selected move using that move's FEN and PGN history. The commentary setting is remembered.
 
 ## Game library
 
@@ -62,6 +75,6 @@ While reviewing a saved game, toggle **AI commentary while reviewing** or press 
 - Escape: close a board or dialog and return to the previous view.
 - Ctrl+T: open the training workspace.
 - Ctrl+Shift+T: open tournament preparation and round tracking.
-- From the dashboard, select **Teach me** to open the course. Use Up/Down to select a lesson and Enter to start its challenge; lesson boards use arrows and Enter for source/destination moves.
+- From the dashboard, select **Teach me** to open the course. The first lesson under **Start here** is selected automatically; read it and press Enter or choose **Practice this lesson**. Use Up/Down to select lessons; lesson boards use arrows and Enter for source/destination moves. Shift+T repeats the task, and H or Shift+H gives a hint.
 
 In the library, use **Next 200 games** and **Previous 200 games** to page through large databases. In training and opening practice, use the same arrow-key square navigation and Enter on source/destination as the game board.

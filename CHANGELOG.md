@@ -2,6 +2,14 @@
 
 Notable changes to Chess Assistant are recorded here.
 
+## 0.4.9
+
+- Add bundled CPU Maia-3 inference and a lightweight player-style model that can learn incrementally from newly imported games; document its data requirements and confidence limits.
+- Add review-based progress trends, player-specific training plans, mistake profiles, targeted exercises, and opponent preparation using the local game library.
+- Keep full move history during game review so automatic repetition draws are evaluated correctly; apply position-search Elo ranges to one player's rating and reject invalid numeric filters.
+- Fix a diagnostics fallback that could fail when Python could not inspect a module specification; add regression coverage for these calculation and reliability cases.
+- Refresh the architecture, workflow, ML, and user documentation for the bundled runtime and clearly describe estimates and model limitations.
+
 ## 0.4.8
 
 - Validate the packaged version against GitHub refs only for tag builds, allowing normal branch CI builds to package the application.

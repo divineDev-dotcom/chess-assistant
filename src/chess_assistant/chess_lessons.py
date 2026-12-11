@@ -6,8 +6,8 @@ from __future__ import annotations
 LESSONS = [
     {
         "unit": "Start here", "id": "chess_basics",
-        "title": "What chess is: goal, history, and how to learn",
-        "summary": "Understand the two-player game, its objective, and a short history.",
+        "title": "Your first chess lesson: the goal and first move",
+        "summary": "Learn the goal of chess, then make one simple first move.",
         "text": """Chess is a two-player strategy game played with White and Black pieces on a board of sixty-four squares. White moves first; after that, the players alternate one move at a time. A move changes the position, and both players must respond to the new possibilities. The goal is not to capture every opposing piece. The goal is checkmate: attack the enemy king so that no legal move can remove the attack. A king is never captured. If a king is attacked, its owner must answer the check immediately.
 
 The game has a long history. Its early ancestor, chaturanga, was played in India more than a thousand years ago. The game travelled through Persia and the Arabic-speaking world into Europe. The modern queen and bishop moves became powerful in Europe around the late fifteenth century, making games faster and more tactical. International rules and organized competition developed over later centuries. The World Chess Federation, usually called FIDE, was founded in 1924 and maintains rules for over-the-board international chess. Chess culture includes casual play, clubs, tournaments, correspondence, online games, studies, puzzles, and computer analysis.
@@ -18,8 +18,8 @@ Chess is a draw as well as a win-or-loss game. A draw can arise from stalemate, 
 
 Use the board with the keyboard: arrows move the square cursor, Enter announces a square, and in a practice board Enter on a friendly piece followed by Enter on a destination makes the move. The screen reader should say the square and its occupant. Learn one idea at a time and replay the examples. When you make an error, pause, identify what changed, and try again. A mistake is useful information: it shows which rule or threat deserves another look. In this course, complete the board challenge to record this lesson and unlock the next one.""",
         "fen": "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
-        "prompt": "Play the central opening sequence: White develops a pawn, then the knight, then the bishop.",
-        "solution": ["e4", "e5", "Nf3", "Nc6", "Bb5"],
+        "prompt": "White moves first. Move the pawn from e2 to e4. This practice has one move.",
+        "solution": ["e4"],
     },
     {
         "unit": "Start here", "id": "board_coordinates",

@@ -9,6 +9,7 @@ htmlcov/
 .codex-wheel-check/
 build/
 dist/
+.build-temp/
 *.sqlite3
 *.sqlite
 *.db

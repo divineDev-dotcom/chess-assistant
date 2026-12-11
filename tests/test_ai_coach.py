@@ -74,7 +74,7 @@ def test_coach_custom_instructions_and_temperature(monkeypatch):
 
 def test_coach_uses_installed_sdk_without_network(monkeypatch):
     openai = pytest.importorskip("openai")
-    httpx = pytest.importorskip("httpx2")
+    httpx = pytest.importorskip("httpx")
     seen = {}
 
     def respond(request):

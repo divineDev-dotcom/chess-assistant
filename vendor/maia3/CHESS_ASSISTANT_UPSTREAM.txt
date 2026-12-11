@@ -1,0 +1,5 @@
+Maia-3 UCI inference source vendored from CSSLab/maia3.
+Pinned upstream commit: 1e13597c42d4858b7cfd7cfdae01e297263364b2
+License: AGPL-3.0, see LICENSE.
+Upstream source: https://github.com/CSSLab/maia3
+The upstream project publishes a Python UCI engine, not a Windows executable. This project builds the UCI executable with tools/build_maia3_uci.ps1. Model checkpoints are downloaded on first use from Hugging Face.

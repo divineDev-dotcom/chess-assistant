@@ -24,10 +24,10 @@ The application targets 64-bit Windows 10 and 11. It is not currently packaged f
 | Area | Features |
 | --- | --- |
 | **Play and study** | Navigate a real chessboard with arrow keys, hear squares and pieces, make legal moves, explore saved-game variations, and play against bundled Stockfish. |
-| **Analysis** | Configure review depth and loss thresholds; compare opening, middlegame, and endgame phases; inspect critical positions, missed chances, and detailed AI + Stockfish reports with PDF export. |
+| **Analysis and local ML** | Configure review depth and loss thresholds; compare opening, middlegame, and endgame loss-based accuracy; follow estimated win/draw/loss chances and candidate moves live; inspect critical positions, missed chances, bundled CPU Maia-3 predictions, personalized player bots, review-derived study recommendations, opponent preparation, and mistake-pattern reports. |
 | **Lichess** | Import games, studies, and broadcasts; browse authorized game history; and monitor supported live feeds. Online boards are read-only: the app does not submit moves. |
-| **Library** | Store games in SQLite, import large PGNs, page through search results, compare players and selected games, filter by tags/collections/events, find and merge duplicate records, and export PGNs. |
-| **Opening preparation** | Maintain White and Black repertoires, add validated lines from a game or SAN, save preparation notes, review imported opponent tendencies, and rehearse lines on the accessible board. |
+| **Library** | Store games in indexed SQLite, import large PGNs, search a FEN across saved games with outcome, rating, opening, and time-control statistics, page through results, compare players and selected games, filter by rated status/tags/collections/events, find duplicates, and export PGNs. |
+| **Opening preparation** | Maintain White and Black repertoires, add validated lines from a game or SAN, save preparation notes, review imported opponent tendencies, train a local player-style bot from at least 50 imported games, inspect its learned tendencies, and rehearse lines on the accessible board. |
 | **Training** | Save tactics, endgames, strategy, defense, and calculation exercises from game positions. Practice legal moves on the board and track attempts and success over time. |
 | **Learn chess** | Follow 31 detailed lessons covering board coordinates, rules, opening main lines, middlegame plans, tactics, and endgames. Retry accessible board challenges and save lesson progress locally; finishing a lecture unlocks the next in its subject. |
 | **Tournament desk** | Create events, plan rounds and opponents, link imported games, track results/review status, open the linked game review, and prepare from saved opponent games. |
@@ -56,7 +56,7 @@ The application targets 64-bit Windows 10 and 11. It is not currently packaged f
 
 Use **File → Board keyboard shortcuts** to review or customize board bindings. The [keyboard guide](docs/keyboard_shortcuts.md) covers global shortcuts too.
 
-The main workspace presents library and study counts in an at-a-glance dashboard, including completed chess lessons. Choose **Teach me** to open the guided course. The [Professional workflows guide](docs/professional_workflows.md) explains player comparison, repertoire setup and practice, and the other study tools.
+The main workspace presents library and study counts in an at-a-glance dashboard, including completed chess lessons. Choose **Teach me** to open the guided course. Choose **Chess intelligence** for local move prediction, automatically updated player models, progress trends, player-specific study recommendations, opponent preparation, and reviewed mistake patterns. See the [on-device ML guide](docs/on_device_ml.md) and [Professional workflows guide](docs/professional_workflows.md) for the full workflows.
 
 ## Your games and privacy
 
@@ -75,19 +75,21 @@ python -m pip install -e ".[dev,standalone]"
 chess-assistant
 ```
 
-Build the portable ZIP on Windows with:
+Build the CPU-only Maia UCI executable and portable ZIP on Windows with:
 
 ```powershell
+pwsh -File tools/build_maia3_uci.ps1
 python tools/build_standalone.py
 ```
 
-CI runs the source checks and creates a Windows build artifact. Push a version tag matching `pyproject.toml` (for example, `v0.4.5`) to build the portable ZIP and create a GitHub Release automatically. See [Contributing](CONTRIBUTING.md) before opening a pull request.
+The Maia build uses the pinned official source under `vendor/maia3` and CPU-only PyTorch. Its model checkpoint downloads when Maia is used. CI runs the source checks and creates a Windows build artifact. Push a version tag matching `pyproject.toml` to build the portable ZIP and create a GitHub Release automatically. See [Contributing](CONTRIBUTING.md) before opening a pull request.
 
 ## Project documentation
 
 - [Installation and setup](docs/installation.md)
 - [User manual](docs/user_manual.md)
 - [Professional workflows](docs/professional_workflows.md)
+- [On-device chess intelligence and ML](docs/on_device_ml.md)
 - [Keyboard shortcuts](docs/keyboard_shortcuts.md)
 - [Troubleshooting](docs/troubleshooting.md)
 - [Architecture](docs/architecture.md)

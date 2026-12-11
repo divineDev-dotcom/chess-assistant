@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import ctypes
 import logging
+import os
 import queue
 import re
 import sqlite3
@@ -40,8 +42,13 @@ from .comparison import build_game_comparison_report, build_postgame_history_com
 from .credentials import CredentialStore
 from .database import GameDatabase
 from .diagnostics import collect_diagnostics
-from .engine import Stockfish, bundled_stockfish_path
-from .game_analysis import AnalysisCancelled, analyze_game, format_evaluation_timeline
+from .engine import Maia3Predictor, Stockfish, bundled_maia3_path, bundled_stockfish_path
+from .game_analysis import (
+    AnalysisCancelled,
+    analyze_game,
+    format_evaluation_timeline,
+    phase_accuracy_summary,
+)
 from .lichess import (
     BoardStreamNormalizer,
     BroadcastGameRecorder,
@@ -58,6 +65,14 @@ from .lichess import (
 )
 from .openings import recognize_game_opening, recognize_position, search_openings
 from .pdf_export import write_text_pdf
+from .player_style import (
+    MIN_GAMES_FOR_STYLE_MODEL,
+    StyleTrainingCancelled,
+    choose_style_candidate,
+    classify_player_style,
+    rank_human_moves,
+    train_player_style,
+)
 from .postgame_report import (
     build_engine_evidence,
     build_game_report,
@@ -141,6 +156,8 @@ def _stockfish_context(candidates, fen, *, depth=None, perspective="White"):
             score = candidate.get("score")
             line = candidate.get("principal_variation", "")
             item_depth = candidate.get("depth", depth)
+            wdl = (candidate.get("win_percent"), candidate.get("draw_percent"),
+                   candidate.get("loss_percent"))
         else:
             san = getattr(candidate, "san", "")
             score_cp = getattr(candidate, "score_cp", None)
@@ -148,9 +165,13 @@ def _stockfish_context(candidates, fen, *, depth=None, perspective="White"):
             score = getattr(candidate, "score", None)
             line = getattr(candidate, "pv", "")
             item_depth = getattr(candidate, "depth", depth)
+            wdl = (getattr(candidate, "win_percent", None), getattr(candidate, "draw_percent", None),
+                   getattr(candidate, "loss_percent", None))
+        wdl_text = (f"; Stockfish win/draw/loss estimate {wdl[0]}/{wdl[1]}/{wdl[2]} percent"
+                    if wdl[0] is not None else "")
         score = score_for_coach(score_cp, mate, perspective)
         lines.append(
-            f"Candidate {rank}: {san or 'no legal move'}; evaluation: {score}; "
+            f"Candidate {rank}: {san or 'no legal move'}; evaluation: {score}{wdl_text}; "
             f"depth {item_depth or depth or 'unknown'}; principal variation {line or 'unavailable'}."
         )
     return "\n".join(lines)
@@ -244,6 +265,74 @@ def _ensure_accessible_names(window):
                 previous_label = ""
 
 
+def _high_contrast_enabled() -> bool:
+    """Avoid overriding Windows High Contrast colors with the app theme."""
+    if os.name != "nt":
+        return False
+    try:
+        class HighContrast(ctypes.Structure):
+            _fields_ = [("cbSize", ctypes.c_uint), ("dwFlags", ctypes.c_uint),
+                        ("lpszDefaultScheme", ctypes.c_wchar_p)]
+
+        value = HighContrast(ctypes.sizeof(HighContrast), 0, None)
+        return bool(ctypes.windll.user32.SystemParametersInfoW(0x0042, value.cbSize,
+                                                               ctypes.byref(value), 0)
+                    and value.dwFlags & 0x00000001)
+    except (AttributeError, OSError, TypeError):
+        return False
+
+
+def _apply_app_theme(window):
+    """Apply Chess Assistant's shared visual system without overriding user contrast."""
+    if _high_contrast_enabled():
+        return
+    try:
+        system_window = wx.SystemSettings.GetColour(wx.SYS_COLOUR_WINDOW)
+        # Keep the user's dark system theme intact; apply the light product palette otherwise.
+        luminance = (0.2126 * system_window.Red() + 0.7152 * system_window.Green()
+                     + 0.0722 * system_window.Blue()) / 255
+        if luminance < 0.30:
+            return
+        canvas = wx.Colour(243, 246, 250)
+        surface = wx.Colour(255, 255, 255)
+        ink = wx.Colour(28, 42, 58)
+        muted = wx.Colour(76, 91, 108)
+        accent = wx.Colour(36, 83, 137)
+        accent_surface = wx.Colour(231, 239, 249)
+        window.SetBackgroundColour(canvas)
+        pending = [window]
+        while pending:
+            parent = pending.pop()
+            children = parent.GetChildren()
+            pending.extend(children)
+            for child in children:
+                if isinstance(child, wx.Panel):
+                    child.SetBackgroundColour(canvas)
+                elif isinstance(child, wx.StaticText):
+                    label = child.GetLabel().strip()
+                    child.SetForegroundColour(ink if label else muted)
+                    if label and label.isupper():
+                        label_font = child.GetFont()
+                        label_font.SetWeight(wx.FONTWEIGHT_BOLD)
+                        child.SetFont(label_font)
+                elif isinstance(child, (wx.TextCtrl, wx.ListCtrl, wx.TreeCtrl,
+                                        wx.Choice, wx.ComboBox, wx.SpinCtrl)):
+                    child.SetBackgroundColour(surface)
+                    child.SetForegroundColour(ink)
+                elif isinstance(child, wx.StaticBox):
+                    child.SetForegroundColour(muted)
+                    child.SetBackgroundColour(surface)
+                elif isinstance(child, wx.Button) and parent.GetName() != "Chessboard":
+                    child.SetBackgroundColour(accent_surface)
+                    child.SetForegroundColour(accent)
+                    if getattr(child, "IsDefault", lambda: False)():
+                        child.SetBackgroundColour(accent)
+                        child.SetForegroundColour(surface)
+        window.Refresh()
+    except (AttributeError, RuntimeError, TypeError):
+        log.debug("Could not apply Chess Assistant visual theme", exc_info=True)
+
+
 def _bind_key_releases(window):
     """Track key-up events across a dialog's controls to ignore held-key repeats."""
     held = getattr(window, "_held_dialog_keys", None)
@@ -269,6 +358,7 @@ class AccessibleDialog(wx.Dialog):
 
     def ShowModal(self):
         _ensure_accessible_names(self)
+        _apply_app_theme(self)
         _bind_key_releases(self)
         _bind_ui_feedback(self)
         return super().ShowModal()
@@ -280,6 +370,7 @@ class AccessibleFrame(wx.Frame):
     def Show(self, show=True):
         if show:
             _ensure_accessible_names(self)
+            _apply_app_theme(self)
             _bind_key_releases(self)
             _bind_ui_feedback(self)
         return super().Show(show)
@@ -291,6 +382,11 @@ def _safe_error_message(error: Exception) -> str:
     message = re.sub(r"(?i)(authorization\s*[:=]\s*bearer\s+)\S+", r"\1[redacted]", message)
     return re.sub(r"(?i)\b(?:nvapi-|sk-)[A-Za-z0-9_-]{10,}\b", "[redacted]", message)
 
+
+def _maia3_executable(database):
+    configured = (database.get_setting("ml.maia3.executable", "") or "").strip()
+    return configured or (str(bundled_maia3_path()) if bundled_maia3_path() else "")
+
 BOARD_SHORTCUT_DEFAULTS = {
     "previous": "shift+a", "next": "shift+d", "first": "ctrl+home", "last": "ctrl+end",
     "analyze": "a", "best": "b", "evaluation": "e", "candidates": "c", "legal": "l",
@@ -298,7 +394,305 @@ BOARD_SHORTCUT_DEFAULTS = {
     "variations": "v", "previous_branch": "shift+left", "next_branch": "shift+right",
     "play_best": "shift+b", "last_move": "shift+l", "undo": "u", "new_game": "n", "save_game": "s",
     "review_commentary": "shift+c",
+    "intelligence": "alt+i", "maia_predict": "alt+m", "maia_auto": "ctrl+alt+m",
+    "player_predict": "ctrl+shift+p", "player_train": "ctrl+alt+p",
+    "auto_learn": "ctrl+alt+l", "player_progress": "alt+u",
+    "training_plan": "alt+t", "targeted_exercises": "alt+x",
+    "opponent_prep": "alt+o", "mistake_profile": "alt+e",
 }
+
+BOARD_ML_SHORTCUTS = (
+    "intelligence", "maia_predict", "maia_auto", "player_predict", "player_train",
+    "auto_learn", "player_progress", "training_plan", "targeted_exercises",
+    "opponent_prep", "mistake_profile",
+)
+
+
+def _board_ml_context(owner):
+    """Resolve the current board, player-to-move, database, and reporter for ML shortcuts."""
+    database = getattr(owner, "database", None)
+    live_frame = getattr(owner, "_live_frame", None)
+    if database is None and live_frame is not None:
+        database = getattr(live_frame, "database", None)
+    if database is None:
+        return None
+    board = None
+    game = getattr(owner, "_game", None)
+    player = None
+    if hasattr(owner, "_current_node"):
+        board = owner._current_node.board()
+        if game:
+            player = game.get("white") if board.turn else game.get("black")
+    elif hasattr(owner, "board_state"):
+        board = owner.board_state.copy(stack=True)
+        if board.turn != getattr(owner, "human_color", board.turn):
+            player = getattr(owner, "opponent_name", None)
+        else:
+            player = database.get_setting("lichess.username", "") or None
+    elif live_frame is not None:
+        snapshot = getattr(live_frame, "_live_game_snapshot", None) or {}
+        game = game or snapshot or None
+        fen = snapshot.get("fen")
+        if fen:
+            try:
+                board = chess.Board(fen)
+                player = snapshot.get("white") if board.turn else snapshot.get("black")
+                pgn_game = chess.pgn.read_game(StringIO(snapshot.get("pgn") or ""))
+                if pgn_game is not None:
+                    historical_board = pgn_game.end().board()
+                    if historical_board.fen() == fen:
+                        board = historical_board
+            except ValueError:
+                board = None
+    elif hasattr(owner, "position") and isinstance(owner.position, chess.Board):
+        board = owner.position.copy(stack=True)
+    if board is None:
+        return None
+    reporter = getattr(owner, "_speak_gesture_text", None) or getattr(owner, "_announce", None)
+    if not callable(reporter) and live_frame is not None:
+        reporter = getattr(live_frame, "announce_to_screen_reader", None)
+    return database, board, game, player, reporter
+
+
+def _board_ml_report(owner, text, *, fen=None):
+    """Put board intelligence results beside the board and announce them without stealing focus."""
+    if owner is None or (hasattr(owner, "IsBeingDeleted") and owner.IsBeingDeleted()):
+        return
+    context = _board_ml_context(owner)
+    if fen is not None and context is not None and context[1].fen() != fen:
+        return
+    for name in ("current_engine_output", "engine_output", "live_analysis_output"):
+        output = getattr(owner, name, None)
+        if output is not None and hasattr(output, "ChangeValue"):
+            output.ChangeValue(str(text))
+            if name == "current_engine_output" and hasattr(owner, "analysis_tabs"):
+                owner.analysis_tabs.SetSelection(1)
+            break
+    else:
+        live_status = getattr(owner, "_live_status", None)
+        if live_status is not None:
+            live_status.SetLabel(str(text))
+    reporter = context[4] if context else None
+    if reporter:
+        reporter(str(text))
+
+
+def _request_board_maia(owner, *, board=None):
+    context = _board_ml_context(owner)
+    if context is None:
+        return
+    database, current_board, _game, _player, _reporter = context
+    board = board or current_board
+    lock = getattr(owner, "_board_maia_lock", None)
+    if lock is None:
+        lock = owner._board_maia_lock = threading.Lock()
+    with lock:
+        if getattr(owner, "_board_maia_busy", False):
+            owner._board_maia_pending = board.copy(stack=True)
+            return
+    path = _maia3_executable(database)
+    model = database.get_setting("ml.maia3.model", "maia3-5m") or "maia3-5m"
+    try:
+        elo = int(database.get_setting("ml.maia3.elo", "1500"))
+    except ValueError:
+        elo = 1500
+    if not path:
+        _board_ml_report(owner, "Maia-3 is not configured. Use Alt+I to set its UCI executable and model, then press Alt+M.")
+        return
+    with lock:
+        owner._board_maia_busy = True
+        owner._board_maia_pending = None
+        owner._board_maia_close_requested = False
+
+    def work(initial_board):
+        current = initial_board
+        while current is not None:
+            current_fen = current.fen()
+            try:
+                config_key = (path, model, elo)
+                predictor = getattr(owner, "_board_ml_predictor", None)
+                if getattr(owner, "_board_ml_predictor_key", None) != config_key:
+                    if predictor is not None:
+                        predictor.close()
+                    predictor = Maia3Predictor(path, model=model, elo=elo)
+                    owner._board_ml_predictor = predictor
+                    owner._board_ml_predictor_key = config_key
+                predictions = predictor.predict(current, count=5)
+                lines = [f"Maia-3 human-move predictions for {'White' if current.turn else 'Black'} to move:"]
+                lines.extend(f"{int(item['rank'])}. {_spoken_move(database, item['san'])}" for item in predictions)
+                if not predictions:
+                    lines.append("Maia-3 returned no legal move predictions.")
+                result = ("\n".join(lines), None)
+            except Exception as exc:  # noqa: BLE001 - UCI engine and model-loader exceptions vary.
+                log.warning("Board Maia prediction failed (%s)", type(exc).__name__)
+                result = (f"Maia-3 prediction failed: {exc}", str(exc))
+                predictor = getattr(owner, "_board_ml_predictor", None)
+                if predictor is not None:
+                    predictor.close()
+                    owner._board_ml_predictor = None
+                    owner._board_ml_predictor_key = None
+            wx.CallAfter(_board_ml_report, owner, result[0], fen=current_fen)
+            with lock:
+                current = getattr(owner, "_board_maia_pending", None)
+                owner._board_maia_pending = None
+                closing = (getattr(owner, "_board_maia_close_requested", False)
+                           or getattr(owner, "_closing", False))
+                if closing:
+                    owner._board_maia_busy = False
+                    predictor = getattr(owner, "_board_ml_predictor", None)
+                    owner._board_ml_predictor = None
+                    owner._board_ml_predictor_key = None
+                    if predictor is not None:
+                        predictor.close()
+                    return
+                if current is None:
+                    owner._board_maia_busy = False
+                    return
+
+    threading.Thread(target=work, args=(board.copy(stack=True),),
+                     name="board-maia-prediction", daemon=True).start()
+
+
+def _close_board_ml_predictor(owner):
+    """Stop the persistent board predictor away from the GUI thread."""
+    lock = getattr(owner, "_board_maia_lock", None)
+    if lock is None:
+        predictor = getattr(owner, "_board_ml_predictor", None)
+        owner._board_ml_predictor = None
+        if predictor is not None:
+            threading.Thread(target=predictor.close, name="board-maia-shutdown", daemon=True).start()
+        return
+    with lock:
+        owner._board_maia_close_requested = True
+        if getattr(owner, "_board_maia_busy", False):
+            return
+        predictor = getattr(owner, "_board_ml_predictor", None)
+        owner._board_ml_predictor = None
+        owner._board_ml_predictor_key = None
+    if predictor is not None:
+        threading.Thread(target=predictor.close, name="board-maia-shutdown", daemon=True).start()
+
+
+def _board_ml_action(owner, action):
+    context = _board_ml_context(owner)
+    if context is None:
+        return False
+    database, board, game, player, _reporter = context
+    fen = board.fen()
+    if action == "intelligence":
+        dialog = ChessIntelligenceDialog(owner, database, game=game, fen=fen,
+                                         position_board=board,
+                                         position_ply=(max(0, owner.move_list.GetSelection())
+                                                       if game and hasattr(owner, "move_list") else None))
+        dialog.ShowModal()
+        dialog.Destroy()
+    elif action == "maia_predict":
+        _request_board_maia(owner, board=board)
+    elif action == "maia_auto":
+        enabled = database.get_setting("ml.maia3.auto_prediction_enabled", "false").casefold() != "true"
+        if enabled and not _maia3_executable(database):
+            _board_ml_report(owner, "Configure the Maia-3 UCI executable first with Alt+I, then toggle automatic predictions on.")
+            return True
+        database.set_setting("ml.maia3.auto_prediction_enabled", str(enabled).lower())
+        _board_ml_report(owner, "Automatic Maia-3 move predictions " + ("enabled." if enabled else "disabled."))
+        if enabled:
+            _request_board_maia(owner, board=board)
+    elif action == "player_predict":
+        if not player:
+            _board_ml_report(owner, "No imported player matches the side to move. Open Chess intelligence with Alt+I to select a player.")
+            return True
+        model = database.get_player_style_model(player)
+        if model is None:
+            _board_ml_report(owner, f"No current player model for {player}. Train it with Ctrl+Alt+P after importing at least 50 usable games.")
+            return True
+        predictions = rank_human_moves(model, fen, limit=5)
+        text = (f"{player}'s learned move preferences at this position (relative scores, not calibrated odds). "
+                f"Model sample: {model['games']} games and {model['positions']} move decisions.\n")
+        text += "\n".join(f"{item['rank']}. {item['san']} · {item['preference_percent']}%" for item in predictions)
+        _board_ml_report(owner, text, fen=fen)
+    elif action == "player_train":
+        if not player:
+            _board_ml_report(owner, "No imported player matches the side to move; a player model cannot be trained from this board.")
+            return True
+        if getattr(owner, "_board_style_training", False):
+            _board_ml_report(owner, f"Training for {player} is already running.")
+            return True
+        owner._board_style_training = True
+        _board_ml_report(owner, f"Training {player}'s local move-preference model in the background…")
+
+        def train():
+            try:
+                signature = database.player_style_signature(player)
+                model = train_player_style(database.iter_player_style_games(player))
+                database.save_player_style_model(player, model, expected_signature=signature)
+                result = ((f"Player model ready for {player}: {model['games']} games, "
+                           f"{model['positions']} move positions."), None)
+            except Exception as exc:
+                result = (f"Player model training failed: {exc}", str(exc))
+                log.exception("Board shortcut player model training failed for %s", player)
+            wx.CallAfter(_finish_board_style_training, owner, result)
+
+        threading.Thread(target=train, name="board-player-style-training", daemon=True).start()
+    elif action == "auto_learn":
+        enabled = database.get_setting("ml.player.auto_learn", "true").casefold() != "true"
+        database.set_setting("ml.player.auto_learn", str(enabled).lower())
+        _board_ml_report(owner, "Automatic player-model updates " + ("enabled." if enabled else "disabled."))
+        if enabled:
+            _queue_auto_learning_from_owner(owner)
+    elif action in {"training_plan", "targeted_exercises", "opponent_prep", "mistake_profile", "player_progress"}:
+        if not player:
+            _board_ml_report(owner, "No imported player matches the side to move. Open Chess intelligence with Alt+I for player selection.")
+            return True
+        if action == "player_progress":
+            report = database.player_progress_trend_report(player)
+        elif action == "opponent_prep":
+            report = database.opponent_preparation_summary(player, limit=5000)
+        elif action == "targeted_exercises":
+            count = database.generate_training_exercises_from_reviews(player=player, limit=100)
+            report = (f"Created {count} targeted exercise(s) from {player}'s reviewed critical moves. "
+                      "Open Training workspace after the game to practice them.")
+        else:
+            profile = database.get_player_review_profile(player)
+            if action == "mistake_profile":
+                counts = profile["classifications"]
+                report = (f"{player}: {profile['positions_reviewed']} reviewed positions. " + "; ".join(
+                    f"{label}: {count}" for label, count in counts.items())
+                    if profile["positions_reviewed"] else
+                    f"No saved Stockfish reviews for {player}. Analyze imported games to create this report.")
+            else:
+                report = (f"Training plan for {player}: {profile['positions_reviewed']} reviewed positions. "
+                          + "; ".join(f"{label}: {count}" for label, count in profile["classifications"].items())
+                          if profile["positions_reviewed"] else
+                          f"No saved Stockfish reviews for {player}. Analyze imported games to build a training plan.")
+        _board_ml_report(owner, report, fen=fen)
+    return True
+
+
+def _finish_board_style_training(owner, result):
+    owner._board_style_training = False
+    _board_ml_report(owner, result[0])
+
+
+def _queue_auto_learning_from_owner(owner):
+    """Find the main frame so a board shortcut can start the shared model worker."""
+    current = owner
+    visited = set()
+    while current is not None and id(current) not in visited:
+        visited.add(id(current))
+        callback = getattr(current, "_queue_auto_player_learning", None)
+        if callable(callback):
+            callback()
+            return
+        try:
+            current = current.GetParent()
+        except (AttributeError, RuntimeError):
+            current = None
+
+
+def _maybe_auto_board_maia(owner):
+    context = _board_ml_context(owner)
+    if context and context[0].get_setting("ml.maia3.auto_prediction_enabled", "false").casefold() == "true":
+        _request_board_maia(owner, board=context[1])
 
 WINDOWS_SHORTCUT_DEFAULTS = {
     "open": "ctrl+alt+shift+c", "analyze": "ctrl+alt+shift+a",
@@ -422,6 +816,13 @@ def _event_shortcut(event) -> str:
 def _practice_board_shortcut(dialog, event) -> bool:
     """Handle non-engine board commands in lessons and saved-puzzle practice."""
     shortcut = _event_shortcut(event)
+    if hasattr(dialog, "lesson"):
+        if shortcut == "shift+t":
+            dialog._announce_lesson_task()
+            return True
+        if shortcut in {"h", "shift+h"}:
+            dialog._announce_lesson_hint()
+            return True
     actions = ("legal", "position", "opening", "status", "coach", "flip", "last_move")
     for action in actions:
         binding = dialog.database.get_setting(
@@ -535,7 +936,7 @@ def schedule_startup_view(frame: ChessFrame) -> None:
         wx.CallAfter(frame._show_dashboard, None)
 
 
-class ChessFrame(wx.Frame):
+class ChessFrame(AccessibleFrame):
     def __init__(self, database: GameDatabase):
         super().__init__(None, title="Chess Assistant — Chess Library", size=(1080, 760))
         self.database = database
@@ -555,6 +956,8 @@ class ChessFrame(wx.Frame):
         self._stockfish_setup_in_progress = False
         self._stockfish_game_frame = None
         self._pgn_import_in_progress = False
+        self._auto_player_learning_thread = None
+        self._auto_player_learning_pending = False
         self._active_game_viewer = None
         self._lichess_monitor_stop = None
         self._lichess_monitor_client = None
@@ -594,9 +997,14 @@ class ChessFrame(wx.Frame):
         dashboard_button.Bind(wx.EVT_BUTTON, self._show_dashboard)
         title_row.Add(dashboard_button, 0, wx.ALIGN_CENTER_VERTICAL | wx.LEFT, 10)
         root.Add(title_row, 0, wx.EXPAND | wx.ALL, 14)
+        library_heading = wx.StaticText(panel, label="LIBRARY OVERVIEW")
+        library_heading.SetName("Library overview section heading")
+        root.Add(library_heading, 0, wx.LEFT | wx.RIGHT | wx.TOP, 10)
         self.library_metrics = wx.Panel(panel)
         self.library_metrics.SetName("Chess library overview cards")
-        metrics_row = wx.BoxSizer(wx.HORIZONTAL)
+        metrics_row = wx.FlexGridSizer(rows=2, cols=3, vgap=7, hgap=8)
+        for column in range(3):
+            metrics_row.AddGrowableCol(column, 1)
         self._library_metric_values = {}
         for key, label in (("games", "Saved games"), ("players", "Players"),
                            ("reviewed_games", "Reviewed"), ("opening_lines", "Saved lines"),
@@ -609,11 +1017,14 @@ class ChessFrame(wx.Frame):
             value_font.SetWeight(wx.FONTWEIGHT_BOLD)
             value.SetFont(value_font)
             box.Add(value, 0, wx.ALL, 8)
-            metrics_row.Add(box, 1, wx.EXPAND | wx.RIGHT, 8)
+            metrics_row.Add(box, 1, wx.EXPAND)
             self._library_metric_values[key] = value
         self.library_metrics.SetSizer(metrics_row)
         self._update_library_metrics()
         root.Add(self.library_metrics, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 12)
+        find_heading = wx.StaticText(panel, label="FIND AND ORGANIZE GAMES")
+        find_heading.SetName("Find and organize games section heading")
+        root.Add(find_heading, 0, wx.LEFT | wx.RIGHT | wx.TOP, 8)
         controls = wx.BoxSizer(wx.HORIZONTAL)
         self.search = wx.TextCtrl(panel, style=wx.TE_PROCESS_ENTER)
         self.search.SetName("Search games by player or opening")
@@ -631,11 +1042,15 @@ class ChessFrame(wx.Frame):
         compare_players_button.Bind(wx.EVT_BUTTON, self._compare_players)
         controls.Add(compare_players_button, 0, wx.LEFT, 8)
         root.Add(controls, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 10)
-        quick_actions = wx.BoxSizer(wx.HORIZONTAL)
+        workspace_heading = wx.StaticText(panel, label="STUDY AND PREPARE")
+        workspace_heading.SetName("Study and prepare section heading")
+        root.Add(workspace_heading, 0, wx.LEFT | wx.RIGHT | wx.TOP, 8)
+        quick_actions = wx.WrapSizer(wx.HORIZONTAL)
         for label, accessible_name, handler in (
             ("My saved repertoire", "Open saved opening lines and practice them", self._show_saved_repertoire),
             ("Opening performance", "Explore opening performance in imported games", self._show_opening_explorer),
             ("Training workspace", "Practice saved chess exercises", self._show_training_workspace),
+            ("Chess intelligence", "Open on-device move prediction, player models, training insights, and opponent preparation", self._show_local_chess_intelligence),
             ("Tournament desk", "Prepare for opponents and track tournament rounds", self._show_tournament_workspace),
         ):
             button = wx.Button(panel, label=label)
@@ -643,6 +1058,9 @@ class ChessFrame(wx.Frame):
             button.Bind(wx.EVT_BUTTON, handler)
             quick_actions.Add(button, 0, wx.RIGHT, 8)
         root.Add(quick_actions, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
+        games_heading = wx.StaticText(panel, label="YOUR GAMES")
+        games_heading.SetName("Your saved games section heading")
+        root.Add(games_heading, 0, wx.LEFT | wx.RIGHT | wx.TOP, 8)
         self.games = wx.ListCtrl(panel, style=wx.LC_REPORT)
         self.games.SetName("Saved chess games")
         for index, (label, width) in enumerate((("White", 150), ("Black", 150), ("Date", 100),
@@ -672,7 +1090,7 @@ class ChessFrame(wx.Frame):
         self._pgn_import_items = (import_item, clipboard_import_item)
         start_recording_item = file_menu.Append(wx.ID_ANY, "Start manual game recording…")
         resume_recording_item = file_menu.Append(wx.ID_ANY, "Resume manual game recording…")
-        lichess_item = file_menu.Append(wx.ID_ANY, "Import Lichess game by URL…")
+        lichess_item = file_menu.Append(wx.ID_ANY, "Import Lichess game, study, or broadcast by URL…")
         engine_item = file_menu.Append(wx.ID_ANY, "Set Stockfish executable…")
         self._play_stockfish_item = file_menu.Append(wx.ID_ANY, "Play a game against Stockfish…\tF5")
         engine_settings_item = file_menu.Append(wx.ID_ANY, "Stockfish analysis settings…")
@@ -703,6 +1121,13 @@ class ChessFrame(wx.Frame):
         coaching_history_item = file_menu.Append(wx.ID_ANY, "AI coaching history…")
         export_item = file_menu.Append(wx.ID_ANY, "Export selected game(s) as PGN…")
         game_report_item = file_menu.Append(wx.ID_ANY, "Create AI + Stockfish report for selected game…")
+        train_opponent_item = file_menu.Append(wx.ID_ANY, "Train/update local opponent style model…")
+        self._auto_player_learning_item = file_menu.AppendCheckItem(
+            wx.ID_ANY, "Automatically update trained player models after imports\tCtrl+Alt+L"
+        )
+        self._auto_player_learning_item.Check(
+            self.database.get_setting("ml.player.auto_learn", "true").casefold() == "true"
+        )
         compare_item = file_menu.Append(wx.ID_ANY, "Compare selected games…")
         organize_item = file_menu.Append(wx.ID_ANY, "Tag and organize selected games…")
         deduplicate_item = file_menu.Append(wx.ID_ANY, "Find and merge duplicate games…")
@@ -710,6 +1135,7 @@ class ChessFrame(wx.Frame):
         tournament_item = file_menu.Append(wx.ID_ANY, "Tournament preparation and rounds…\tCtrl+Shift+T")
         journal_item = file_menu.Append(wx.ID_ANY, "Personal coach notes and goals…")
         filter_item = file_menu.Append(wx.ID_ANY, "Filter saved games…")
+        position_search_item = file_menu.Append(wx.ID_ANY, "Search library by chess position…")
         clear_filter_item = file_menu.Append(wx.ID_ANY, "Clear game filters")
         delete_item = file_menu.Append(wx.ID_ANY, "Delete selected game…")
         backup_item = file_menu.Append(wx.ID_ANY, "Back up game library…")
@@ -751,6 +1177,8 @@ class ChessFrame(wx.Frame):
         self.Bind(wx.EVT_MENU, self._show_all_coaching_history, coaching_history_item)
         self.Bind(wx.EVT_MENU, self._export_selected, export_item)
         self.Bind(wx.EVT_MENU, self._create_selected_game_report, game_report_item)
+        self.Bind(wx.EVT_MENU, self._train_opponent_style, train_opponent_item)
+        self.Bind(wx.EVT_MENU, self._toggle_auto_player_learning, self._auto_player_learning_item)
         self.Bind(wx.EVT_MENU, self._compare_selected_games, compare_item)
         self.Bind(wx.EVT_MENU, self._organize_selected_games, organize_item)
         self.Bind(wx.EVT_MENU, self._find_duplicate_games, deduplicate_item)
@@ -758,6 +1186,7 @@ class ChessFrame(wx.Frame):
         self.Bind(wx.EVT_MENU, self._show_tournament_workspace, tournament_item)
         self.Bind(wx.EVT_MENU, self._show_coach_journal, journal_item)
         self.Bind(wx.EVT_MENU, self._configure_game_filters, filter_item)
+        self.Bind(wx.EVT_MENU, self._search_database_position, position_search_item)
         self.Bind(wx.EVT_MENU, self._clear_game_filters, clear_filter_item)
         self.Bind(wx.EVT_MENU, self._delete_selected, delete_item)
         self.Bind(wx.EVT_MENU, self._backup_database, backup_item)
@@ -792,8 +1221,12 @@ class ChessFrame(wx.Frame):
         if (self._restore_in_progress or self._history_import_in_progress or self._history_stats_in_progress
                 or self._database_maintenance_in_progress
                 or self._pgn_import_in_progress
+                or (self._auto_player_learning_thread is not None
+                    and self._auto_player_learning_thread.is_alive())
                 or getattr(self, "_postgame_review_in_progress", False)) and event.CanVeto():
             task = ("post-game review" if getattr(self, "_postgame_review_in_progress", False) else
+                    "automatic player learning" if (self._auto_player_learning_thread is not None
+                    and self._auto_player_learning_thread.is_alive()) else
                     "PGN import" if self._pgn_import_in_progress else
                     "historical statistics" if self._history_stats_in_progress else
                     "database maintenance" if self._database_maintenance_in_progress else
@@ -1429,6 +1862,7 @@ class ChessFrame(wx.Frame):
             _play_ui_sound("GenericNotify")
             self.status.SetLabel(f"Imported {imported} game(s) successfully.")
         self._update_library_metrics()
+        self._queue_auto_player_learning_from_import(imported if not error else error[0])
 
     def _start_manual_recording(self, _event):
         dialog = NewRecordingDialog(self)
@@ -1470,7 +1904,12 @@ class ChessFrame(wx.Frame):
         self._refresh_games()
 
     def _import_lichess(self, _event):
-        with wx.TextEntryDialog(self, "Paste a public Lichess game or analysis URL.", "Import Lichess game") as dialog:
+        with wx.TextEntryDialog(
+            self,
+            "Paste the full Lichess game, study, or broadcast URL copied from Lichess. "
+            "A broadcast round link imports every game in that round; you do not need an individual game link.",
+            "Import from Lichess",
+        ) as dialog:
             if dialog.ShowModal() != wx.ID_OK:
                 return
             url = dialog.GetValue().strip()
@@ -1479,7 +1918,7 @@ class ChessFrame(wx.Frame):
         self._download_lichess_game(url)
 
     def _download_lichess_game(self, url):
-        self.status.SetLabel("Downloading the public Lichess PGN export…")
+        self.status.SetLabel("Downloading the Lichess game, study, or broadcast PGN…")
 
         def download():
             try:
@@ -1523,7 +1962,8 @@ class ChessFrame(wx.Frame):
         try:
             if config.ShowModal() != wx.ID_OK:
                 return
-            human_color, play_depth, clock_enabled, clock_seconds, clock_increment = config.get_configuration()
+            (human_color, play_depth, clock_enabled, clock_seconds, clock_increment,
+             opponent_name, style_safety_cp) = config.get_configuration()
         finally:
             config.Destroy()
             self._stockfish_setup_in_progress = False
@@ -1532,14 +1972,20 @@ class ChessFrame(wx.Frame):
         self.database.set_setting("engine.clock_enabled", str(clock_enabled).lower())
         self.database.set_setting("engine.clock_minutes", str(clock_seconds // 60))
         self.database.set_setting("engine.clock_increment", str(clock_increment))
+        self.database.set_setting("engine.opponent_profile", opponent_name or "")
+        self.database.set_setting("engine.style_safety_cp", str(style_safety_cp))
         game = PlayStockfishFrame(
             self, self.database, engine_path, human_color=human_color,
             clock_enabled=clock_enabled, clock_seconds=clock_seconds,
-            clock_increment=clock_increment,
+            clock_increment=clock_increment, opponent_name=opponent_name,
+            style_safety_cp=style_safety_cp,
         )
         self._stockfish_game_frame = game
         game.Show()
-        self.status.SetLabel("Stockfish game started. The game is in its own window; Escape closes it.")
+        display_opponent = "Maia-3 human-style model" if opponent_name == "__maia3__" else opponent_name or "Stockfish"
+        self.status.SetLabel(
+            f"Game against {display_opponent} started. The game is in its own window; Escape closes it."
+        )
         self.announce_to_screen_reader(self.status.GetLabel())
 
     def _configure_engine_settings(self, _event):
@@ -1800,12 +2246,14 @@ class ChessFrame(wx.Frame):
             "white_eval": white_eval,
             "black_eval": black_eval,
             "white_score_cp": best.score_cp,
+            "wdl_percent": (best.win_percent, best.draw_percent, best.loss_percent),
             "best_move": _spoken_move(self.database, best.san),
             "best_score": best.score,
             "candidate_lines": alternatives,
             "candidates": [
                 {"san": candidate.san, "score": candidate.score, "score_cp": candidate.score_cp,
-                 "mate": candidate.mate}
+                 "mate": candidate.mate, "win_percent": candidate.win_percent,
+                 "draw_percent": candidate.draw_percent, "loss_percent": candidate.loss_percent}
                 for candidate in candidates[:3]
             ],
         }
@@ -1840,8 +2288,12 @@ class ChessFrame(wx.Frame):
             move_quality = (f" {context['mover']}'s {context['san']} was a {classification}"
                             f" (evaluation loss {max(0, loss) / 100:.2f}).")
             snapshot["last_move_feedback"] = move_quality.strip()
+        wdl_text = (f"Estimated White win/draw/Black win: {best.win_percent}/{best.draw_percent}/{best.loss_percent} percent. "
+                    "These are Stockfish model estimates, not guaranteed outcomes. "
+                    if best.win_percent is not None else "")
         self._on_lichess_stream_announcement(
             f"{source_label}: White evaluation {white_eval}; Black evaluation {black_eval}. "
+            f"{wdl_text}"
             f"Best move for {side}: {_spoken_move(self.database, best.san)}. "
             f"Candidate lines: {alternatives}.{move_quality}"
         )
@@ -1859,6 +2311,7 @@ class ChessFrame(wx.Frame):
             return
         self._refresh_games()
         self.status.SetLabel(f"Processed {imported} own Lichess game(s); ignored {skipped} entries without a matching player name.")
+        self._queue_auto_player_learning_from_import(imported)
 
     def _start_lichess_monitor(self, _event):
         if self._lichess_monitor_stop is not None:
@@ -1892,9 +2345,9 @@ class ChessFrame(wx.Frame):
                 game_id = broadcast_ref[1]
             else:
                 game_id = game_id_from_url(game_ref) if "://" in game_ref else game_ref
-            if game_id and not re.fullmatch(r"[A-Za-z0-9]{8}(?:[A-Za-z0-9]{4})?", game_id):
-                raise LichessError("Enter a valid Lichess game URL, broadcast game URL, or 8- or 12-character game ID.")
-            if game_id:
+            if game_id and not re.fullmatch(r"[A-Za-z0-9]{8}(?:[A-Za-z0-9]{2}|[A-Za-z0-9]{4})?", game_id):
+                raise LichessError("Enter a valid Lichess game or broadcast URL, or an 8-, 10-, or 12-character ID.")
+            if game_id and not broadcast_ref:
                 game_id = game_id[:8]
         except LichessError as exc:
             wx.MessageBox(str(exc), "Invalid Lichess game", wx.OK | wx.ICON_ERROR, self)
@@ -2349,6 +2802,16 @@ class ChessFrame(wx.Frame):
         )
         username = self.database.get_setting("lichess.username", "") or ""
         try:
+            reviewed_game = self.database.get_game(game_id)
+            phase_summary = phase_accuracy_summary(reviewed_game["initial_fen"], reviews) if reviewed_game else {}
+            phase_text = "Phase accuracy estimates: " + "; ".join(
+                f"{phase.lower()} {stats['accuracy']:.1f}% across {stats['moves']} moves "
+                f"(average loss {stats['mean_loss_cp']:.1f} centipawns)"
+                for phase, stats in phase_summary.items()
+            ) + ". These are local loss-based estimates, not official ratings."
+        except (KeyError, ValueError):
+            phase_text = "Phase accuracy estimates are unavailable."
+        try:
             history_comparison = build_postgame_history_comparison(self.database, game_id, username)
         except (KeyError, ValueError, sqlite3.Error) as exc:
             log.exception("Could not compare the completed game with saved history")
@@ -2360,7 +2823,7 @@ class ChessFrame(wx.Frame):
                     f"{sum(r['classification'] == 'Excellent move' for r in side_reviews)} excellent, "
                     f"{sum(r['classification'] == 'Good move' for r in side_reviews)} good")
 
-        lines = [body, history_comparison, "",
+        lines = [body, phase_text, history_comparison, "",
                  (f"Your move classifications: {side_summary(own_reviews)}. "
                   f"Opponent move classifications: {side_summary(opponent_reviews)}.\n"
                   f"Your missed winning opportunities: {sum(r['classification'] == 'Missed winning opportunity' for r in own_reviews)}."),
@@ -2428,6 +2891,15 @@ class ChessFrame(wx.Frame):
             self._refresh_games()
         dialog.Destroy()
 
+    def _search_database_position(self, _event):
+        current = getattr(self, "_position_search_dialog", None)
+        if current is not None and not current.IsBeingDeleted():
+            current.Raise()
+            current.SetFocus()
+            return
+        self._position_search_dialog = PositionSearchDialog(self, self.database)
+        self._position_search_dialog.Show()
+
     def _clear_game_filters(self, _event):
         self._game_filters = {}
         self._game_library_page = 0
@@ -2482,6 +2954,122 @@ class ChessFrame(wx.Frame):
         view.ShowModal()
         view.Destroy()
 
+    def _train_opponent_style(self, _event):
+        dialog = OpponentStyleTrainingDialog(self, self.database)
+        dialog.ShowModal()
+        dialog.Destroy()
+
+    def _toggle_auto_player_learning(self, _event):
+        enabled = self._auto_player_learning_item.IsChecked()
+        self.database.set_setting("ml.player.auto_learn", str(enabled).lower())
+        message = "Automatic player-model updates " + ("enabled." if enabled else "disabled.")
+        self.status.SetLabel(message)
+        self.announce_to_screen_reader(message)
+        if enabled:
+            self._queue_auto_player_learning()
+
+    def _queue_auto_player_learning(self):
+        """Refresh at most two stale, previously trained player models off the UI thread."""
+        if (self._closing or self.database.get_setting("ml.player.auto_learn", "true").casefold() != "true"):
+            return
+        running = self._auto_player_learning_thread
+        if running is not None and running.is_alive():
+            self._auto_player_learning_pending = True
+            return
+        try:
+            names = self.database.stale_player_style_models(limit=2)
+        except (ValueError, sqlite3.Error):
+            log.exception("Could not list stale player models for automatic learning")
+            return
+        if not names:
+            return
+        self.status.SetLabel("Automatically updating previously trained player models in the background…")
+
+        def work():
+            updated, skipped, more_data = [], [], False
+            for name in names:
+                try:
+                    old_signature = self.database.player_style_source_signature(name)
+                    old_model = self.database.get_player_style_model(name, include_stale=True)
+                    if old_signature is None or old_model is None:
+                        skipped.append(name)
+                        continue
+                    old_game_id = int(old_model.get("last_game_id", 0))
+                    if not self.database.incremental_player_learning_is_safe(name, old_signature):
+                        skipped.append(name)
+                        continue
+                    if old_game_id:
+                        initial_model = old_model
+                    else:
+                        # Older models did not store a resume point. Rebuild from the
+                        # beginning in small batches instead of retraining all at once.
+                        old_game_id = 0
+                        initial_model = None
+
+                    current_signature = self.database.player_style_signature(name)
+                    last_game_id = old_game_id
+                    consumed = 0
+
+                    def next_games():
+                        nonlocal last_game_id, consumed
+                        for game_id, initial_fen, sans, color in self.database.iter_player_style_games_with_ids(
+                                name, after_game_id=old_game_id):
+                            if consumed >= 100:
+                                break
+                            consumed += 1
+                            last_game_id = game_id
+                            yield initial_fen, sans, color
+
+                    model = train_player_style(next_games(), initial_model=initial_model, max_alternatives=4)
+                    if consumed == 0 or model["positions"] <= int((old_model or {}).get("positions", 0)):
+                        skipped.append(name)
+                        continue
+                    model["last_game_id"] = last_game_id
+                    has_more = self.database.has_player_style_games_after(name, last_game_id)
+                    self.database.save_player_style_model(
+                        name, model, expected_signature=current_signature,
+                        source_signature_override=old_signature if has_more else None,
+                    )
+                    updated.append((name, model["games"], model["positions"]))
+                    more_data = more_data or has_more
+                except Exception as exc:
+                    log.exception("Automatic local learning failed for %s", name)
+                    skipped.append(name)
+            if updated and not skipped:
+                more_data = more_data or bool(self.database.stale_player_style_models(limit=1))
+            wx.CallAfter(self._finish_auto_player_learning, updated, skipped, more_data)
+
+        self._auto_player_learning_pending = False
+        self._auto_player_learning_thread = threading.Thread(
+            target=work, name="automatic-player-model-learning", daemon=True
+        )
+        self._auto_player_learning_thread.start()
+
+    def _finish_auto_player_learning(self, updated, skipped, more_data):
+        self._auto_player_learning_thread = None
+        if self._closing or self.IsBeingDeleted():
+            return
+        if updated:
+            message = "Automatic learning updated " + "; ".join(
+                f"{name} ({games} games, {positions} decisions)" for name, games, positions in updated
+            ) + "."
+            self.status.SetLabel(message)
+            self.announce_to_screen_reader(message)
+        elif skipped:
+            self.status.SetLabel(
+                "Some player models remain stale. Use Ctrl+Alt+P on the relevant player's turn for a full refresh."
+            )
+        if self._auto_player_learning_pending:
+            self._auto_player_learning_pending = False
+            self._queue_auto_player_learning()
+        elif more_data and self.database.get_setting("ml.player.auto_learn", "true").casefold() == "true":
+            # Spread large-library updates over time rather than monopolizing a CPU core.
+            wx.CallLater(10_000, self._queue_auto_player_learning)
+
+    def _queue_auto_player_learning_from_import(self, imported):
+        if imported and self.database.get_setting("ml.player.auto_learn", "true").casefold() == "true":
+            self._queue_auto_player_learning()
+
     def _organize_selected_games(self, _event):
         game_ids = self._selected_game_ids()
         if not game_ids:
@@ -2503,6 +3091,11 @@ class ChessFrame(wx.Frame):
         dialog.ShowModal()
         dialog.Destroy()
         self._update_library_metrics()
+
+    def _show_local_chess_intelligence(self, _event=None):
+        dialog = ChessIntelligenceDialog(self, self.database)
+        dialog.ShowModal()
+        dialog.Destroy()
 
     def _show_teach_me(self, _event):
         dialog = ChessLessonsDialog(self, self.database)
@@ -2855,6 +3448,7 @@ class ChessFrame(wx.Frame):
         self.status.SetLabel(f"Imported {len(games)} Lichess game(s).")
         self._update_library_metrics()
         self.announce_to_screen_reader(self.status.GetLabel())
+        self._queue_auto_player_learning_from_import(len(games))
 
     def _open_game(self, event):
         game_id = self.games.GetItemData(event.GetIndex())
@@ -3133,6 +3727,7 @@ class ChessBoardPanel(wx.Panel):
         self._shortcut_pressed = shortcut_pressed
         self._selected_recording_square = None
         self._position_initialized = False
+        self._last_layout_flipped = None
         self._engine_hint_move = None
         self._engine_hint_line = ""
         self._engine_hint_visible = False
@@ -3140,9 +3735,30 @@ class ChessBoardPanel(wx.Panel):
         self.squares = {}
         self._square_accessibles = {}
         self.SetName("Chessboard")
-        grid = wx.GridSizer(rows=8, cols=8, vgap=1, hgap=1)
-        font = wx.Font(22, wx.FONTFAMILY_DEFAULT, wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_NORMAL)
+        self.position_summary = wx.StaticText(self, label="Move 1 · White to move")
+        self.position_summary.SetName("Chessboard move number, side to move, and check status")
+        summary_font = self.position_summary.GetFont()
+        summary_font.SetWeight(wx.FONTWEIGHT_BOLD)
+        self.position_summary.SetFont(summary_font)
+        grid = wx.GridBagSizer(vgap=1, hgap=1)
+        self._square_grid = grid
+        self._coordinate_labels = []
+        for column in range(10):
+            blank = wx.StaticText(self, label="")
+            blank.SetMinSize((17, 17))
+            grid.Add(blank, (0, column), flag=wx.ALIGN_CENTER)
+            self._coordinate_labels.append(blank)
+        # Explicitly select Windows' chess-symbol font. Generic dialog fonts can
+        # render these characters as tiny fallback glyphs or empty boxes.
+        font = wx.Font(36, wx.FONTFAMILY_DEFAULT, wx.FONTSTYLE_NORMAL,
+                       wx.FONTWEIGHT_NORMAL, faceName="Segoe UI Symbol")
         for row in range(8):
+            rank = 1 + row if self._flipped else 8 - row
+            left_rank = wx.StaticText(self, label=str(rank))
+            left_rank.SetName(f"Rank {rank} coordinate")
+            left_rank.SetMinSize((17, -1))
+            grid.Add(left_rank, (row + 1, 0), flag=wx.ALIGN_CENTER)
+            self._coordinate_labels.append(left_rank)
             for column in range(8):
                 square = self._square_at(row, column)
                 button = wx.Button(self, label="", style=wx.BU_EXACTFIT)
@@ -3157,14 +3773,39 @@ class ChessBoardPanel(wx.Panel):
                 button.SetAccessible(accessible)
                 self._square_accessibles[square] = accessible
                 button.SetFont(font)
-                button.SetMinSize((52, 52))
+                button.SetMinSize((58, 58))
                 button.Bind(wx.EVT_BUTTON, lambda _event, sq=square: self._on_square_button(sq))
                 button.Bind(wx.EVT_KEY_DOWN, self._on_key_down)
                 button.Bind(wx.EVT_KEY_UP, self._on_key_up)
                 self.squares[square] = button
-                grid.Add(button, 1, wx.EXPAND)
-        self.SetSizer(grid)
-        self.SetMinSize((424, 424))
+                grid.Add(button, (row + 1, column + 1), flag=wx.EXPAND)
+            right_rank = wx.StaticText(self, label=str(rank))
+            right_rank.SetName(f"Rank {rank} coordinate")
+            right_rank.SetMinSize((17, -1))
+            grid.Add(right_rank, (row + 1, 9), flag=wx.ALIGN_CENTER)
+            self._coordinate_labels.append(right_rank)
+        for column in range(10):
+            blank = wx.StaticText(self, label="")
+            blank.SetMinSize((17, 17))
+            grid.Add(blank, (9, column), flag=wx.ALIGN_CENTER)
+            self._coordinate_labels.append(blank)
+        for column in range(8):
+            file_index = 7 - column if self._flipped else column
+            coordinate = wx.StaticText(self, label=chess.FILE_NAMES[file_index])
+            coordinate.SetName(f"File {chess.FILE_NAMES[file_index]} coordinate")
+            coordinate.SetMinSize((-1, 17))
+            # Replace the bottom-row blank at this square's column.
+            grid.Detach(self._coordinate_labels[26 + column + 1])
+            grid.Add(coordinate, (9, column + 1), flag=wx.ALIGN_CENTER)
+            self._coordinate_labels[26 + column + 1] = coordinate
+        for index in range(1, 9):
+            grid.AddGrowableCol(index, 1)
+            grid.AddGrowableRow(index, 1)
+        layout = wx.BoxSizer(wx.VERTICAL)
+        layout.Add(self.position_summary, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.TOP, 4)
+        layout.Add(grid, 1, wx.EXPAND | wx.ALL, 3)
+        self.SetSizer(layout)
+        self.SetMinSize((520, 540))
         self.Bind(wx.EVT_CHAR_HOOK, self._on_key_down)
         self.Bind(wx.EVT_KEY_UP, self._on_key_up)
         self.set_position(self._board.fen())
@@ -3189,6 +3830,8 @@ class ChessBoardPanel(wx.Panel):
             )
         self._position_initialized = True
         self._last_move = last_move
+        self._update_coordinates()
+        self._update_position_summary()
         for row in range(8):
             for column in range(8):
                 square = self._square_at(row, column)
@@ -3199,10 +3842,10 @@ class ChessBoardPanel(wx.Panel):
                     color = "White" if piece.color == chess.WHITE else "Black"
                     piece_name = f"{color} {chess.piece_name(piece.piece_type)}"
                     glyph = self._GLYPHS[(piece.color, piece.piece_type)]
-                    label = f"{glyph}\n{square_name}"
+                    label = glyph
                 else:
                     piece_name = "empty"
-                    label = f"\n{square_name}"
+                    label = ""
                 hint_text = self._engine_hint_description(square)
                 accessible_name = f"{square_name}, {piece_name}" + (f". {hint_text}" if hint_text else "")
                 button.SetName(accessible_name)
@@ -3212,12 +3855,54 @@ class ChessBoardPanel(wx.Panel):
                 button.SetForegroundColour("#202020")
         self.Layout()
 
+    def _update_coordinates(self):
+        files = [chess.FILE_NAMES[7 - index if self._flipped else index] for index in range(8)]
+        ranks = [str(index + 1 if self._flipped else 8 - index) for index in range(8)]
+        if self._last_layout_flipped != self._flipped:
+            for button in self.squares.values():
+                self._square_grid.Detach(button)
+            for row in range(8):
+                for column in range(8):
+                    square = self._square_at(row, column)
+                    button = self.squares[square]
+                    self._square_grid.Add(button, (row + 1, column + 1), flag=wx.EXPAND)
+            self._last_layout_flipped = self._flipped
+        # The coordinate grid contains its top file row, side ranks, and bottom row.
+        for index, file_name in enumerate(files):
+            self._coordinate_labels[1 + index].SetLabel(file_name)
+            self._coordinate_labels[1 + index].SetName(f"File {file_name} coordinate")
+            self._coordinate_labels[-9 + index].SetLabel(file_name)
+            self._coordinate_labels[-9 + index].SetName(f"File {file_name} coordinate")
+        for index, rank in enumerate(ranks):
+            row_start = 10 + index * 2
+            self._coordinate_labels[row_start].SetLabel(rank)
+            self._coordinate_labels[row_start].SetName(f"Rank {rank} coordinate")
+            self._coordinate_labels[row_start + 1].SetLabel(rank)
+            self._coordinate_labels[row_start + 1].SetName(f"Rank {rank} coordinate")
+
+    def _update_position_summary(self):
+        side = "White" if self._board.turn == chess.WHITE else "Black"
+        details = [f"Move {self._board.fullmove_number}", f"{side} to move"]
+        if self._board.is_checkmate():
+            details.append("checkmate")
+        elif self._board.is_check():
+            details.append("in check")
+        elif self._board.is_stalemate():
+            details.append("stalemate")
+        self.position_summary.SetLabel("   ·   ".join(details))
+
+    def set_selected_square(self, square):
+        self._selected_recording_square = square
+        self.set_position(self._board.fen(), self._last_move)
+
     def _square_background(self, square):
         if self._engine_hint_move and square in {
             self._engine_hint_move.from_square, self._engine_hint_move.to_square
         }:
             if self._engine_hint_visible:
                 return "#F7A94A" if square == self._engine_hint_move.from_square else "#E97637"
+        if square == self._selected_recording_square:
+            return "#8BC6F2"
         if square == self._cursor_square:
             return "#F7EC6E"
         if self._last_move and square in {self._last_move.from_square, self._last_move.to_square}:
@@ -3385,9 +4070,182 @@ class ChessBoardPanel(wx.Panel):
         event.Skip()
 
     def flip(self):
-        self._flipped = not self._flipped
+        self.set_orientation(not self._flipped)
+
+    def set_orientation(self, flipped):
+        """Set White-at-bottom or Black-at-bottom board orientation."""
+        flipped = bool(flipped)
+        if self._flipped == flipped:
+            return
+        self._flipped = flipped
         self.set_position(self._board.fen(), self._last_move)
         self.squares[self._cursor_square].SetFocus()
+
+
+class EvaluationBar(wx.Panel):
+    """Compact visual score scale, centered at an equal position."""
+
+    def __init__(self, parent):
+        super().__init__(parent, size=(-1, 34))
+        self._score_cp = None
+        self.SetName("Stockfish evaluation bar from Black advantage through equal to White advantage")
+        self.SetMinSize((-1, 34))
+        self.SetBackgroundStyle(wx.BG_STYLE_PAINT)
+        self.Bind(wx.EVT_PAINT, self._paint)
+
+    def set_score(self, score_cp):
+        self._score_cp = score_cp if isinstance(score_cp, (int, float)) else None
+        self.Refresh()
+
+    def _paint(self, _event):
+        dc = wx.AutoBufferedPaintDC(self)
+        system_surface = wx.SystemSettings.GetColour(wx.SYS_COLOUR_WINDOW)
+        system_ink = wx.SystemSettings.GetColour(wx.SYS_COLOUR_WINDOWTEXT)
+        system_highlight = wx.SystemSettings.GetColour(wx.SYS_COLOUR_HIGHLIGHT)
+        system_muted = wx.SystemSettings.GetColour(wx.SYS_COLOUR_GRAYTEXT)
+        luminance = (0.2126 * system_surface.Red() + 0.7152 * system_surface.Green()
+                     + 0.0722 * system_surface.Blue()) / 255
+        use_system_colours = _high_contrast_enabled() or luminance < 0.30
+        surface = system_surface if use_system_colours else wx.Colour(255, 255, 255)
+        dc.SetBackground(wx.Brush(surface))
+        dc.Clear()
+        width, height = self.GetClientSize()
+        left, right = 8, max(8, width - 8)
+        center = left + (right - left) // 2
+        top, bottom = 6, max(7, height - 13)
+        dc.SetPen(wx.Pen(system_ink if use_system_colours else wx.Colour(116, 129, 143), 1))
+        dc.SetBrush(wx.Brush(system_muted if use_system_colours else wx.Colour(231, 235, 240)))
+        dc.DrawRectangle(left, top, right - left, bottom - top)
+        if self._score_cp is not None:
+            fraction = max(-1.0, min(1.0, float(self._score_cp) / 500.0))
+            point = round(center + fraction * (right - left) / 2)
+            if point < center:
+                dc.SetBrush(wx.Brush(system_muted if use_system_colours else wx.Colour(61, 75, 91)))
+            else:
+                dc.SetBrush(wx.Brush(system_highlight if use_system_colours else wx.Colour(43, 123, 102)))
+            dc.SetPen(wx.Pen(system_ink if use_system_colours else wx.Colour(43, 57, 73), 1))
+            dc.DrawRectangle(min(center, point), top, max(2, abs(point - center)), bottom - top)
+            dc.SetBrush(wx.Brush(system_ink if use_system_colours else wx.Colour(28, 42, 58)))
+            dc.DrawRectangle(point - 2, top - 2, 4, bottom - top + 4)
+        else:
+            dc.SetPen(wx.Pen(system_ink if use_system_colours else wx.Colour(132, 143, 154), 1))
+            dc.DrawLine(center, top, center, bottom)
+        dc.SetTextForeground(system_ink if use_system_colours else wx.Colour(66, 79, 94))
+        dc.SetFont(wx.Font(8, wx.FONTFAMILY_DEFAULT, wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_NORMAL))
+        dc.DrawText("Black advantage", left, bottom + 1)
+        dc.DrawText("White advantage", max(left, right - 85), bottom + 1)
+
+
+class EvaluationGraph(wx.Panel):
+    """White-perspective evaluation timeline for a saved Stockfish review."""
+
+    def __init__(self, parent):
+        super().__init__(parent, size=(-1, 96))
+        self._scores = []
+        self._score_labels = []
+        self._selected_ply = 0
+        self.SetName("Stockfish evaluation graph across game positions; positive favors White")
+        self.SetMinSize((-1, 96))
+        self.SetBackgroundStyle(wx.BG_STYLE_PAINT)
+        self.Bind(wx.EVT_PAINT, self._paint)
+
+    @staticmethod
+    def _score_pawns(score):
+        match = re.fullmatch(r"\s*([+-]?\d+(?:\.\d+)?)\s+pawns?\s*", str(score), re.IGNORECASE)
+        return float(match.group(1)) if match else None
+
+    def set_reviews(self, reviews):
+        self._scores = []
+        self._score_labels = []
+        if reviews:
+            self._scores.append(self._score_pawns(reviews[0].get("score_before")))
+            self._scores.extend(self._score_pawns(row.get("score_after")) for row in reviews)
+            self._score_labels = [str(reviews[0].get("score_before") or "")]
+            self._score_labels.extend(str(row.get("score_after") or "") for row in reviews)
+        self.Refresh()
+
+    def set_position_score(self, ply, score_cp):
+        if not isinstance(score_cp, (int, float)):
+            return
+        if len(self._scores) <= ply:
+            self._scores.extend([None] * (ply + 1 - len(self._scores)))
+            self._score_labels.extend([""] * (ply + 1 - len(self._score_labels)))
+        self._scores[ply] = float(score_cp) / 100
+        self._score_labels[ply] = f"{float(score_cp) / 100:+.2f} pawns"
+        self.Refresh()
+
+    def select_ply(self, ply):
+        self._selected_ply = max(0, int(ply))
+        self.Refresh()
+
+    def truncate(self, position_count):
+        count = max(0, int(position_count))
+        self._scores = self._scores[:count]
+        self._score_labels = self._score_labels[:count]
+        self.Refresh()
+
+    def score_at(self, ply):
+        return self._scores[ply] if 0 <= ply < len(self._scores) else None
+
+    def score_label_at(self, ply):
+        return self._score_labels[ply] if 0 <= ply < len(self._score_labels) else ""
+
+    def _paint(self, _event):
+        dc = wx.AutoBufferedPaintDC(self)
+        system_surface = wx.SystemSettings.GetColour(wx.SYS_COLOUR_WINDOW)
+        system_ink = wx.SystemSettings.GetColour(wx.SYS_COLOUR_WINDOWTEXT)
+        system_highlight = wx.SystemSettings.GetColour(wx.SYS_COLOUR_HIGHLIGHT)
+        system_muted = wx.SystemSettings.GetColour(wx.SYS_COLOUR_GRAYTEXT)
+        luminance = (0.2126 * system_surface.Red() + 0.7152 * system_surface.Green()
+                     + 0.0722 * system_surface.Blue()) / 255
+        use_system_colours = _high_contrast_enabled() or luminance < 0.30
+        surface = system_surface if use_system_colours else wx.Colour(255, 255, 255)
+        ink = system_ink if use_system_colours else wx.Colour(74, 88, 102)
+        grid_colour = system_muted if use_system_colours else wx.Colour(205, 213, 221)
+        graph_colour = system_highlight if use_system_colours else wx.Colour(36, 103, 159)
+        dc.SetBackground(wx.Brush(surface))
+        dc.Clear()
+        width, height = self.GetClientSize()
+        left, right, top, bottom = 42, max(43, width - 10), 14, max(16, height - 21)
+        dc.SetFont(wx.Font(8, wx.FONTFAMILY_DEFAULT, wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_NORMAL))
+        for pawns, label in ((5, "+5"), (0, "0"), (-5, "−5")):
+            y = top + round((5 - pawns) * (bottom - top) / 10)
+            dc.SetPen(wx.Pen(grid_colour if pawns else ink, 1))
+            dc.DrawLine(left, y, right, y)
+            dc.SetTextForeground(ink)
+            dc.DrawText(label, 8, y - 7)
+        dc.SetTextForeground(ink)
+        dc.DrawText("White advantage", left, 0)
+        points = []
+        count = len(self._scores)
+        for index, value in enumerate(self._scores):
+            if value is None:
+                points.append(None)
+                continue
+            x = left + (right - left) * index / max(1, count - 1)
+            clipped = max(-5.0, min(5.0, value))
+            y = top + (5.0 - clipped) * (bottom - top) / 10
+            points.append((round(x), round(y)))
+        dc.SetPen(wx.Pen(graph_colour, 2))
+        previous = None
+        for point in points:
+            if point is None:
+                previous = None
+                continue
+            if previous is not None:
+                dc.DrawLine(previous[0], previous[1], point[0], point[1])
+            previous = point
+        if 0 <= self._selected_ply < len(points) and points[self._selected_ply] is not None:
+            x, y = points[self._selected_ply]
+            dc.SetPen(wx.Pen(system_highlight if use_system_colours else wx.Colour(176, 74, 44), 2))
+            dc.SetBrush(wx.Brush(surface))
+            dc.DrawCircle(x, y, 4)
+        if not self._scores:
+            dc.SetTextForeground(ink)
+            dc.DrawText("Full-game graph appears after Stockfish review", left, bottom - 12)
+        dc.SetTextForeground(ink)
+        dc.DrawText("Start", left, bottom + 2)
+        dc.DrawText("Moves", max(left, right - 35), bottom + 2)
 
 
 class GameViewerDialog(AccessibleDialog):
@@ -3395,7 +4253,15 @@ class GameViewerDialog(AccessibleDialog):
 
     def __init__(self, parent, game, moves, database):
         white, black = game.get("white") or "Unknown", game.get("black") or "Unknown"
-        super().__init__(parent, title=f"Game: {white} versus {black}", size=(1060, 820))
+        try:
+            display_index = wx.Display.GetFromWindow(parent)
+            display_area = wx.Display(display_index).GetClientArea()
+            dialog_size = (min(1180, max(800, display_area.GetWidth() - 48)),
+                           min(920, max(720, display_area.GetHeight() - 48)))
+        except (AttributeError, RuntimeError, TypeError):
+            dialog_size = (1120, 860)
+        super().__init__(parent, title=f"Game: {white} versus {black}", size=dialog_size,
+                         style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER | wx.MAXIMIZE_BOX)
         self._game = game
         self._closing = False
         self._review_commentary_requested = None
@@ -3458,10 +4324,17 @@ class GameViewerDialog(AccessibleDialog):
         metadata = f"{white} versus {black}. {game.get('result', '*')}. {game.get('date') or 'Date unknown'}. {game.get('opening') or 'Opening unknown'}."
         root.Add(wx.StaticText(panel, label=metadata), 0, wx.ALL | wx.EXPAND, 8)
         body = wx.BoxSizer(wx.HORIZONTAL)
+        moves_column = wx.BoxSizer(wx.VERTICAL)
+        self.move_counter = wx.StaticText(panel, label="Starting position · 0 moves")
+        self.move_counter.SetName("Current move number and position count")
+        moves_column.Add(self.move_counter, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.TOP, 8)
         self.move_list = wx.ListBox(panel, choices=self._move_labels(), style=wx.LB_SINGLE)
         self.move_list.SetName("Game positions and moves")
         self.move_list.Bind(wx.EVT_LISTBOX, self._select_position)
-        body.Add(self.move_list, 1, wx.ALL | wx.EXPAND, 8)
+        moves_column.Add(self.move_list, 1, wx.ALL | wx.EXPAND, 8)
+        self.evaluation_graph = EvaluationGraph(panel)
+        moves_column.Add(self.evaluation_graph, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
+        body.Add(moves_column, 1, wx.ALL | wx.EXPAND, 4)
         details = wx.BoxSizer(wx.VERTICAL)
         self.board = ChessBoardPanel(
             panel, announce=self._speak_gesture_text, square_selected=self._select_variation_square,
@@ -3469,36 +4342,60 @@ class GameViewerDialog(AccessibleDialog):
         )
         self.board.SetName("Chessboard. Enter a piece square, then Enter its destination to add a PGN variation.")
         details.Add(self.board, 3, wx.ALL | wx.EXPAND, 8)
+        self.evaluation_label = wx.StaticText(panel, label="Stockfish evaluation: waiting for analysis")
+        self.evaluation_label.SetName("Current White-perspective Stockfish evaluation score")
+        details.Add(self.evaluation_label, 0, wx.LEFT | wx.RIGHT | wx.TOP, 8)
+        self.evaluation_bar = EvaluationBar(panel)
+        details.Add(self.evaluation_bar, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 6)
         self.position = wx.TextCtrl(panel, style=wx.TE_MULTILINE | wx.TE_READONLY | wx.TE_WORDWRAP)
         self.position.SetName("Spoken chess position")
         details.Add(self.position, 1, wx.ALL | wx.EXPAND, 8)
         body.Add(details, 3, wx.ALL | wx.EXPAND, 4)
         root.Add(body, 1, wx.EXPAND)
+        self.analysis_tabs = wx.Notebook(panel)
+        self.analysis_tabs.SetName("Game review, position analysis, and AI commentary")
+        review_page = wx.Panel(self.analysis_tabs)
+        engine_page = wx.Panel(self.analysis_tabs)
+        commentary_page = wx.Panel(self.analysis_tabs)
+        self.analysis_tabs.AddPage(review_page, "Game review")
+        self.analysis_tabs.AddPage(engine_page, "Position analysis")
+        self.analysis_tabs.AddPage(commentary_page, "AI commentary")
+        review_sizer = wx.BoxSizer(wx.VERTICAL)
+        engine_sizer = wx.BoxSizer(wx.VERTICAL)
+        commentary_sizer = wx.BoxSizer(wx.VERTICAL)
         self.live_analysis_output = wx.TextCtrl(
-            panel, style=wx.TE_MULTILINE | wx.TE_READONLY | wx.TE_WORDWRAP
+            review_page, style=wx.TE_MULTILINE | wx.TE_READONLY | wx.TE_WORDWRAP
         )
         self.live_analysis_output.SetName("Read-only Stockfish analysis results and live updates")
-        self.live_analysis_output.SetMinSize((-1, 100))
-        root.Add(self.live_analysis_output, 0, wx.EXPAND | wx.LEFT | wx.RIGHT, 8)
+        self.live_analysis_output.SetMinSize((-1, 120))
         self.current_engine_output = wx.TextCtrl(
-            panel, value="Stockfish automatically analyzes the selected position as you navigate.",
+            engine_page, value="Stockfish automatically analyzes the selected position as you navigate.",
             style=wx.TE_MULTILINE | wx.TE_READONLY | wx.TE_WORDWRAP,
         )
         self.current_engine_output.SetName("Stockfish analysis for the currently selected board position")
-        self.current_engine_output.SetMinSize((-1, 72))
-        root.Add(self.current_engine_output, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.TOP, 8)
+        self.current_engine_output.SetMinSize((-1, 120))
         self.ai_commentary_output = wx.TextCtrl(
-            panel, value="Turn on AI commentary while reviewing, then select a move (not the starting position).",
+            commentary_page, value="Turn on AI commentary while reviewing, then select a move (not the starting position).",
             style=wx.TE_MULTILINE | wx.TE_READONLY | wx.TE_WORDWRAP,
         )
         self.ai_commentary_output.SetName("AI commentary for the selected move in this game review")
-        self.ai_commentary_output.SetMinSize((-1, 62))
-        root.Add(self.ai_commentary_output, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.TOP, 8)
+        self.ai_commentary_output.SetMinSize((-1, 120))
+        review_sizer.Add(self.live_analysis_output, 1, wx.EXPAND | wx.ALL, 6)
+        engine_sizer.Add(self.current_engine_output, 1, wx.EXPAND | wx.ALL, 6)
+        commentary_sizer.Add(self.ai_commentary_output, 1, wx.EXPAND | wx.ALL, 6)
+        review_page.SetSizer(review_sizer)
+        engine_page.SetSizer(engine_sizer)
+        commentary_page.SetSizer(commentary_sizer)
+        root.Add(self.analysis_tabs, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.TOP, 8)
         controls = wx.WrapSizer(wx.HORIZONTAL)
         self.analyze_button = wx.Button(panel, label="Analyze position")
         self.analyze_button.SetName("Analyze selected chess position")
         self.analyze_button.Bind(wx.EVT_BUTTON, self._analyze_position)
         controls.Add(self.analyze_button, 0, wx.ALL, 4)
+        self.search_position_button = wx.Button(panel, label="Search this position in library")
+        self.search_position_button.SetName("Find the selected game position in the saved game library")
+        self.search_position_button.Bind(wx.EVT_BUTTON, self._search_current_position)
+        controls.Add(self.search_position_button, 0, wx.ALL, 4)
         self.live_interval = wx.Choice(panel, choices=["0.5 seconds", "1 second", "2 seconds"])
         self.live_interval.SetName("Live Stockfish update interval")
         interval_values = (0.5, 1.0, 2.0)
@@ -3565,6 +4462,12 @@ class GameViewerDialog(AccessibleDialog):
         training_button.SetName("Save the selected game position as a training exercise")
         training_button.Bind(wx.EVT_BUTTON, self._save_training_position)
         controls.Add(training_button, 0, wx.ALL, 4)
+        intelligence_button = wx.Button(panel, label="Chess intelligence…")
+        intelligence_button.SetName(
+            "Open local human-move predictions, personalized player model, review-based training, opponent preparation, and mistake patterns"
+        )
+        intelligence_button.Bind(wx.EVT_BUTTON, self._show_chess_intelligence)
+        controls.Add(intelligence_button, 0, wx.ALL, 4)
         journal_button = wx.Button(panel, label="Coach note or goal…")
         journal_button.SetName("Save a personal coach note or improvement goal for this position")
         journal_button.Bind(wx.EVT_BUTTON, self._add_position_journal_entry)
@@ -3637,6 +4540,17 @@ class GameViewerDialog(AccessibleDialog):
             board.push(child.move)
             self._moves.append({"san": san, "fen": board.fen()})
             self._positions.append(board.fen())
+        if hasattr(self, "evaluation_graph"):
+            is_mainline = (
+                len(self._active_line_nodes) <= len(self._original_mainline_nodes)
+                and all(node is self._original_mainline_nodes[index]
+                        for index, node in enumerate(self._active_line_nodes))
+            )
+            reviews = self.database.get_game_review(self._game["id"]) if is_mainline else []
+            self.evaluation_graph.set_reviews(reviews)
+            if not is_mainline:
+                self.evaluation_label.SetLabel("Stockfish evaluation: analyze this variation for a score")
+                self.evaluation_bar.set_score(None)
 
     def _position_is_original_mainline(self, ply):
         return (0 <= ply < len(self._original_mainline_nodes)
@@ -3651,6 +4565,7 @@ class GameViewerDialog(AccessibleDialog):
                 self._speak_gesture_text(description + " Choose a piece belonging to the side to move.")
                 return
             self._variation_from_square = square
+            self.board.set_selected_square(square)
             self._speak_gesture_text(description + " Selected. Choose a destination and press Enter.")
             return
         moves = [move for move in board.legal_moves
@@ -3658,9 +4573,11 @@ class GameViewerDialog(AccessibleDialog):
         if not moves:
             if piece is not None and piece.color == board.turn:
                 self._variation_from_square = square
+                self.board.set_selected_square(square)
                 self._speak_gesture_text(description + " Selected as the new source square.")
             else:
                 self._variation_from_square = None
+                self.board.set_selected_square(None)
                 self._speak_gesture_text(description + " That is not a legal destination. Selection cleared.")
             return
         move = next((candidate for candidate in moves if candidate.promotion == chess.QUEEN), moves[0])
@@ -3671,6 +4588,7 @@ class GameViewerDialog(AccessibleDialog):
         if added:
             child = parent.add_variation(move)
         self._variation_from_square = None
+        self.board.set_selected_square(None)
         self._set_active_line(child)
         self.move_list.Set(self._move_labels())
         target_ply = len(self._moves)
@@ -3746,6 +4664,7 @@ class GameViewerDialog(AccessibleDialog):
 
     def _mark_closing(self, event):
         self._closing = True
+        _close_board_ml_predictor(self)
         self._request_live_analysis_stop()
         if self._auto_position_analysis_cancel is not None:
             self._auto_position_analysis_cancel.set()
@@ -3930,6 +4849,15 @@ class GameViewerDialog(AccessibleDialog):
                 dialog.save(self.database)
             except ValueError as exc:
                 wx.MessageBox(str(exc), "Could not save coach journal entry", wx.OK | wx.ICON_ERROR, self)
+        dialog.Destroy()
+
+    def _show_chess_intelligence(self, _event=None):
+        index = max(0, self.move_list.GetSelection())
+        position_board = self._current_node.board()
+        fen = position_board.fen()
+        dialog = ChessIntelligenceDialog(self, self.database, game=self._game,
+                                         fen=fen, position_board=position_board, position_ply=index)
+        dialog.ShowModal()
         dialog.Destroy()
 
     def _analyze_position(self, _event):
@@ -4365,15 +5293,40 @@ class GameViewerDialog(AccessibleDialog):
         dialog.Destroy()
 
     def _display_game_review(self, reviews):
+        self.evaluation_graph.set_reviews(reviews)
+        selected_ply = max(0, self.move_list.GetSelection())
+        score_pawns = self.evaluation_graph.score_at(selected_ply)
+        if score_pawns is not None:
+            self._show_evaluation_score(selected_ply, round(score_pawns * 100))
+        elif self.evaluation_graph.score_label_at(selected_ply):
+            self.evaluation_label.SetLabel(
+                f"Stockfish evaluation: {self.evaluation_graph.score_label_at(selected_ply)} "
+                "(mate or terminal score)"
+            )
+            self.evaluation_bar.set_score(None)
+        else:
+            self.evaluation_label.SetLabel("Stockfish evaluation: unavailable for this position")
+            self.evaluation_bar.set_score(None)
         counts = {label: sum(item["classification"] == label for item in reviews) for label in (
             "Blunder threshold", "Mistake threshold", "Inaccuracy threshold", "Below threshold",
             "Excellent move", "Good move", "Missed winning opportunity",
             "Mate evaluation worsened", "Mate evaluation held or improved",
         )}
+        try:
+            phase_summary = phase_accuracy_summary(self._game["initial_fen"], reviews)
+        except (KeyError, ValueError):
+            phase_summary = {}
+        phase_lines = [
+            f"{phase}: {stats['accuracy']:.1f} loss-based accuracy estimate across {stats['moves']} numeric evaluations; "
+            f"average loss {stats['mean_loss_cp']:.1f} centipawns."
+            for phase, stats in phase_summary.items()
+        ]
         lines = [
             f"Fixed-depth Stockfish review. {len(reviews)} moves reviewed.",
             "Evaluation loss compares each player's best-position score before the move with the evaluated position after it.",
             "Threshold labels are configurable and are engine estimates, not proof that a move is objectively wrong.",
+            "Phase accuracy uses a documented loss-based index; it is not an official rating or win probability.",
+            "Phase breakdown: " + (" ".join(phase_lines) if phase_lines else "unavailable."),
             "",
             (f"Blunder threshold: {counts['Blunder threshold']}; mistake threshold: {counts['Mistake threshold']}; "
              f"inaccuracy threshold: {counts['Inaccuracy threshold']}; "
@@ -4393,6 +5346,13 @@ class GameViewerDialog(AccessibleDialog):
         self.live_analysis_output.ChangeValue("\n".join(lines))
         self.live_analysis_output.SetInsertionPoint(0)
         self._speak_gesture_text(f"Stockfish review available: {len(reviews)} moves reviewed. Read the analysis results field.")
+
+    def _show_evaluation_score(self, ply, score_cp):
+        if self.move_list.GetSelection() != ply:
+            return
+        score = _spoken_evaluation(f"{score_cp / 100:+.2f}")
+        self.evaluation_label.SetLabel(f"Stockfish evaluation · White perspective: {score}")
+        self.evaluation_bar.set_score(score_cp)
 
     def _ask_coach(self, _event):
         dialog = AICoachPromptDialog(
@@ -4555,11 +5515,46 @@ class GameViewerDialog(AccessibleDialog):
             self._review_commentary_requested = None
         style = self.database.get_setting("chess.position_announcement_style", "full")
         self.position.SetValue(describe_position(self._positions[index], style=style))
+        current_board = chess.Board(self._positions[index])
+        side = "White" if current_board.turn == chess.WHITE else "Black"
+        if index == 0:
+            move_label = f"Starting position · Move {current_board.fullmove_number} · {side} to move"
+        else:
+            move_label = (f"Position {index} of {len(self._positions) - 1} · Move "
+                          f"{current_board.fullmove_number} · {side} to move")
+        self.move_counter.SetLabel(move_label)
+        self.evaluation_graph.select_ply(index)
+        score = self.evaluation_graph.score_at(index)
+        if score is None:
+            self.evaluation_bar.set_score(None)
+            score_label = self.evaluation_graph.score_label_at(index)
+            if score_label:
+                self.evaluation_label.SetLabel(f"Stockfish evaluation: {score_label} (mate or terminal score)")
+            else:
+                self.evaluation_label.SetLabel("Stockfish evaluation: waiting for analysis")
+        else:
+            self._show_evaluation_score(index, round(score * 100))
         self._current_node = self._active_line_nodes[index]
         last_move = self._current_node.move if index > 0 else None
         self.board.set_position(self._positions[index], last_move)
         self._ensure_auto_stockfish_analysis(index)
         self._queue_review_commentary(index)
+        _maybe_auto_board_maia(self)
+
+    def _search_current_position(self, _event=None):
+        index = self.move_list.GetSelection()
+        if index < 0 or index >= len(self._positions):
+            index = 0
+        current = getattr(self, "_position_search_dialog", None)
+        if current is not None and not current.IsBeingDeleted():
+            current.Raise()
+            current.fen.SetValue(self._positions[index])
+            current._start_search()
+            return
+        self._position_search_dialog = PositionSearchDialog(
+            self, self.database, initial_fen=self._positions[index]
+        )
+        self._position_search_dialog.Show()
 
     def _toggle_review_commentary(self, _event=None):
         if _event is None:
@@ -4706,6 +5701,7 @@ class GameViewerDialog(AccessibleDialog):
         if error:
             if self.move_list.GetSelection() == ply and self._positions[ply] == fen:
                 self.current_engine_output.ChangeValue(f"Automatic Stockfish analysis failed: {error}")
+                self.evaluation_label.SetLabel("Stockfish evaluation failed; see Position analysis.")
                 if self.review_commentary.GetValue():
                     self.ai_commentary_output.ChangeValue(f"AI commentary needs this position's Stockfish analysis: {error}")
             return
@@ -4714,6 +5710,12 @@ class GameViewerDialog(AccessibleDialog):
             summary = ("Stockfish confirms checkmate in this position." if board.is_checkmate()
                        else "Stockfish confirms a terminal draw in this position.")
             self._last_candidates = []
+            if self.move_list.GetSelection() == ply and self._positions[ply] == fen:
+                self.evaluation_label.SetLabel(
+                    "Stockfish evaluation: checkmate" if board.is_checkmate()
+                    else "Stockfish evaluation: equal, terminal draw"
+                )
+                self.evaluation_bar.set_score(None)
         else:
             summary = _stockfish_context(candidates, fen, depth=depth, perspective="White")
             try:
@@ -4730,6 +5732,12 @@ class GameViewerDialog(AccessibleDialog):
                 )
             self._last_candidates = candidates
         self._last_analysis = (fen, summary)
+        if (candidates and 0 <= ply < len(self._positions) and self._positions[ply] == fen
+                and self.evaluation_graph.score_at(ply) is None):
+            self.evaluation_graph.set_position_score(ply, candidates[0].score_cp)
+        if (self.move_list.GetSelection() == ply and self._positions[ply] == fen
+                and candidates and candidates[0].score_cp is not None):
+            self._show_evaluation_score(ply, candidates[0].score_cp)
         if (self.move_list.GetSelection() == ply and self._positions[ply] == fen):
             self.current_engine_output.ChangeValue(summary)
             self.current_engine_output.SetInsertionPoint(0)
@@ -5007,6 +6015,15 @@ class GameViewerDialog(AccessibleDialog):
                 held.add(key_code)
                 callback()
                 return True
+        for action in BOARD_ML_SHORTCUTS:
+            saved = self.database.get_setting(f"keyboard.board.{action}", BOARD_SHORTCUT_DEFAULTS[action])
+            try:
+                saved = _normalize_shortcut(saved)
+            except ValueError:
+                saved = BOARD_SHORTCUT_DEFAULTS[action]
+            if key and key == saved:
+                held.add(key_code)
+                return _board_ml_action(self, action)
         return False
 
     def _announce_last_move(self):
@@ -5026,7 +6043,7 @@ class StockfishGameConfigurationDialog(AccessibleDialog):
     """Choose the local game's side and search strength before the board opens."""
 
     def __init__(self, parent, database):
-        super().__init__(parent, title="Stockfish game configuration", size=(560, 490))
+        super().__init__(parent, title="Local game configuration", size=(720, 760))
         self.database = database
         panel = wx.Panel(self)
         root = wx.BoxSizer(wx.VERTICAL)
@@ -5048,6 +6065,54 @@ class StockfishGameConfigurationDialog(AccessibleDialog):
         row.Add(wx.StaticText(panel, label="Stockfish search depth"), 1, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 8)
         row.Add(self.depth, 0)
         root.Add(row, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 12)
+        profiles = database.list_opponent_profiles(1000)
+        self._profiles = profiles
+        self._profile_names = [None, "__maia3__"] + [item["name"] for item in profiles]
+        labels = ["Stockfish", "Maia-3 human-like bot (configure engine first)"] + [
+            (f"Player model: {item['name']} ({item['games']} games)" if item["model_trained"]
+             else f"Player style: {item['name']} ({item['games']} games; needs {MIN_GAMES_FOR_STYLE_MODEL})")
+            for item in profiles
+        ]
+        self.opponent_choice = wx.Choice(panel, choices=labels)
+        self.opponent_choice.SetName("Choose Stockfish, Maia-3 human-like play, or a personalized player-style bot")
+        saved_opponent = database.get_setting("engine.opponent_profile", "") or ""
+        selected = next((i for i, name in enumerate(self._profile_names)
+                         if name and name.casefold() == saved_opponent.casefold()), 0)
+        self.opponent_choice.SetSelection(selected)
+        profile_row = wx.BoxSizer(wx.HORIZONTAL)
+        profile_row.Add(wx.StaticText(panel, label="Opponent"), 1, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 8)
+        profile_row.Add(self.opponent_choice, 2)
+        root.Add(profile_row, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 12)
+        model_row = wx.BoxSizer(wx.HORIZONTAL)
+        self.train_selected_button = wx.Button(panel, label="Create/update or configure selected bot…")
+        self.train_selected_button.SetName(
+            "Train or retrain the selected player's bot (50 usable games minimum), or configure the optional Maia-3 engine"
+        )
+        self.train_selected_button.Bind(wx.EVT_BUTTON, self._train_selected_profile)
+        model_row.Add(self.train_selected_button, 0, wx.RIGHT, 8)
+        self.model_state = wx.StaticText(panel, label="Select a player profile to view its training status.")
+        self.model_state.SetName("Selected player's game count, model status, and learned chess style")
+        model_row.Add(self.model_state, 1, wx.ALIGN_CENTER_VERTICAL)
+        root.Add(model_row, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 12)
+        self.profile_note = wx.StaticText(panel, label=(
+            f"Create a player bot from this dialog. At least {MIN_GAMES_FOR_STYLE_MODEL} imported games are required. "
+            "The local model learns "
+            "move preferences from all imported games. Stockfish supplies candidate moves, and the safety window "
+            "prevents choosing candidates far below its best line."
+        ))
+        self.profile_note.SetName("Explanation of local opponent style model and Stockfish fallback")
+        root.Add(self.profile_note, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 12)
+        self.style_safety = wx.SpinCtrl(panel, min=0, max=1000)
+        self.style_safety.SetName("Maximum centipawn loss allowed when selecting a player-style move")
+        try:
+            self.style_safety.SetValue(int(database.get_setting("engine.style_safety_cp", "150")))
+        except ValueError:
+            self.style_safety.SetValue(150)
+        style_safety_row = wx.BoxSizer(wx.HORIZONTAL)
+        style_safety_row.Add(wx.StaticText(panel, label="Maximum style deviation from Stockfish (centipawns)"),
+                             1, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 8)
+        style_safety_row.Add(self.style_safety, 0)
+        root.Add(style_safety_row, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 12)
         self.clock_enabled = wx.CheckBox(panel, label="Use a game clock")
         self.clock_enabled.SetName("Enable or disable the chess clock for this Stockfish game")
         self.clock_enabled.SetValue(
@@ -5080,6 +6145,7 @@ class StockfishGameConfigurationDialog(AccessibleDialog):
         root.Add(wx.StaticText(panel, label=details), 0, wx.ALL | wx.EXPAND, 12)
         buttons = wx.StdDialogButtonSizer()
         start = wx.Button(panel, wx.ID_OK, "Start game")
+        self.start_button = start
         start.SetDefault()
         start.SetName("Save game configuration and start playing")
         buttons.AddButton(start)
@@ -5087,12 +6153,86 @@ class StockfishGameConfigurationDialog(AccessibleDialog):
         buttons.Realize()
         root.Add(buttons, 0, wx.ALIGN_RIGHT | wx.ALL, 10)
         panel.SetSizer(root)
+        self.opponent_choice.Bind(wx.EVT_CHOICE, self._update_selected_profile)
+        self._update_selected_profile(None)
         self.side_choice.SetFocus()
+
+    def _selected_profile(self):
+        selected = self.opponent_choice.GetSelection()
+        if selected <= 0 or selected >= len(self._profile_names):
+            return None
+        name = self._profile_names[selected]
+        if name == "__maia3__":
+            return {"name": name, "games": 0, "model_trained": bool(
+                _maia3_executable(self.database)
+            ), "model_stale": False}
+        return next((profile for profile in self._profiles if profile["name"].casefold() == name.casefold()), None)
+
+    def _update_selected_profile(self, _event):
+        profile = self._selected_profile()
+        if profile is None:
+            self.model_state.SetLabel("Stockfish uses its strongest engine move.")
+            self.start_button.Enable(True)
+            self.train_selected_button.Disable()
+            return
+        if profile["name"] == "__maia3__":
+            self.train_selected_button.Enable(True)
+            configured = bool(_maia3_executable(self.database))
+            self.model_state.SetLabel(
+                "Maia-3 is ready (5M CPU model recommended)." if configured else
+                "Maia-3 is optional; configure its UCI executable in Chess intelligence before starting."
+            )
+            self.start_button.Enable(configured)
+            return
+        self.train_selected_button.Enable(profile["games"] >= MIN_GAMES_FOR_STYLE_MODEL)
+        if profile["games"] < MIN_GAMES_FOR_STYLE_MODEL:
+            self.model_state.SetLabel(
+                f"{profile['games']} games; import {MIN_GAMES_FOR_STYLE_MODEL - profile['games']} more to create this bot."
+            )
+            self.start_button.Disable()
+        elif profile["model_trained"]:
+            model = self.database.get_player_style_model(profile["name"])
+            style = classify_player_style(model or {})
+            self.model_state.SetLabel(f"Ready · {style['title']}: {style['summary']}")
+            self.start_button.Enable(True)
+        else:
+            status = "New games imported; update required" if profile["model_stale"] else "Model not created yet"
+            self.model_state.SetLabel(f"{profile['games']} games · {status}; create/update the bot to continue.")
+            self.start_button.Disable()
+
+    def _train_selected_profile(self, _event):
+        profile = self._selected_profile()
+        if profile is None:
+            return
+        if profile["name"] == "__maia3__":
+            dialog = ChessIntelligenceDialog(self, self.database)
+            dialog.ShowModal()
+            dialog.Destroy()
+            self._update_selected_profile(None)
+            return
+        name = profile["name"]
+        dialog = OpponentStyleTrainingDialog(self, self.database, player_name=name)
+        dialog.ShowModal()
+        dialog.Destroy()
+        self._profiles = self.database.list_opponent_profiles(1000)
+        choices = ["Stockfish", "Maia-3 human-like bot (configure engine first)"] + [
+            f"Player model: {item['name']} ({item['games']} games)" if item["model_trained"]
+            else f"Player style: {item['name']} ({item['games']} games; needs {MIN_GAMES_FOR_STYLE_MODEL})"
+            for item in self._profiles
+        ]
+        selected_name = self._profile_names[self.opponent_choice.GetSelection()]
+        self._profile_names = [None, "__maia3__"] + [item["name"] for item in self._profiles]
+        self.opponent_choice.SetItems(choices)
+        selected = next((i for i, current in enumerate(self._profile_names)
+                         if current and selected_name and current.casefold() == selected_name.casefold()), 0)
+        self.opponent_choice.SetSelection(selected)
+        self._update_selected_profile(None)
 
     def get_configuration(self):
         color = chess.WHITE if self.side_choice.GetSelection() == 0 else chess.BLACK
         return (color, int(self.depth.GetValue()), self.clock_enabled.GetValue(),
-                int(self.clock_minutes.GetValue()) * 60, int(self.clock_increment.GetValue()))
+                int(self.clock_minutes.GetValue()) * 60, int(self.clock_increment.GetValue()),
+                self._profile_names[self.opponent_choice.GetSelection()], int(self.style_safety.GetValue()))
 
     def _toggle_clock_fields(self, _event):
         enabled = self.clock_enabled.GetValue()
@@ -5104,12 +6244,24 @@ class PlayStockfishFrame(AccessibleFrame):
     """Non-modal keyboard board for a game against the Stockfish subprocess."""
 
     def __init__(self, parent, database, engine_path, *, human_color=chess.WHITE,
-                 clock_enabled=False, clock_seconds=300, clock_increment=0):
-        super().__init__(parent, title="Play against Stockfish", size=(700, 760))
+                 clock_enabled=False, clock_seconds=300, clock_increment=0, opponent_name=None,
+                 style_safety_cp=150):
+        try:
+            display_index = wx.Display.GetFromWindow(parent)
+            display_area = wx.Display(display_index).GetClientArea()
+            frame_size = (min(920, max(760, display_area.GetWidth() - 64)),
+                          min(980, max(820, display_area.GetHeight() - 48)))
+        except (AttributeError, RuntimeError, TypeError):
+            frame_size = (820, 900)
+        opponent_title = "Maia-3" if opponent_name == "__maia3__" else opponent_name or "Stockfish"
+        super().__init__(parent, title=f"Play against {opponent_title}", size=frame_size)
         self.database = database
         self.engine_path = engine_path
         self.board_state = chess.Board()
         self.human_color = human_color
+        self.opponent_name = opponent_name
+        self._maia_predictor = None
+        self.style_safety_cp = max(0, min(1000, int(style_safety_cp)))
         self.moves = []
         self._selected_square = None
         self._thinking = False
@@ -5149,7 +6301,16 @@ class PlayStockfishFrame(AccessibleFrame):
             shortcut_pressed=self._dispatch_play_shortcut,
         )
         self.board.SetName("Board for local Stockfish game. Use arrows to explore squares; Enter selects squares.")
+        self.board.set_orientation(self.human_color == chess.BLACK)
         root.Add(self.board, 0, wx.ALIGN_CENTER | wx.ALL, 8)
+        self.evaluation_label = wx.StaticText(panel, label="Stockfish evaluation: waiting for the first position check")
+        self.evaluation_label.SetName("Live Stockfish evaluation for the current local-game position")
+        root.Add(self.evaluation_label, 0, wx.LEFT | wx.RIGHT | wx.TOP | wx.EXPAND, 8)
+        self.evaluation_bar = EvaluationBar(panel)
+        root.Add(self.evaluation_bar, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 4)
+        self.evaluation_graph = EvaluationGraph(panel)
+        self.evaluation_graph.SetMinSize((-1, 76))
+        root.Add(self.evaluation_graph, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 6)
         self.status = wx.StaticText(panel, label="Your move. Explore the board with arrows, then press Enter on a source and destination square.")
         self.status.SetName("Stockfish game status and spoken move list")
         root.Add(self.status, 0, wx.EXPAND | wx.ALL, 8)
@@ -5358,6 +6519,7 @@ class PlayStockfishFrame(AccessibleFrame):
         self.status.SetLabel(f"{message} Moves: {' '.join(san_moves) if san_moves else 'none'}")
         self._refresh_clock_label()
         self._announce(message)
+        _maybe_auto_board_maia(self)
 
     @staticmethod
     def _clock_text(seconds):
@@ -5453,6 +6615,10 @@ class PlayStockfishFrame(AccessibleFrame):
         parent._live_commentary_item.Check(enabled)
         parent._toggle_live_commentary(None)
 
+    def _toggle_commentary_shortcut(self):
+        self.commentary_toggle.SetValue(not self.commentary_toggle.GetValue())
+        self._toggle_commentary(None)
+
     def _game_configuration(self):
         color = "White" if self.human_color == chess.WHITE else "Black"
         try:
@@ -5474,7 +6640,11 @@ class PlayStockfishFrame(AccessibleFrame):
             return
         self.config_summary.SetLabel(self._game_configuration())
         self.board_state = chess.Board()
+        self.board.set_orientation(self.human_color == chess.BLACK)
         self.moves.clear()
+        self.evaluation_graph.set_reviews([])
+        self.evaluation_bar.set_score(None)
+        self.evaluation_label.SetLabel("Stockfish evaluation: checking the starting position")
         self._local_position_eval = None
         self._local_position_candidates = []
         if self._local_position_analysis_cancel is not None:
@@ -5539,9 +6709,23 @@ class PlayStockfishFrame(AccessibleFrame):
         candidates, error = result
         if error or not candidates:
             self.engine_output.ChangeValue(f"Automatic Stockfish analysis failed: {error or 'no candidates returned.'}")
+            self.evaluation_label.SetLabel("Stockfish evaluation unavailable for this position")
             return
         self._local_position_eval = (fen, candidates[0].score_cp)
         self._local_position_candidates = candidates
+        if candidates[0].score_cp is not None:
+            self.evaluation_graph.set_position_score(len(self.moves), candidates[0].score_cp)
+            self.evaluation_bar.set_score(candidates[0].score_cp)
+            wdl_text = (f" · White win/draw/Black win estimate: {candidates[0].win_percent}/"
+                        f"{candidates[0].draw_percent}/{candidates[0].loss_percent}%"
+                        if candidates[0].win_percent is not None else "")
+            self.evaluation_label.SetLabel(
+                "Stockfish evaluation · White perspective: "
+                + _spoken_evaluation(candidates[0].score_cp / 100) + wdl_text
+            )
+        else:
+            self.evaluation_bar.set_score(None)
+            self.evaluation_label.SetLabel(f"Stockfish evaluation: mate {candidates[0].mate}")
         parts = []
         for candidate in candidates[:3]:
             score = (f"mate {candidate.mate}" if candidate.mate is not None
@@ -5550,6 +6734,9 @@ class PlayStockfishFrame(AccessibleFrame):
             parts.append(f"{_spoken_move(self.database, candidate.san)} {score}")
         summary = f"White {_spoken_evaluation(candidates[0].score_cp / 100) if candidates[0].score_cp is not None else candidates[0].score}; "
         summary += f"Black {_spoken_evaluation(-candidates[0].score_cp / 100) if candidates[0].score_cp is not None else 'unavailable'}. "
+        if candidates[0].win_percent is not None:
+            summary += (f"Estimated White win/draw/Black win: {candidates[0].win_percent}/"
+                        f"{candidates[0].draw_percent}/{candidates[0].loss_percent} percent. ")
         summary += "Candidates: " + "; ".join(parts)
         if before_score is not None and candidates[0].score_cp is not None and mover_color is not None:
             loss = max(0, before_score - candidates[0].score_cp) if mover_color == chess.WHITE else max(0, candidates[0].score_cp - before_score)
@@ -5622,11 +6809,17 @@ class PlayStockfishFrame(AccessibleFrame):
         if self._closing or self._clock_expired_color is not None or self.board_state.is_game_over(claim_draw=True):
             return
         self._thinking = True
-        self.status.SetLabel("Stockfish is thinking…")
+        if self.opponent_name == "__maia3__":
+            self.status.SetLabel("Maia-3 is predicting a human-like move; Stockfish will check the safety window…")
+        elif self.opponent_name:
+            self.status.SetLabel(f"Player model for {self.opponent_name} is checking candidate moves…")
+        else:
+            self.status.SetLabel("Stockfish is thinking…")
         self._announced_thinking_move = None
         self.board.clear_engine_hint()
         self.board.Disable()
         fen = self.board_state.fen()
+        position_board = self.board_state.copy(stack=True)
         engine_path = self.engine_path
         cancel = threading.Event()
         self._engine_cancel = cancel
@@ -5643,16 +6836,119 @@ class PlayStockfishFrame(AccessibleFrame):
 
         def work():
             try:
-                with Stockfish(engine_path, threads=threads, hash_mb=hash_mb) as engine:
-                    result = engine.analyse(
-                        fen, depth=depth, multipv=1, cancel=cancel,
-                        progress=lambda candidates: wx.CallAfter(
-                            self._show_thinking_line, fen, candidates[0]
-                        ) if candidates else None,
+                board = position_board
+                bot_color = "black" if self.human_color == chess.WHITE else "white"
+                if self.opponent_name == "__maia3__":
+                    maia_path = _maia3_executable(self.database)
+                    maia_model = self.database.get_setting("ml.maia3.model", "maia3-5m") or "maia3-5m"
+                    maia_elo = int(self.database.get_setting("ml.maia3.elo", "1500"))
+                    if self._maia_predictor is None:
+                        self._maia_predictor = Maia3Predictor(maia_path, model=maia_model, elo=maia_elo)
+                    predictions = self._maia_predictor.predict(board, count=5)
+                    root_moves = [board.parse_san(item["san"]) for item in predictions]
+                    if not root_moves:
+                        raise RuntimeError("Maia-3 returned no legal move predictions.")
+                    with Stockfish(engine_path, threads=threads, hash_mb=hash_mb) as engine:
+                        baseline = engine.analyse(
+                            fen, depth=depth, multipv=1, cancel=cancel,
+                            progress=lambda candidates: wx.CallAfter(
+                                self._show_thinking_line, fen, candidates[0]
+                            ) if candidates else None,
+                        )
+                        result = engine.analyse(
+                            fen, depth=depth, multipv=len(root_moves), root_moves=root_moves,
+                            cancel=cancel,
+                            progress=lambda candidates: wx.CallAfter(
+                                self._show_thinking_line, fen, candidates[0]
+                            ) if candidates else None,
+                        )
+                    perspective = board.turn
+                    scores = {}
+                    for candidate in result:
+                        if candidate.mate is not None:
+                            mate = candidate.mate if perspective == chess.WHITE else -candidate.mate
+                            scores[candidate.san] = (100_000 - abs(mate)) if mate > 0 else (-100_000 + abs(mate))
+                        elif candidate.score_cp is not None:
+                            scores[candidate.san] = candidate.score_cp if perspective == chess.WHITE else -candidate.score_cp
+                    best_score = None
+                    if baseline:
+                        top = baseline[0]
+                        if top.mate is not None:
+                            mate = top.mate if perspective == chess.WHITE else -top.mate
+                            best_score = (100_000 - abs(mate)) if mate > 0 else (-100_000 + abs(mate))
+                        elif top.score_cp is not None:
+                            best_score = top.score_cp if perspective == chess.WHITE else -top.score_cp
+                    safe = ({san for san, score in scores.items()
+                             if best_score - score <= self.style_safety_cp}
+                            if best_score is not None else set())
+                    selected_prediction = next((item for item in predictions if item["san"] in safe), None)
+                    if selected_prediction:
+                        selected_move = board.parse_san(selected_prediction["san"])
+                        style_choice = {"kind": "maia3", "prediction_rank": int(selected_prediction["rank"]),
+                                        "candidate_count": len(result), "elo": maia_elo}
+                    elif baseline:
+                        selected_move = board.parse_san(baseline[0].san)
+                        style_choice = {"kind": "maia3_safety_fallback", "candidate_count": len(result),
+                                        "elo": maia_elo}
+                    else:
+                        selected_move, style_choice = None, None
+                    payload = (selected_move.uci() if selected_move else None, baseline + result, None, style_choice)
+                    wx.CallAfter(self._show_maia_status, maia_model, maia_elo)
+                    wx.CallAfter(self._finish_engine_move, payload)
+                    return
+                style_model = self.database.get_player_style_model(self.opponent_name) if self.opponent_name else None
+                if style_model:
+                    with Stockfish(engine_path, threads=threads, hash_mb=hash_mb) as engine:
+                        result = engine.analyse(
+                            fen, depth=depth, multipv=5, cancel=cancel,
+                            progress=lambda candidates: wx.CallAfter(
+                                self._show_thinking_line, fen, candidates[0]
+                            ) if candidates else None,
+                        )
+                    perspective = chess.WHITE if bot_color == "white" else chess.BLACK
+                    scores = {}
+                    for candidate in result:
+                        if candidate.mate is not None:
+                            mate = candidate.mate if perspective == chess.WHITE else -candidate.mate
+                            scores[candidate.san] = (100_000 - abs(mate)) if mate > 0 else (-100_000 + abs(mate))
+                        elif candidate.score_cp is not None:
+                            scores[candidate.san] = candidate.score_cp if perspective == chess.WHITE else -candidate.score_cp
+                    selected_san = choose_style_candidate(
+                        style_model, fen, [candidate.san for candidate in result],
+                        mover_color=perspective, engine_scores=scores,
+                        safety_cp=self.style_safety_cp,
                     )
-                board = chess.Board(fen)
-                move = board.parse_san(result[0].san).uci() if result else None
-                payload = (move, result, None)
+                    selected = board.parse_san(selected_san) if selected_san else result[0] if result else None
+                    if selected is not None:
+                        selected_san = selected.san if hasattr(selected, "san") else board.san(selected)
+                        selected_move = board.parse_san(selected_san)
+                        style_choice = {"kind": "trained", "positions": int(style_model.get("positions", 0)),
+                                        "candidate_count": len(result)}
+                    else:
+                        selected_move, style_choice = None, None
+                    payload = (selected_move.uci() if selected_move else None, result, None, style_choice)
+                else:
+                    profile_choice = (self.database.opponent_style_move(
+                        self.opponent_name, fen, bot_color
+                    ) if self.opponent_name else None)
+                    if profile_choice:
+                        try:
+                            historical_move = board.parse_san(profile_choice["san"])
+                        except ValueError:
+                            profile_choice = None
+                    if profile_choice:
+                        style_choice = {"kind": "frequency", **profile_choice}
+                        payload = (historical_move.uci(), None, None, style_choice)
+                    else:
+                        with Stockfish(engine_path, threads=threads, hash_mb=hash_mb) as engine:
+                            result = engine.analyse(
+                                fen, depth=depth, multipv=1, cancel=cancel,
+                                progress=lambda candidates: wx.CallAfter(
+                                    self._show_thinking_line, fen, candidates[0]
+                                ) if candidates else None,
+                            )
+                        move = board.parse_san(result[0].san).uci() if result else None
+                        payload = (move, result, None, None)
             except Exception as exc:
                 log.exception("Stockfish game move failed")
                 payload = (None, None, str(exc))
@@ -5685,6 +6981,11 @@ class PlayStockfishFrame(AccessibleFrame):
         if not self._thinking_flash_timer.IsRunning():
             self._thinking_flash_timer.Start(300)
 
+    def _show_maia_status(self, model, elo):
+        if self._closing or self.IsBeingDeleted():
+            return
+        self.status.SetLabel(f"Maia-3 human-move model ({model}, rating {elo}) ranked the move; Stockfish checked candidate safety.")
+
     def _toggle_thinking_flash(self, _event):
         self.board.toggle_engine_hint_flash()
 
@@ -5699,7 +7000,8 @@ class PlayStockfishFrame(AccessibleFrame):
         if self._clock_expired_color is not None:
             self.board.Disable()
             return
-        move_uci, _last_candidate, error = payload
+        move_uci, _last_candidate, error, *metadata = payload
+        style_choice = metadata[0] if metadata else None
         candidates = (_last_candidate if isinstance(_last_candidate, (list, tuple))
                       else [_last_candidate] if _last_candidate is not None else [])
         pending = getattr(self, "_pending_move_commentary", None)
@@ -5746,9 +7048,33 @@ class PlayStockfishFrame(AccessibleFrame):
         self.board_state.push(move)
         self.moves.append(move)
         self.board._cursor_square = move.to_square
-        self._refresh(f"Stockfish played {spoken_move}.")
+        source = ("Maia-3 human-like bot" if style_choice and style_choice.get("kind", "").startswith("maia3")
+                  else f"{self.opponent_name} style bot" if style_choice else "Stockfish")
+        self._refresh(f"{source} played {spoken_move}.")
         self.board.squares[move.to_square].SetFocus()
         self._start_clock_for_turn()
+        if style_choice and style_choice.get("kind") == "trained":
+            self._announce(
+                f"{self.opponent_name} style model chose {_spoken_move(self.database, san)} among "
+                f"{style_choice['candidate_count']} Stockfish candidates, using preferences trained on "
+                f"{style_choice['positions']} positions."
+            )
+        elif style_choice and style_choice.get("kind") == "maia3":
+            self._announce(
+                f"Maia-3 predicted {_spoken_move(self.database, san)} as its number {style_choice['prediction_rank']} "
+                f"human-like choice for rating {style_choice['elo']}; Stockfish kept it inside the safety window."
+            )
+        elif style_choice and style_choice.get("kind") == "maia3_safety_fallback":
+            self._announce(
+                f"Maia-3's predicted moves were outside the configured safety window. "
+                f"Stockfish chose {_spoken_move(self.database, san)} instead."
+            )
+        elif style_choice:
+            self._announce(
+                f"{self.opponent_name} profile played {_spoken_move(self.database, san)} from "
+                f"{style_choice['frequency']} matching historical moves across {style_choice['games']} games. "
+                "Train a generalized model from the File menu for style choices in new positions."
+            )
         if self.board_state.is_game_over(claim_draw=True):
             self._queue_ai_commentary_for_local_move(san)
             self._announce("Game over. " + self.board_state.result(claim_draw=True))
@@ -5769,15 +7095,19 @@ class PlayStockfishFrame(AccessibleFrame):
         for _ in range(count):
             self.board_state.pop()
             self.moves.pop()
+        self.evaluation_graph.truncate(len(self.moves) + 1)
+        self.evaluation_label.SetLabel("Stockfish evaluation: checking the restored position")
+        self.evaluation_bar.set_score(None)
         self._refresh("Last turn undone. Your move.")
         self._start_clock_for_turn()
         self._start_local_position_analysis()
 
     def _save_game(self, _event):
         game = chess.pgn.Game()
-        game.headers["Event"] = "Chess Assistant Stockfish game"
-        game.headers["White"] = "You" if self.human_color else "Stockfish"
-        game.headers["Black"] = "Stockfish" if self.human_color else "You"
+        game.headers["Event"] = "Chess Assistant local game"
+        opponent_label = ("Maia-3" if self.opponent_name == "__maia3__" else self.opponent_name or "Stockfish")
+        game.headers["White"] = "You" if self.human_color else opponent_label
+        game.headers["Black"] = opponent_label if self.human_color else "You"
         if self._clock_enabled:
             game.headers["TimeControl"] = f"{self._clock_initial_seconds}+{self._clock_increment_seconds}"
         if self._clock_expired_color is not None:
@@ -5795,6 +7125,7 @@ class PlayStockfishFrame(AccessibleFrame):
             self.status.SetLabel(message)
             self._announce(message)
             return
+        _queue_auto_learning_from_owner(self)
         self._announce("Stockfish game saved to the game library.")
         _play_ui_sound("GenericNotify")
 
@@ -5815,12 +7146,14 @@ class PlayStockfishFrame(AccessibleFrame):
         held.add(key)
         actions = {
             "undo": self._undo, "new_game": self._new_game, "save_game": self._save_game,
+            "flip": lambda _event: self._flip_board(),
             "analyze": lambda _event: self._request_play_analysis("analysis"),
             "best": lambda _event: self._announce_cached_play_analysis("best"),
             "play_best": lambda _event: self._request_play_analysis("best_play"),
             "evaluation": lambda _event: self._announce_cached_play_analysis("evaluation"),
             "candidates": lambda _event: self._announce_cached_play_analysis("candidates"),
             "last_move": lambda _event: self._announce_last_move(),
+            "review_commentary": lambda _event: self._toggle_commentary_shortcut(),
         }
         for action, callback in actions.items():
             saved = self.database.get_setting(f"keyboard.board.{action}", BOARD_SHORTCUT_DEFAULTS[action])
@@ -5831,7 +7164,21 @@ class PlayStockfishFrame(AccessibleFrame):
             if shortcut == saved:
                 callback(None)
                 return True
+        for action in BOARD_ML_SHORTCUTS:
+            saved = self.database.get_setting(f"keyboard.board.{action}", BOARD_SHORTCUT_DEFAULTS[action])
+            try:
+                saved = _normalize_shortcut(saved)
+            except ValueError:
+                saved = BOARD_SHORTCUT_DEFAULTS[action]
+            if shortcut == saved:
+                return _board_ml_action(self, action)
         return False
+
+    def _flip_board(self):
+        self.board.flip()
+        self._announce(
+            "Board orientation flipped." if self.board._flipped else "Board orientation reset."
+        )
 
     def _announce_cached_play_analysis(self, action):
         cached = self._local_position_eval
@@ -6020,6 +7367,7 @@ class PlayStockfishFrame(AccessibleFrame):
 
     def _mark_closing(self, event):
         self._closing = True
+        _close_board_ml_predictor(self)
         self._thinking_flash_timer.Stop()
         self._clock_timer.Stop()
         if self._local_position_analysis_cancel is not None:
@@ -6028,6 +7376,8 @@ class PlayStockfishFrame(AccessibleFrame):
             self._voice_release_event.set()
         if self._engine_cancel is not None:
             self._engine_cancel.set()
+        if self._maia_predictor is not None:
+            threading.Thread(target=self._maia_predictor.close, name="maia3-engine-shutdown", daemon=True).start()
         if self._analysis_cancel is not None:
             self._analysis_cancel.set()
         parent = self.GetParent()
@@ -6659,6 +8009,12 @@ class GameFiltersDialog(AccessibleDialog):
         self.result.SetSelection(result_values.index(result_value) if result_value in result_values else 0)
         self.result.SetName("Filter games by result")
         self._add_row(panel, root, "Game result", self.result)
+        rated_values = (None, True, False, "unknown")
+        self.rated = wx.Choice(panel, choices=["All rating statuses", "Rated", "Unrated", "Rating status unknown"])
+        rated_value = current.get("rated")
+        self.rated.SetSelection(rated_values.index(rated_value) if rated_value in rated_values else 0)
+        self.rated.SetName("Filter by explicit rated or unrated PGN status")
+        self._add_row(panel, root, "Rated status", self.rated)
         self.date_from = wx.TextCtrl(panel, value=current.get("date_from") or "")
         self.date_from.SetName("Filter games on or after date")
         self._add_row(panel, root, "Start date", self.date_from)
@@ -6738,6 +8094,7 @@ class GameFiltersDialog(AccessibleDialog):
 
         return {
             "result": result_values[self.result.GetSelection()],
+            "rated": (None, True, False, "unknown")[self.rated.GetSelection()],
             "date_from": self.date_from.GetValue().strip() or None,
             "date_to": self.date_to.GetValue().strip() or None,
             "min_rating": rating_value(self.min_rating),
@@ -6749,6 +8106,763 @@ class GameFiltersDialog(AccessibleDialog):
             "tournament_id": self._tournament_ids[self.tournament.GetSelection()],
             "sort_by": sort_values[self.sort.GetSelection()],
         }
+
+
+class ChessIntelligenceDialog(AccessibleDialog):
+    """Accessible hub for local move prediction, personalization, and study insights."""
+
+    def __init__(self, parent, database, *, game=None, fen=None, position_board=None, position_ply=None):
+        super().__init__(parent, title="On-device chess intelligence", size=(880, 690))
+        self.database = database
+        self.game = game
+        self.position_ply = position_ply
+        self.fen = fen or (position_board.fen() if position_board else chess.STARTING_FEN)
+        self.position_board = position_board.copy(stack=True) if position_board else chess.Board(self.fen)
+        self._prediction_busy = False
+        panel = wx.Panel(self)
+        root = wx.BoxSizer(wx.VERTICAL)
+        intro = wx.StaticText(panel, label=(
+            "Local move prediction, player-specific learning, personal review insights, and opponent preparation. "
+            "Predictions describe patterns in the selected model or imported sample; Stockfish remains the position evaluator."
+        ))
+        intro.SetName("Overview of local chess intelligence features and the difference between predictions and engine analysis")
+        root.Add(intro, 0, wx.ALL | wx.EXPAND, 12)
+        if game:
+            context = wx.StaticText(panel, label=(
+                f"Game: {game.get('white') or 'Unknown'} versus {game.get('black') or 'Unknown'}; "
+                f"prediction position: {self.position_board.fullmove_number}, "
+                f"{'White' if self.position_board.turn else 'Black'} to move."
+            ))
+        else:
+            context = wx.StaticText(panel, label="No saved-game position selected. Open Chess intelligence from a game board to predict moves at that position.")
+        context.SetName("Selected game and chess position for human move predictions")
+        root.Add(context, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 12)
+
+        self.profiles = database.list_opponent_profiles(1000)
+        self.profile_choice = wx.Choice(panel, choices=[
+            f"{item['name']} · {item['games']} imported games" for item in self.profiles
+        ])
+        self.profile_choice.SetName("Select an imported player for personal modeling, training recommendations, and opponent preparation")
+        if self.profiles:
+            selected_name = None
+            if game:
+                selected_name = game.get("white") if self.position_board.turn else game.get("black")
+            selected = next((i for i, item in enumerate(self.profiles)
+                             if selected_name and item["name"].casefold() == selected_name.casefold()), 0)
+            self.profile_choice.SetSelection(selected)
+        else:
+            self.profile_choice.Disable()
+        player_row = wx.BoxSizer(wx.HORIZONTAL)
+        player_row.Add(wx.StaticText(panel, label="Player from imported games"), 0,
+                       wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 8)
+        player_row.Add(self.profile_choice, 1)
+        root.Add(player_row, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 10)
+        self.model_status = wx.StaticText(panel, label="Import at least 50 usable games to create a personalized bot.")
+        self.model_status.SetName("Selected player's local model readiness, game count, and learned style summary")
+        root.Add(self.model_status, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
+
+        self.maia_path = wx.FilePickerCtrl(panel, message="Select Maia-3 UCI executable",
+                                           wildcard="Executable (*.exe)|*.exe|All files (*.*)|*.*",
+                                           path=_maia3_executable(database))
+        self.maia_path.SetName("Path to the optional Maia-3 UCI engine executable used for local human move prediction")
+        maia_row = wx.BoxSizer(wx.HORIZONTAL)
+        maia_row.Add(wx.StaticText(panel, label="Optional Maia-3 engine"), 0,
+                     wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 8)
+        maia_row.Add(self.maia_path, 1)
+        root.Add(maia_row, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
+        self.maia_model = wx.Choice(panel, choices=[
+            "5M · fastest CPU model", "23M · larger CPU model", "79M · largest model"
+        ])
+        self.maia_model.SetName("Choose Maia-3 neural model size; the five-million parameter model is recommended for CPU")
+        aliases = ("maia3-5m", "maia3-23m", "maia3-79m")
+        saved_model = database.get_setting("ml.maia3.model", "maia3-5m")
+        self.maia_model.SetSelection(aliases.index(saved_model) if saved_model in aliases else 0)
+        try:
+            saved_elo = int(database.get_setting("ml.maia3.elo", "1500"))
+        except ValueError:
+            saved_elo = 1500
+        self.maia_elo = wx.SpinCtrl(panel, min=400, max=3000, initial=max(400, min(3000, saved_elo)))
+        self.maia_elo.SetName("Player rating used by Maia-3 to condition its human move predictions")
+        maia_options = wx.BoxSizer(wx.HORIZONTAL)
+        maia_options.Add(self.maia_model, 1, wx.RIGHT, 8)
+        maia_options.Add(wx.StaticText(panel, label="Rating"), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 5)
+        maia_options.Add(self.maia_elo, 0)
+        root.Add(maia_options, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
+        note = wx.StaticText(panel, label=(
+            "Maia-3 is optional and runs on this computer through its UCI executable. Its first prediction may download "
+            "and cache the selected model. The 5M option is intended for CPU use. You must install Maia-3 separately; "
+            "Chess Assistant does not bundle its AGPL-licensed engine."
+        ))
+        note.SetName("Maia-3 setup, first-run download, CPU recommendation, and third-party license notice")
+        root.Add(note, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 8)
+
+        self.report = wx.TextCtrl(panel, value=(
+            "Choose a feature below. Results are shown here as readable text and can be reviewed with normal screen-reader commands."
+        ), style=wx.TE_MULTILINE | wx.TE_READONLY | wx.TE_WORDWRAP)
+        self.report.SetName("Read-only results for human move predictions, player style, training plan, opponent preparation, and mistake profile")
+        root.Add(self.report, 1, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
+        actions = wx.WrapSizer(wx.HORIZONTAL)
+        for title, accessible, handler in (
+            ("Save Maia-3 settings", "Save the selected Maia-3 executable, CPU model size, and player rating", self._save_maia_settings),
+            ("Predict with Maia-3", "Ask the optional Maia-3 human move model to rank legal moves for the selected position", self._predict_maia),
+            ("Predict from player model", "Rank legal moves using the selected player's locally learned style model", self._predict_player),
+            ("Create/update player model", "Train or update the selected player's local move-preference model", self._train_player),
+            ("Personal training plan", "Summarize this player's saved review errors and recommend training themes", self._show_training_plan),
+            ("Create targeted exercises", "Create chess exercises from the selected player's reviewed critical moves", self._create_targeted_exercises),
+            ("Prepare against player", "Show opening and game tendencies from this player's imported games", self._prepare_opponent),
+            ("Mistake pattern profile", "Summarize mistake, inaccuracy, blunder, and missed-win patterns in saved reviews", self._show_mistake_profile),
+            ("Progress trend", "Compare recent reviewed-game performance with the player's earlier baseline", self._show_player_progress),
+        ):
+            button = wx.Button(panel, label=title)
+            button.SetName(accessible)
+            button.Bind(wx.EVT_BUTTON, handler)
+            if title == "Predict with Maia-3":
+                self.maia_button = button
+            actions.Add(button, 0, wx.ALL, 4)
+        close = wx.Button(panel, wx.ID_CANCEL, "Close")
+        close.SetName("Close on-device chess intelligence")
+        actions.Add(close, 0, wx.ALL, 4)
+        root.Add(actions, 0, wx.EXPAND | wx.ALL, 6)
+        panel.SetSizer(root)
+        self.profile_choice.Bind(wx.EVT_CHOICE, self._update_model_status)
+        self._update_model_status(None)
+
+    def _show_report(self, text):
+        self.report.ChangeValue(str(text))
+        self.report.SetFocus()
+
+    def _selected_profile(self):
+        index = self.profile_choice.GetSelection()
+        return self.profiles[index] if 0 <= index < len(self.profiles) else None
+
+    def _selected_player_is_to_move(self, profile):
+        if not self.game or self.position_ply is None:
+            return True
+        name = self.game.get("white") if self.position_board.turn else self.game.get("black")
+        return bool(name and profile and name.casefold() == profile["name"].casefold())
+
+    def _update_model_status(self, _event):
+        profile = self._selected_profile()
+        if profile is None:
+            self.model_status.SetLabel("Import player games to enable personalized models and reports.")
+            return
+        model = self.database.get_player_style_model(profile["name"])
+        if model:
+            style = classify_player_style(model)
+            state = "Current local model"
+            self.model_status.SetLabel(f"{profile['name']} · {profile['games']} games · {state} · {style['title']}: {style['summary']}")
+        elif profile["model_stale"]:
+            self.model_status.SetLabel(f"{profile['name']} · {profile['games']} games · new imports detected; retrain to refresh the model.")
+        elif profile["games"] < MIN_GAMES_FOR_STYLE_MODEL:
+            self.model_status.SetLabel(
+                f"{profile['name']} · {profile['games']} games · needs {MIN_GAMES_FOR_STYLE_MODEL} usable games for a player bot."
+            )
+        else:
+            self.model_status.SetLabel(f"{profile['name']} · {profile['games']} games · no local model yet; create one when ready.")
+
+    def _predict_player(self, _event):
+        profile = self._selected_profile()
+        if not profile:
+            self._show_report("Select a player from your imported games first.")
+            return
+        if not self._selected_player_is_to_move(profile):
+            self._show_report("The selected player is not the player to move in this saved-game position. Select the player whose turn it is.")
+            return
+        model = self.database.get_player_style_model(profile["name"])
+        if model is None:
+            self._show_report("This player has no current model. Create or update it first. The model requires at least 50 usable games.")
+            return
+        predictions = rank_human_moves(model, self.fen)
+        lines = [f"Move preferences learned from {profile['name']}'s imported games at this position:"]
+        lines.extend(f"{item['rank']}. {item['san']} · {item['preference_percent']}% relative preference"
+                     for item in predictions)
+        lines.append("These percentages are normalized model scores over legal moves in this position, not calibrated odds of the player choosing them.")
+        self._show_report("\n".join(lines))
+
+    def _predict_maia(self, _event):
+        if self._prediction_busy:
+            return
+        path = self.maia_path.GetPath().strip()
+        if not path:
+            self._show_report("Select the Maia-3 UCI executable first. Install Maia-3 from its official repository; see the user manual's on-device models section.")
+            return
+        aliases = ("maia3-5m", "maia3-23m", "maia3-79m")
+        model = aliases[max(0, self.maia_model.GetSelection())]
+        elo = int(self.maia_elo.GetValue())
+        self._save_maia_settings(None)
+        self._prediction_busy = True
+        self.maia_button.Disable()
+        self._show_report("Starting Maia-3 on CPU. Its first use may download the model and take longer; later predictions use the local cache…")
+        fen = self.fen
+        board = self.position_board.copy(stack=True)
+
+        def work():
+            predictor = Maia3Predictor(path, model=model, elo=elo)
+            try:
+                predictions = predictor.predict(board, count=5)
+                result = (predictions, None)
+            except Exception as exc:
+                log.exception("Maia-3 human-move prediction failed")
+                result = (None, str(exc))
+            finally:
+                predictor.close()
+            wx.CallAfter(self._finish_maia_prediction, fen, result)
+
+        threading.Thread(target=work, name="maia3-local-prediction", daemon=True).start()
+
+    def _save_maia_settings(self, _event):
+        path = self.maia_path.GetPath().strip()
+        if not path:
+            self._show_report("Choose the Maia-3 UCI executable before saving these settings.")
+            return
+        aliases = ("maia3-5m", "maia3-23m", "maia3-79m")
+        self.database.set_setting("ml.maia3.executable", path)
+        self.database.set_setting("ml.maia3.model", aliases[max(0, self.maia_model.GetSelection())])
+        self.database.set_setting("ml.maia3.elo", str(int(self.maia_elo.GetValue())))
+        self._show_report(
+            f"Saved Maia-3 settings: {aliases[max(0, self.maia_model.GetSelection())]}, "
+            f"rating {self.maia_elo.GetValue()}, CPU inference. The first model request may download and cache weights."
+        )
+
+    def _finish_maia_prediction(self, fen, result):
+        if self.IsBeingDeleted():
+            return
+        self._prediction_busy = False
+        self.maia_button.Enable()
+        predictions, error = result
+        if fen != self.fen:
+            return
+        if error:
+            self._show_report(f"Maia-3 prediction failed: {error}")
+        elif not predictions:
+            self._show_report("Maia-3 returned no legal move predictions for this position.")
+        else:
+            self._show_report("Maia-3 human-like move ranking (not Stockfish evaluation):\n" +
+                                 "\n".join(f"{item['rank']}. {item['san']}" for item in predictions) +
+                                 "\n\nThe first run may download the selected model; subsequent use is local from its cache.")
+
+    def _train_player(self, _event):
+        profile = self._selected_profile()
+        if not profile:
+            return
+        dialog = OpponentStyleTrainingDialog(self, self.database, player_name=profile["name"])
+        dialog.ShowModal()
+        dialog.Destroy()
+        self.profiles = self.database.list_opponent_profiles(1000)
+        self.profile_choice.SetItems([f"{item['name']} · {item['games']} imported games" for item in self.profiles])
+        selected = next((i for i, item in enumerate(self.profiles)
+                         if item["name"].casefold() == profile["name"].casefold()), 0)
+        if self.profiles:
+            self.profile_choice.SetSelection(selected)
+        self._update_model_status(None)
+
+    def _show_training_plan(self, _event):
+        profile = self._selected_profile()
+        if not profile:
+            self._show_report("Select a player from your imported games first.")
+            return
+        summary = self.database.get_player_review_profile(profile["name"])
+        if not summary["positions_reviewed"]:
+            self._show_report(
+                f"No saved Stockfish reviews for {profile['name']} yet. Analyze their imported games, then return here. "
+                "Review-based recommendations are local and use saved engine classifications."
+            )
+            return
+        counts = summary["classifications"]
+        total_errors = sum(count for label, count in counts.items() if label in {
+            "Inaccuracy threshold", "Mistake threshold", "Blunder threshold",
+            "Missed winning opportunity", "Mate evaluation worsened"})
+        lines = [f"Personal review-based training plan for {profile['name']}.",
+                 f"Saved reviewed moves: {summary['positions_reviewed']}; critical/error moves: {total_errors}."]
+        if counts:
+            lines.append("Review classifications: " + "; ".join(f"{key}: {value}" for key, value in counts.items()) + ".")
+        if summary["average_loss_cp"]:
+            lines.append("Average centipawn loss by review label: " + "; ".join(
+                f"{key}: {value}" for key, value in summary["average_loss_cp"].items()) + ".")
+        if summary["reviewed_openings"]:
+            lines.append("Most reviewed openings: " + "; ".join(
+                f"{name} ({count} reviewed positions)" for name, count in summary["reviewed_openings"][:5]) + ".")
+        themes = []
+        if counts.get("Blunder threshold", 0) or counts.get("Missed winning opportunity", 0):
+            themes.append("tactics and calculation")
+        lines.append("Suggested focus: " + (", ".join(themes) if themes else "review the most frequent error labels") + ".")
+        lines.append("Open Training workspace and practice the targeted exercises generated from these reviewed positions.")
+        self._show_report("\n".join(lines))
+
+    def _create_targeted_exercises(self, _event):
+        profile = self._selected_profile()
+        if not profile:
+            self._show_report("Select a player from your imported games first.")
+            return
+        try:
+            created = self.database.generate_training_exercises_from_reviews(player=profile["name"], limit=100)
+        except (ValueError, sqlite3.Error) as exc:
+            self._show_report(f"Could not create player-specific exercises: {exc}")
+            return
+        self._show_report(
+            f"Created {created} new exercises from {profile['name']}'s saved critical-move reviews. "
+            "Open the Training workspace to practice them. Existing exercises were preserved."
+            if created else f"No new exercises created for {profile['name']}. Review some of that player's games first; existing positions are not duplicated."
+        )
+
+    def _prepare_opponent(self, _event):
+        profile = self._selected_profile()
+        if not profile:
+            self._show_report("Select a player from your imported games first.")
+            return
+        self._show_report(self.database.opponent_preparation_summary(profile["name"], limit=5000))
+
+    def _show_mistake_profile(self, _event):
+        profile = self._selected_profile()
+        if not profile:
+            self._show_report("Select a player from your imported games first.")
+            return
+        summary = self.database.get_player_review_profile(profile["name"])
+        counts = summary["classifications"]
+        total = summary["positions_reviewed"]
+        if not total:
+            self._show_report(f"No saved engine reviews for {profile['name']}. Analyze games to build a mistake profile.")
+            return
+        error_labels = ("Inaccuracy threshold", "Mistake threshold", "Blunder threshold",
+                        "Missed winning opportunity", "Mate evaluation worsened")
+        errors = sum(counts.get(label, 0) for label in error_labels)
+        rate = round(100 * errors / total, 1)
+        lines = [f"Historical mistake pattern for {profile['name']}.",
+                 f"{errors} critical/error moves in {total} reviewed positions ({rate}%). This describes saved reviews; it does not predict a specific future mistake."]
+        lines.extend(f"{label}: {counts[label]}" for label in error_labels if counts.get(label))
+        if summary["average_loss_cp"]:
+            lines.append("Mean loss by classification: " + "; ".join(
+                f"{label}: {value} centipawns" for label, value in summary["average_loss_cp"].items()) + ".")
+        model = self.database.get_player_style_model(profile["name"])
+        if (self.game and model is not None and self.position_ply is not None
+                and self._selected_player_is_to_move(profile)):
+            predictions = rank_human_moves(model, self.fen, limit=3)
+            saved = self.database.get_analysis_candidates(int(self.game["id"]), int(self.position_ply))
+            if saved:
+                depth = max(int(row["depth"]) for row in saved)
+                saved = [row for row in saved if int(row["depth"]) == depth]
+                mover = "White" if self.position_board.turn else "Black"
+                scores = {}
+                for row in saved:
+                    score = row["score_cp"]
+                    if score is None:
+                        continue
+                    perspective = str(row["perspective"] or "unknown").casefold()
+                    scores[row["san"]] = int(score) if perspective == mover.casefold() else -int(score)
+                if scores:
+                    best = max(scores.values())
+                    lines.append(f"Saved Stockfish comparison at depth {depth} for this position:")
+                    for prediction in predictions:
+                        score = scores.get(prediction["san"])
+                        if score is None:
+                            lines.append(f"Likely move {prediction['san']}: no saved Stockfish candidate score.")
+                            continue
+                        loss = max(0, best - score)
+                        label = ("blunder-range risk" if loss >= 300 else
+                                 "mistake-range risk" if loss >= 100 else
+                                 "inaccuracy-range risk" if loss >= 50 else "close to best saved line")
+                        lines.append(f"Likely move {prediction['san']}: about {loss} centipawns below the best saved line ({label}).")
+                    lines.append("This is a fixed-depth comparison of saved candidates, not a prediction that a mistake will happen.")
+                else:
+                    lines.append("Saved analysis has no centipawn candidate scores for this position.")
+            else:
+                lines.append("No Stockfish candidate analysis is saved for this selected position. Analyze it first for an engine risk comparison.")
+        lines.append("Generate targeted exercises to practice the reviewed critical positions.")
+        self._show_report("\n".join(lines))
+
+    def _show_player_progress(self, _event):
+        profile = self._selected_profile()
+        if not profile:
+            self._show_report("Select a player from your imported games first.")
+            return
+        self._show_report(self.database.player_progress_trend_report(profile["name"]))
+
+
+class OpponentStyleTrainingDialog(AccessibleDialog):
+    """Train and inspect a local, lightweight per-player move-preference model."""
+
+    def __init__(self, parent, database, player_name=None):
+        super().__init__(parent, title="Train local opponent style model", size=(680, 390))
+        self.database = database
+        self.profiles = database.list_opponent_profiles(1000)
+        self.cancel_event = None
+        self._training = False
+        panel = wx.Panel(self)
+        root = wx.BoxSizer(wx.VERTICAL)
+        root.Add(wx.StaticText(panel, label=(
+            "Training uses every imported main-line game for the selected player. It learns move preferences "
+            "locally with a small pure-Python ranking model; it does not use an LLM or send games online."
+        )), 0, wx.ALL | wx.EXPAND, 12)
+        labels = []
+        for item in self.profiles:
+            state = "model ready" if item["model_trained"] else "update model" if item["model_stale"] else "not trained"
+            labels.append(f"{item['name']} · {item['games']} games · {state}")
+        self.player = wx.Choice(panel, choices=labels)
+        self.player.SetName("Choose a saved player whose games will train the local style model")
+        if labels:
+            chosen = next((index for index, profile in enumerate(self.profiles)
+                           if player_name and profile["name"].casefold() == player_name.casefold()), 0)
+            self.player.SetSelection(chosen)
+        row = wx.BoxSizer(wx.HORIZONTAL)
+        row.Add(wx.StaticText(panel, label="Player"), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 8)
+        row.Add(self.player, 1)
+        root.Add(row, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 12)
+        self.status = wx.StaticText(panel, label="Choose a player and start training. New imports make its model due for an update.")
+        self.status.SetName("Opponent model training progress and result")
+        root.Add(self.status, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 10)
+        self.progress = wx.Gauge(panel, range=100)
+        self.progress.SetName("Percentage of saved games processed for the opponent model")
+        root.Add(self.progress, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 10)
+        controls = wx.BoxSizer(wx.HORIZONTAL)
+        self.start_button = wx.Button(panel, label="Train or update model")
+        self.start_button.SetName("Train a local move preference model from all imported games for this player")
+        self.start_button.Bind(wx.EVT_BUTTON, self._start_training)
+        controls.Add(self.start_button, 0, wx.RIGHT, 8)
+        self.cancel_button = wx.Button(panel, label="Cancel training")
+        self.cancel_button.SetName("Cancel local opponent model training")
+        self.cancel_button.Disable()
+        self.cancel_button.Bind(wx.EVT_BUTTON, self._cancel_training)
+        controls.Add(self.cancel_button, 0, wx.RIGHT, 8)
+        close = wx.Button(panel, wx.ID_CANCEL, "Close")
+        close.SetDefault()
+        controls.Add(close, 0)
+        root.Add(controls, 0, wx.ALIGN_RIGHT | wx.ALL, 10)
+        panel.SetSizer(root)
+        self.player.Bind(wx.EVT_CHOICE, self._update_eligibility)
+        self._update_eligibility(None)
+        if not labels:
+            self.start_button.Disable()
+            self.status.SetLabel("No imported player games found. Import PGN games before training a style model.")
+        self.Bind(wx.EVT_CLOSE, self._on_close)
+
+    def _update_eligibility(self, _event):
+        index = self.player.GetSelection()
+        if index < 0 or index >= len(self.profiles) or self._training:
+            self.start_button.Disable()
+            return
+        profile = self.profiles[index]
+        if profile["games"] < MIN_GAMES_FOR_STYLE_MODEL:
+            needed = MIN_GAMES_FOR_STYLE_MODEL - profile["games"]
+            self.start_button.Disable()
+            self.status.SetLabel(
+                f"{profile['name']}: {profile['games']} imported games; add {needed} more to reach the "
+                f"{MIN_GAMES_FOR_STYLE_MODEL}-game minimum."
+            )
+        else:
+            self.start_button.Enable(True)
+            if profile["model_stale"]:
+                self.status.SetLabel(f"{profile['name']} has new imported games. Retrain to refresh its playing style.")
+            elif profile["model_trained"]:
+                model = self.database.get_player_style_model(profile["name"])
+                style = classify_player_style(model or {})
+                self.status.SetLabel(f"{profile['name']} · current model · {style['title']}: {style['summary']}")
+            else:
+                self.status.SetLabel(f"Ready to create a local bot for {profile['name']} from {profile['games']} games.")
+
+    def _start_training(self, _event):
+        if self._training:
+            return
+        selected = self.player.GetSelection()
+        if selected < 0 or selected >= len(self.profiles):
+            return
+        profile = self.profiles[selected]
+        name, total_games = profile["name"], profile["games"]
+        self._training = True
+        self.cancel_event = threading.Event()
+        self.start_button.Disable()
+        self.player.Disable()
+        self.cancel_button.Enable()
+        self.progress.SetValue(0)
+        self.status.SetLabel(f"Training {name} from {total_games} saved game(s)…")
+        cancel = self.cancel_event
+
+        def work():
+            try:
+                source_signature = self.database.player_style_signature(name)
+                model = train_player_style(
+                    self.database.iter_player_style_games(name), cancel=cancel,
+                    progress=lambda games, positions: wx.CallAfter(
+                        self._update_training_progress, name, games, positions, total_games
+                    ),
+                )
+                if not model["positions"]:
+                    raise ValueError("No legal move positions for this player were found in the saved games.")
+                self.database.save_player_style_model(
+                    name, model, expected_signature=source_signature
+                )
+                payload = (model, None)
+            except StyleTrainingCancelled as exc:
+                payload = (None, str(exc))
+            except Exception as exc:
+                log.exception("Local opponent style training failed for %s", name)
+                payload = (None, str(exc))
+            wx.CallAfter(self._finish_training, name, payload)
+
+        threading.Thread(target=work, name="local-opponent-style-training", daemon=True).start()
+
+    def _update_training_progress(self, name, games, positions, total_games):
+        if self.IsBeingDeleted():
+            return
+        percentage = min(100, round(100 * games / max(1, total_games)))
+        self.progress.SetValue(percentage)
+        self.status.SetLabel(f"Training {name}: processed {games} of {total_games} games and {positions} move positions…")
+
+    def _finish_training(self, name, payload):
+        if self.IsBeingDeleted():
+            return
+        self._training = False
+        self.cancel_event = None
+        self.cancel_button.Disable()
+        self.start_button.Enable()
+        self.player.Enable()
+        model, error = payload
+        if error:
+            self._update_eligibility(None)
+            self.status.SetLabel(f"Training failed: {error}")
+            return
+        self.progress.SetValue(100)
+        style = classify_player_style(model)
+        self.status.SetLabel(
+            f"Model ready for {name}: trained on {model['games']} games and {model['positions']} positions. "
+            f"Style profile — {style['title']}: {style['summary']} New imports mark this bot for retraining."
+        )
+        self.profiles = self.database.list_opponent_profiles(1000)
+        index = next((i for i, profile in enumerate(self.profiles)
+                      if profile["name"].casefold() == name.casefold()), -1)
+        if index >= 0:
+            self.player.SetSelection(index)
+        self._update_eligibility(None)
+
+    def _cancel_training(self, _event):
+        if self.cancel_event is not None:
+            self.cancel_event.set()
+            self.cancel_button.Disable()
+            self.status.SetLabel("Cancellation requested; stopping after the current chess position…")
+
+    def _on_close(self, event):
+        if self._training:
+            if self.cancel_event is not None:
+                self.cancel_event.set()
+            self.status.SetLabel("Cancellation requested. Please wait for training to stop before closing.")
+            event.Veto()
+            return
+        event.Skip()
+
+
+class PositionSearchDialog(AccessibleDialog):
+    """Indexed exact-position search with aggregate game statistics."""
+
+    PAGE_SIZE = 100
+
+    def __init__(self, parent, database, *, initial_fen=chess.STARTING_FEN):
+        super().__init__(parent, title="Search game library by position", size=(1160, 760),
+                         style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER | wx.MAXIMIZE_BOX)
+        self.database = database
+        self._offset = 0
+        self._working = False
+        panel = wx.Panel(self)
+        root = wx.BoxSizer(wx.VERTICAL)
+        intro = wx.StaticText(panel, label=(
+            "Search positions in saved games. The search matches piece placement, side to move, "
+            "castling rights, and legal en-passant availability; move counters are ignored."
+        ))
+        root.Add(intro, 0, wx.ALL | wx.EXPAND, 10)
+        self.fen = wx.TextCtrl(panel, value=initial_fen)
+        self.fen.SetName("Standard chess FEN position to search in the library")
+        self.fen.Bind(wx.EVT_TEXT, self._reset_page)
+        row = wx.BoxSizer(wx.HORIZONTAL)
+        row.Add(wx.StaticText(panel, label="Position FEN"), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 8)
+        row.Add(self.fen, 1)
+        root.Add(row, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
+        filters = wx.BoxSizer(wx.HORIZONTAL)
+        self.min_rating = wx.TextCtrl(panel, size=(90, -1))
+        self.min_rating.SetName("Minimum player rating for position search")
+        filters.Add(wx.StaticText(panel, label="Minimum rating"), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 5)
+        filters.Add(self.min_rating, 0, wx.RIGHT, 14)
+        self.max_rating = wx.TextCtrl(panel, size=(90, -1))
+        self.max_rating.SetName("Maximum player rating for position search")
+        filters.Add(wx.StaticText(panel, label="Maximum rating"), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 5)
+        filters.Add(self.max_rating, 0, wx.RIGHT, 14)
+        self.rated = wx.Choice(panel, choices=["Any rated status", "Rated", "Unrated", "Status unknown"])
+        self.rated.SetName("Filter position games by rated status")
+        self.rated.Bind(wx.EVT_CHOICE, self._reset_page)
+        filters.Add(wx.StaticText(panel, label="Rated status"), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 5)
+        filters.Add(self.rated, 0, wx.RIGHT, 12)
+        self.result = wx.Choice(panel, choices=["Any result", "White win", "Draw", "Black win", "Unfinished"])
+        self.result.SetName("Filter position games by result")
+        self.result.Bind(wx.EVT_CHOICE, self._reset_page)
+        filters.Add(wx.StaticText(panel, label="Result"), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 5)
+        filters.Add(self.result, 0, wx.RIGHT, 8)
+        self.search_button = wx.Button(panel, label="Search position")
+        self.search_button.SetName("Search the game library for this exact position")
+        self.search_button.Bind(wx.EVT_BUTTON, self._start_search)
+        filters.Add(self.search_button, 0)
+        root.Add(filters, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
+        self.min_rating.Bind(wx.EVT_TEXT, self._reset_page)
+        self.max_rating.Bind(wx.EVT_TEXT, self._reset_page)
+        type_row = wx.BoxSizer(wx.HORIZONTAL)
+        type_row.Add(wx.StaticText(panel, label="Player contains"), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 8)
+        self.player = wx.TextCtrl(panel, size=(200, -1))
+        self.player.SetName("Filter position results by either player's name")
+        self.player.Bind(wx.EVT_TEXT, self._reset_page)
+        type_row.Add(self.player, 0, wx.RIGHT, 16)
+        type_row.Add(wx.StaticText(panel, label="Time control contains"), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 8)
+        self.time_control = wx.TextCtrl(panel, size=(220, -1))
+        self.time_control.SetName("Filter position results by time control or game speed")
+        self.time_control.Bind(wx.EVT_TEXT, self._reset_page)
+        type_row.Add(self.time_control, 0, wx.RIGHT, 12)
+        type_row.Add(wx.StaticText(panel, label="Leave blank for any game type"), 0, wx.ALIGN_CENTER_VERTICAL)
+        root.Add(type_row, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
+        self.stats = wx.TextCtrl(panel, value="Enter a FEN and search.",
+                                 style=wx.TE_MULTILINE | wx.TE_READONLY | wx.TE_WORDWRAP)
+        self.stats.SetName("Position search statistics including frequency, outcomes, and rating averages")
+        self.stats.SetMinSize((-1, 105))
+        root.Add(self.stats, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
+        self.results = wx.ListCtrl(panel, style=wx.LC_REPORT | wx.LC_SINGLE_SEL)
+        self.results.SetName("Games that reached the searched chess position")
+        for col, (label, width) in enumerate((("Date", 100), ("White", 180), ("Black", 180),
+                                               ("Result", 90), ("Ratings", 140), ("Opening", 230),
+                                               ("Ply", 60), ("Rated", 80))):
+            self.results.InsertColumn(col, label, width=width)
+        self.results.Bind(wx.EVT_LIST_ITEM_ACTIVATED, self._open_selected_game)
+        root.Add(self.results, 1, wx.EXPAND | wx.ALL, 8)
+        paging = wx.BoxSizer(wx.HORIZONTAL)
+        self.previous = wx.Button(panel, label="Previous 100")
+        self.previous.SetName("Show the previous page of position matches")
+        self.previous.Bind(wx.EVT_BUTTON, self._previous_page)
+        paging.Add(self.previous, 0, wx.RIGHT, 8)
+        self.page = wx.StaticText(panel, label="No results")
+        paging.Add(self.page, 1, wx.ALIGN_CENTER_VERTICAL)
+        self.next = wx.Button(panel, label="Next 100")
+        self.next.SetName("Show the next page of position matches")
+        self.next.Bind(wx.EVT_BUTTON, self._next_page)
+        paging.Add(self.next, 0)
+        root.Add(paging, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 10)
+        panel.SetSizer(root)
+        self.previous.Disable()
+        self.next.Disable()
+        self.Bind(wx.EVT_CLOSE, self._on_close)
+        self.fen.SetFocus()
+
+    def _reset_page(self, _event=None):
+        self._offset = 0
+
+    def _filters(self):
+        def rating(control, label):
+            text = control.GetValue().strip()
+            if not text:
+                return None
+            try:
+                value = int(text)
+            except ValueError as exc:
+                raise ValueError(f"{label} rating must be a whole number.") from exc
+            if not 0 <= value <= 4000:
+                raise ValueError(f"{label} rating must be between 0 and 4000.")
+            return value
+        rated = (None, True, False, "unknown")[self.rated.GetSelection()]
+        result = (None, "1-0", "1/2-1/2", "0-1", "*")[self.result.GetSelection()]
+        return {"min_rating": rating(self.min_rating, "Minimum"),
+                "max_rating": rating(self.max_rating, "Maximum"),
+                "rated": rated, "result": result,
+                "time_control": self.time_control.GetValue().strip() or None,
+                "player": self.player.GetValue().strip() or None}
+
+    def _start_search(self, _event=None):
+        if self._working:
+            return
+        try:
+            fen = self.fen.GetValue().strip()
+            filters = self._filters()
+            chess.Board(fen)
+        except (ValueError, TypeError) as exc:
+            wx.MessageBox(str(exc), "Invalid position search", wx.OK | wx.ICON_ERROR, self)
+            return
+        self._working = True
+        self.search_button.Disable()
+        self.stats.ChangeValue("Searching indexed positions…")
+        offset = self._offset
+
+        def work():
+            try:
+                result = self.database.search_position(fen, limit=self.PAGE_SIZE, offset=offset, **filters)
+                payload = (result, None)
+            except Exception as exc:
+                payload = (None, str(exc))
+            wx.CallAfter(self._finish_search, payload)
+
+        threading.Thread(target=work, name="chess-position-search", daemon=True).start()
+
+    def _finish_search(self, payload):
+        if self.IsBeingDeleted():
+            return
+        self._working = False
+        self.search_button.Enable()
+        result, error = payload
+        if error:
+            self.stats.ChangeValue(f"Position search failed: {error}")
+            self.results.DeleteAllItems()
+            return
+        stats = result["stats"]
+        time_text = ", ".join(f"{item['label']} ({item['games']})" for item in result["time_controls"]) or "none recorded"
+        opening_text = ", ".join(f"{item['label']} ({item['games']})" for item in result["openings"]) or "none recorded"
+        white_range = (f"{stats['minimum_white_rating']}–{stats['maximum_white_rating']}"
+                       if stats["minimum_white_rating"] is not None else "unknown")
+        black_range = (f"{stats['minimum_black_rating']}–{stats['maximum_black_rating']}"
+                       if stats["minimum_black_rating"] is not None else "unknown")
+        self.stats.ChangeValue(
+            f"Position: {result['position_key']}\n"
+            f"Reached {stats['occurrences']} times across {stats['games']} games. "
+            f"Results: White wins {stats['white_wins']}, draws {stats['draws']}, "
+            f"Black wins {stats['black_wins']}, unfinished {stats['unfinished']}. "
+            f"Average ratings: White {stats['average_white_rating'] or 'unknown'}, "
+            f"Black {stats['average_black_rating'] or 'unknown'}; rating ranges White {white_range}, Black {black_range}. "
+            f"Rated: {stats['rated_games']}; unrated: {stats['unrated_games']}; "
+            f"status unknown: {stats['status_unknown_games']}.\n"
+            f"Most common time controls: {time_text}. Most common openings: {opening_text}."
+        )
+        self.results.DeleteAllItems()
+        for item in result["occurrences"]:
+            row = self.results.InsertItem(self.results.GetItemCount(), item.get("date") or "Unknown")
+            self.results.SetItem(row, 1, item.get("white") or "Unknown")
+            self.results.SetItem(row, 2, item.get("black") or "Unknown")
+            self.results.SetItem(row, 3, item.get("result") or "*")
+            white_elo, black_elo = item.get("white_elo"), item.get("black_elo")
+            self.results.SetItem(row, 4, f"{white_elo or '?'} – {black_elo or '?'}")
+            self.results.SetItem(row, 5, item.get("opening") or item.get("eco") or "Unknown")
+            self.results.SetItem(row, 6, str(item["ply"]))
+            self.results.SetItem(row, 7, "Rated" if item.get("rated") == 1 else
+                                 "Unrated" if item.get("rated") == 0 else "Unknown")
+            self.results.SetItemData(row, int(item["game_id"]))
+        first = result["offset"]
+        last = first + len(result["occurrences"])
+        self.page.SetLabel(
+            f"Matches {first + 1}–{last} of {stats['occurrences']} occurrences"
+            if stats["occurrences"] else "No matching positions"
+        )
+        self.previous.Enable(first > 0)
+        self.next.Enable(last < stats["occurrences"])
+
+    def _next_page(self, _event):
+        self._offset += self.PAGE_SIZE
+        self._start_search()
+
+    def _previous_page(self, _event):
+        self._offset = max(0, self._offset - self.PAGE_SIZE)
+        self._start_search()
+
+    def _open_selected_game(self, event):
+        game_id = self.results.GetItemData(event.GetIndex())
+        game = self.database.get_game(game_id)
+        if game:
+            viewer = GameViewerDialog(self, game, self.database.get_game_moves(game_id), self.database)
+            viewer.ShowModal()
+            viewer.Destroy()
+
+    def _on_close(self, event):
+        parent = self.GetParent()
+        if getattr(parent, "_position_search_dialog", None) is self:
+            parent._position_search_dialog = None
+        event.Skip()
 
 
 class NewRecordingDialog(AccessibleDialog):
@@ -6971,17 +9085,17 @@ class ManualRecordingDialog(AccessibleDialog):
             if piece is None or piece.color != board.turn:
                 self._announce(description + " Choose a piece of the side to move first.")
                 return
-            self.board._selected_recording_square = square
+            self.board.set_selected_square(square)
             self._announce(description + " Choose a legal destination square.")
             return
         source = self.board._selected_recording_square
         choices = [move for move in board.legal_moves if move.from_square == source and move.to_square == square]
         if not choices:
             if piece is not None and piece.color == board.turn:
-                self.board._selected_recording_square = square
+                self.board.set_selected_square(square)
                 self._announce(description + " Selected as the new source square.")
             else:
-                self.board._selected_recording_square = None
+                self.board.set_selected_square(None)
                 self._announce(description + " That is not a legal destination. Selection cleared.")
             return
         move = next((candidate for candidate in choices if candidate.promotion == chess.QUEEN), choices[0])
@@ -6991,7 +9105,7 @@ class ManualRecordingDialog(AccessibleDialog):
             self._announce(f"Move not recorded: {exc}")
             return
         san = board.san(move)
-        self.board._selected_recording_square = None
+        self.board.set_selected_square(None)
         self._view_ply = len(self._session["moves"]) + 1
         self._refresh_position()
         self._announce(f"Recorded {san}.")
@@ -7194,10 +9308,21 @@ class BoardShortcutsDialog(AccessibleDialog):
         "undo": "Undo local Stockfish turn", "new_game": "Start local Stockfish game",
         "save_game": "Save local Stockfish game", "last_move": "Speak last move",
         "review_commentary": "Toggle AI commentary while reviewing",
+        "intelligence": "Open Chess intelligence settings and reports",
+        "maia_predict": "Predict moves with Maia-3 at this position",
+        "maia_auto": "Toggle automatic Maia-3 predictions after position changes",
+        "player_predict": "Predict this player's likely moves",
+        "player_train": "Train or update the player-style model",
+        "auto_learn": "Toggle automatic updates for trained player models",
+        "player_progress": "Read the recent reviewed-game progress trend",
+        "training_plan": "Read the player's review-based training plan",
+        "targeted_exercises": "Create exercises from the player's reviewed games",
+        "opponent_prep": "Read opponent preparation summary",
+        "mistake_profile": "Read the player's saved mistake profile",
     }
 
     def __init__(self, parent, database):
-        super().__init__(parent, title="Board keyboard shortcuts", size=(680, 760))
+        super().__init__(parent, title="Board keyboard shortcuts", size=(760, 1000))
         self.database = database
         panel = wx.Panel(self)
         root = wx.BoxSizer(wx.VERTICAL)
@@ -7741,6 +9866,7 @@ class DashboardDialog(AccessibleDialog):
         super().__init__(parent, title=title, size=(920, 900 if self._watch_live else 700))
         self._live_frame = live_frame
         self._last_live_fen = None
+        self._live_orientation_color = None
         panel = wx.Panel(self)
         root = wx.BoxSizer(wx.VERTICAL)
         overview = wx.StaticText(panel, label="Your chess workspace")
@@ -7750,6 +9876,9 @@ class DashboardDialog(AccessibleDialog):
         overview_font.SetWeight(wx.FONTWEIGHT_BOLD)
         overview.SetFont(overview_font)
         root.Add(overview, 0, wx.LEFT | wx.RIGHT | wx.TOP, 12)
+        snapshot_heading = wx.StaticText(panel, label="WORKSPACE AT A GLANCE")
+        snapshot_heading.SetName("Workspace metrics section heading")
+        root.Add(snapshot_heading, 0, wx.LEFT | wx.RIGHT | wx.TOP, 14)
         metric_values = metrics or {}
         grid = wx.FlexGridSizer(rows=2, cols=4, vgap=8, hgap=8)
         grid.AddGrowableCol(0, 1); grid.AddGrowableCol(1, 1); grid.AddGrowableCol(2, 1); grid.AddGrowableCol(3, 1)
@@ -7769,6 +9898,9 @@ class DashboardDialog(AccessibleDialog):
             grid.Add(card, 1, wx.EXPAND)
         root.Add(grid, 0, wx.EXPAND | wx.ALL, 10)
         actions = wx.BoxSizer(wx.HORIZONTAL)
+        actions_heading = wx.StaticText(panel, label="PICK UP WHERE YOU LEFT OFF")
+        actions_heading.SetName("Workspace quick actions section heading")
+        root.Add(actions_heading, 0, wx.LEFT | wx.RIGHT | wx.TOP, 12)
         for label, name, handler in (
             ("Teach me", "Learn chess with guided lessons and accessible practice", "_show_teach_me"),
             ("Import games", "Import PGN games", "_import_pgn"),
@@ -7782,12 +9914,21 @@ class DashboardDialog(AccessibleDialog):
             actions.Add(button, 0, wx.RIGHT, 8)
         root.Add(actions, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 10)
         if self._watch_live:
+            live_heading = wx.StaticText(panel, label="LIVE BOARD AND ANALYSIS")
+            live_heading.SetName("Live game section heading")
+            root.Add(live_heading, 0, wx.LEFT | wx.RIGHT | wx.TOP, 8)
             board = ChessBoardPanel(
                 panel, announce=getattr(parent, "announce_to_screen_reader", None),
                 shortcut_pressed=self._dispatch_live_shortcut,
             )
             board.SetName("Current monitored live chessboard; use arrow keys to explore squares")
             board.set_position(fen or chess.STARTING_FEN)
+            snapshot = getattr(live_frame, "_live_game_snapshot", None) or {}
+            if snapshot.get("is_account_player") is True:
+                player_color = snapshot.get("player_color")
+                if player_color is not None:
+                    board.set_orientation(player_color is False)
+                    self._live_orientation_color = player_color
             root.Add(board, 0, wx.ALIGN_CENTER | wx.ALL, 8)
             self._board = board
             if live_frame is not None:
@@ -7801,6 +9942,10 @@ class DashboardDialog(AccessibleDialog):
             self._live_status.SetName("Live game dashboard status, clocks, and engine analysis")
             root.Add(self._live_status, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
             self._last_live_fen = fen
+        else:
+            status_heading = wx.StaticText(panel, label="STATUS AND CONNECTIONS")
+            status_heading.SetName("Workspace status section heading")
+            root.Add(status_heading, 0, wx.LEFT | wx.RIGHT | wx.TOP, 8)
         self.report = wx.TextCtrl(panel, value=report,
                                   style=wx.TE_MULTILINE | wx.TE_READONLY | wx.TE_WORDWRAP)
         self.report.SetName("Chess assistant dashboard status report")
@@ -7820,6 +9965,13 @@ class DashboardDialog(AccessibleDialog):
             self._refresh_live_position(None)
         else:
             self.report.SetFocus()
+        self.Bind(wx.EVT_CLOSE, self._on_dashboard_close)
+
+    def _on_dashboard_close(self, event):
+        _close_board_ml_predictor(self)
+        if getattr(self, "_timer", None) is not None:
+            self._timer.Stop()
+        event.Skip()
 
     def _open_workspace_tool(self, method_name):
         frame = self._live_frame
@@ -7835,6 +9987,11 @@ class DashboardDialog(AccessibleDialog):
         if not snapshot or not snapshot.get("fen"):
             self._live_status.SetLabel("Waiting for a verified live chess position.")
             return
+        if snapshot.get("is_account_player") is True:
+            player_color = snapshot.get("player_color")
+            if (player_color is not None and player_color != self._live_orientation_color):
+                self._board.set_orientation(player_color is False)
+                self._live_orientation_color = player_color
         fen = snapshot["fen"]
         if fen != self._last_live_fen:
             move_uci = snapshot.get("last_move_uci")
@@ -7844,6 +10001,7 @@ class DashboardDialog(AccessibleDialog):
                 last_move = None
             self._board.set_position(fen, last_move)
             self._last_live_fen = fen
+            _maybe_auto_board_maia(self)
         board = chess.Board(fen)
         clocks = []
         for color, key in (("White", "white_clock_ms"), ("Black", "black_clock_ms")):
@@ -7920,7 +10078,32 @@ class DashboardDialog(AccessibleDialog):
         if shortcut == saved_flip:
             held.add(key_code)
             self._board.flip()
+            self._live_frame.announce_to_screen_reader(
+                "Board orientation flipped." if self._board._flipped else "Board orientation reset."
+            )
             return True
+        saved_commentary = database.get_setting(
+            "keyboard.board.review_commentary", BOARD_SHORTCUT_DEFAULTS["review_commentary"]
+        )
+        try:
+            saved_commentary = _normalize_shortcut(saved_commentary)
+        except ValueError:
+            saved_commentary = BOARD_SHORTCUT_DEFAULTS["review_commentary"]
+        if shortcut == saved_commentary:
+            held.add(key_code)
+            frame = self._live_frame
+            frame._live_commentary_item.Check(not frame._live_commentary_item.IsChecked())
+            frame._toggle_live_commentary(None)
+            return True
+        for action in BOARD_ML_SHORTCUTS:
+            saved = database.get_setting(f"keyboard.board.{action}", BOARD_SHORTCUT_DEFAULTS[action])
+            try:
+                saved = _normalize_shortcut(saved)
+            except ValueError:
+                saved = BOARD_SHORTCUT_DEFAULTS[action]
+            if shortcut == saved:
+                held.add(key_code)
+                return _board_ml_action(self, action)
         return False
 
     def _on_destroy(self, event):
@@ -8122,26 +10305,61 @@ class ChessLessonsDialog(AccessibleDialog):
     """Sequential chess course with narrated lessons and persistent board practice."""
 
     def __init__(self, parent, database):
-        super().__init__(parent, title="Teach me chess", size=(1040, 760))
+        super().__init__(parent, title="Teach Me | Chess learning studio", size=(1120, 760))
         self.database = database
         self.progress = database.get_chess_lesson_progress([lesson["id"] for lesson in LESSONS])
         panel = wx.Panel(self)
         root = wx.BoxSizer(wx.VERTICAL)
-        root.Add(wx.StaticText(panel, label=(
-            "Learn in order: read each lesson, then complete its board challenge. Correct moves are counted and saved. "
-            "Finish a lesson to unlock the next one. Use the arrow keys and Enter on the board."
-        )), 0, wx.ALL | wx.EXPAND, 10)
+        hero = wx.Panel(panel)
+        hero_sizer = wx.BoxSizer(wx.VERTICAL)
+        eyebrow = wx.StaticText(hero, label="CHESS ASSISTANT  /  LEARNING STUDIO")
+        eyebrow.SetName("Teach Me learning studio section")
+        eyebrow.SetForegroundColour(wx.Colour(38, 111, 87))
+        hero_sizer.Add(eyebrow, 0, wx.BOTTOM, 4)
+        heading = wx.StaticText(hero, label="Learn chess, one idea at a time")
+        heading.SetName("Teach Me course heading")
+        heading_font = heading.GetFont()
+        heading_font.SetPointSize(max(heading_font.GetPointSize() + 5, 18))
+        heading_font.SetWeight(wx.FONTWEIGHT_BOLD)
+        heading.SetFont(heading_font)
+        hero_sizer.Add(heading, 0, wx.BOTTOM, 5)
+        intro = wx.StaticText(hero, label=(
+            "Start with the selected first lesson under Start here. Read the short task, try it on the board, "
+            "and your saved progress will unlock the next lesson."
+        ))
+        intro.SetName("Teach Me course directions")
+        intro.Wrap(1040)
+        hero_sizer.Add(intro, 0, wx.EXPAND)
+        hero.SetSizer(hero_sizer)
+        root.Add(hero, 0, wx.EXPAND | wx.ALL, 18)
+
+        progress_row = wx.BoxSizer(wx.HORIZONTAL)
+        self.course_progress_label = wx.StaticText(panel, label="0 lessons completed")
+        self.course_progress_label.SetName("Overall chess course completion")
+        progress_row.Add(self.course_progress_label, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 12)
+        self.course_progress = wx.Gauge(panel, range=len(LESSONS), style=wx.GA_HORIZONTAL)
+        self.course_progress.SetName("Overall chess course progress bar")
+        progress_row.Add(self.course_progress, 1, wx.ALIGN_CENTER_VERTICAL)
+        root.Add(progress_row, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 16)
+
         body = wx.BoxSizer(wx.HORIZONTAL)
-        self.tree = wx.TreeCtrl(panel, style=wx.TR_HAS_BUTTONS | wx.TR_SINGLE | wx.TR_DEFAULT_STYLE)
+        path_panel = wx.Panel(panel)
+        path_sizer = wx.BoxSizer(wx.VERTICAL)
+        path_heading = wx.StaticText(path_panel, label="YOUR LEARNING PATH")
+        path_heading.SetName("Course navigation heading")
+        path_sizer.Add(path_heading, 0, wx.LEFT | wx.RIGHT | wx.TOP | wx.BOTTOM, 10)
+        self.tree = wx.TreeCtrl(path_panel, style=wx.TR_HAS_BUTTONS | wx.TR_SINGLE | wx.TR_DEFAULT_STYLE)
         self.tree.SetName("Chess course lessons and completion status")
-        self.tree.SetMinSize((320, 520))
+        self.tree.SetMinSize((320, 480))
         self._lesson_items = {}
         self._lessons_by_id = {lesson["id"]: lesson for lesson in LESSONS}
         course_root = self.tree.AddRoot("Chess course")
         roots = {}
         for index, lesson in enumerate(LESSONS):
             if lesson["unit"] not in roots:
-                roots[lesson["unit"]] = self.tree.AppendItem(course_root, lesson["unit"])
+                unit_label = ("Start here — begin with lesson 1" if lesson["unit"] == "Start here"
+                              else lesson["unit"])
+                roots[lesson["unit"]] = self.tree.AppendItem(course_root, unit_label)
             status = self.progress[lesson["id"]]
             previous_id = previous_lesson_id(lesson["id"])
             previous_done = previous_id is None or bool(self.progress[previous_id]["completed"])
@@ -8149,30 +10367,50 @@ class ChessLessonsDialog(AccessibleDialog):
             item = self.tree.AppendItem(roots[lesson["unit"]], prefix + lesson["title"])
             self.tree.SetItemData(item, wx.TreeItemData(lesson["id"]))
             self._lesson_items[lesson["id"]] = item
+        path_sizer.Add(self.tree, 1, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
+        path_panel.SetSizer(path_sizer)
+        path_panel.SetMinSize((350, -1))
+        body.Add(path_panel, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 10)
         self.tree.ExpandAll()
         self.tree.Bind(wx.EVT_TREE_SEL_CHANGED, self._select_lesson)
         self.tree.Bind(wx.EVT_TREE_ITEM_ACTIVATED, self._activate_tree_item)
         self.tree.Bind(wx.EVT_KEY_DOWN, self._tree_key_down)
         self.Bind(wx.EVT_CHAR_HOOK, self._dialog_char_hook)
-        body.Add(self.tree, 0, wx.ALL | wx.EXPAND, 8)
+        lesson_panel = wx.Panel(panel)
         right = wx.BoxSizer(wx.VERTICAL)
-        self.progress_label = wx.StaticText(panel, label="")
+        self.lesson_title = wx.StaticText(lesson_panel, label="Select a lesson")
+        self.lesson_title.SetName("Selected lesson title")
+        lesson_title_font = self.lesson_title.GetFont()
+        lesson_title_font.SetPointSize(max(lesson_title_font.GetPointSize() + 3, 15))
+        lesson_title_font.SetWeight(wx.FONTWEIGHT_BOLD)
+        self.lesson_title.SetFont(lesson_title_font)
+        right.Add(self.lesson_title, 0, wx.LEFT | wx.RIGHT | wx.TOP | wx.BOTTOM, 10)
+        self.lesson_summary = wx.StaticText(lesson_panel, label="Your current lesson and next step will appear here.")
+        self.lesson_summary.SetName("Selected lesson summary and next step")
+        self.lesson_summary.Wrap(700)
+        right.Add(self.lesson_summary, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 10)
+        self.progress_label = wx.StaticText(lesson_panel, label="")
         self.progress_label.SetName("Chess course completion and answer count")
-        right.Add(self.progress_label, 0, wx.ALL | wx.EXPAND, 8)
-        self.article = wx.TextCtrl(panel, style=wx.TE_MULTILINE | wx.TE_READONLY | wx.TE_WORDWRAP)
+        right.Add(self.progress_label, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 10)
+        self.article = wx.TextCtrl(lesson_panel, style=wx.TE_MULTILINE | wx.TE_READONLY | wx.TE_WORDWRAP)
         self.article.SetName("Selected chess lesson explanation")
-        right.Add(self.article, 1, wx.ALL | wx.EXPAND, 8)
+        right.Add(self.article, 1, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 10)
         actions = wx.BoxSizer(wx.HORIZONTAL)
-        self.practice_button = wx.Button(panel, label="Practice lesson")
+        self.practice_button = wx.Button(lesson_panel, label="Practice this lesson")
         self.practice_button.SetName("Start the selected lesson's accessible chessboard challenge")
         self.practice_button.Bind(wx.EVT_BUTTON, self._start_selected)
+        self.practice_button.SetDefault()
         actions.Add(self.practice_button, 0, wx.RIGHT, 8)
-        close = wx.Button(panel, wx.ID_OK, "Close")
+        self.keyboard_hint = wx.StaticText(lesson_panel, label="Practice keys: Shift+T task  ·  H hint")
+        self.keyboard_hint.SetName("Teach Me practice keyboard shortcut reminder")
+        actions.Add(self.keyboard_hint, 1, wx.ALIGN_CENTER_VERTICAL | wx.LEFT, 4)
+        close = wx.Button(lesson_panel, wx.ID_OK, "Close")
         close.Bind(wx.EVT_BUTTON, lambda _event: self.EndModal(wx.ID_OK))
         actions.Add(close, 0)
-        right.Add(actions, 0, wx.ALIGN_RIGHT | wx.ALL, 8)
-        body.Add(right, 1, wx.EXPAND)
-        root.Add(body, 1, wx.EXPAND | wx.LEFT | wx.RIGHT, 4)
+        right.Add(actions, 0, wx.EXPAND | wx.ALL, 10)
+        lesson_panel.SetSizer(right)
+        body.Add(lesson_panel, 1, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 10)
+        root.Add(body, 1, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 6)
         panel.SetSizer(root)
         first = next((lesson for lesson in LESSONS
                       if not self.progress[lesson["id"]]["completed"]
@@ -8182,6 +10420,11 @@ class ChessLessonsDialog(AccessibleDialog):
         self.tree.SelectItem(self._lesson_items[first["id"]])
         self._select_lesson(None)
         self.tree.SetFocus()
+
+    def _update_course_progress(self):
+        completed = sum(bool(item["completed"]) for item in self.progress.values())
+        self.course_progress.SetValue(completed)
+        self.course_progress_label.SetLabel(f"{completed} of {len(LESSONS)} lessons completed")
 
     def _selected_lesson(self):
         return self._lesson_for_item(self.tree.GetSelection())
@@ -8216,9 +10459,12 @@ class ChessLessonsDialog(AccessibleDialog):
         event.Skip()
 
     def _select_lesson(self, _event):
+        self._update_course_progress()
         lesson = self._selected_lesson()
         if not lesson:
             self.practice_button.Disable()
+            self.lesson_title.SetLabel("Choose your next lesson")
+            self.lesson_summary.SetLabel("Select an available topic from Your learning path.")
             self.article.ChangeValue("Choose a lesson from the tree.")
             return
         index = LESSONS.index(lesson)
@@ -8226,6 +10472,9 @@ class ChessLessonsDialog(AccessibleDialog):
         previous_id = previous_lesson_id(lesson["id"])
         unlocked = previous_id is None or bool(self.progress[previous_id]["completed"])
         self.practice_button.Enable(unlocked)
+        self.lesson_title.SetLabel(lesson["title"] if unlocked else f"Locked: {lesson['title']}")
+        self.lesson_summary.SetLabel(lesson["summary"])
+        self.lesson_summary.Wrap(max(420, self.GetClientSize().width - 440))
         if not unlocked:
             self.article.ChangeValue("This lesson is locked. Complete the previous lesson's board challenge to unlock it.")
             self.progress_label.SetLabel(f"Locked lesson {index + 1} of {len(LESSONS)}.")
@@ -8238,7 +10487,12 @@ class ChessLessonsDialog(AccessibleDialog):
         guided_review = TEACHER_CHECKS.get(lesson["id"], "")
         self.article.ChangeValue(
             f"{lesson['title']}\n\n{lesson['summary']}\n\n{lesson['text']}\n\n{guided_review}"
-            f"\n\n{INDEPENDENT_REVIEW}"
+            f"\n\n{INDEPENDENT_REVIEW}\n\n"
+            "KEYS FOR THIS LESSON\n"
+            "Lesson list: Up/Down selects a topic; Enter opens the selected lesson. Practice board: arrows explore "
+            "squares; Enter selects a piece and then its destination. Shift+T repeats the task. H or Shift+H gives "
+            "a hint. L lists legal moves, P describes the position, R flips the board, Shift+L speaks the last move, "
+            "and Escape returns to the lesson list."
         )
 
     def _start_selected(self, _event, lesson=None):
@@ -8273,7 +10527,7 @@ class LessonPracticeDialog(AccessibleDialog):
     """Keyboard accessible, retryable lesson challenge that saves every answer."""
 
     def __init__(self, parent, lesson, database, previous_lesson_id):
-        super().__init__(parent, title=f"Practice: {lesson['title']}", size=(650, 740))
+        super().__init__(parent, title=f"Practice lesson | {lesson['title']}", size=(740, 800))
         self.lesson = lesson
         self.database = database
         self.previous_lesson_id = previous_lesson_id
@@ -8285,23 +10539,64 @@ class LessonPracticeDialog(AccessibleDialog):
         self._started = time.monotonic()
         panel = wx.Panel(self)
         root = wx.BoxSizer(wx.VERTICAL)
-        root.Add(wx.StaticText(panel, label=lesson["prompt"]), 0, wx.ALL | wx.EXPAND, 10)
+        lesson_heading = wx.StaticText(panel, label=lesson["title"])
+        lesson_heading.SetName("Current chess practice lesson")
+        lesson_heading_font = lesson_heading.GetFont()
+        lesson_heading_font.SetPointSize(max(lesson_heading_font.GetPointSize() + 3, 15))
+        lesson_heading_font.SetWeight(wx.FONTWEIGHT_BOLD)
+        lesson_heading.SetFont(lesson_heading_font)
+        root.Add(lesson_heading, 0, wx.LEFT | wx.RIGHT | wx.TOP | wx.BOTTOM, 14)
+        self.task_text = wx.StaticText(panel, label=lesson["prompt"])
+        self.task_text.SetName("Current lesson task")
+        self.task_text.Wrap(700)
+        root.Add(self.task_text, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 10)
+        answer_row = wx.BoxSizer(wx.HORIZONTAL)
+        self.answer_progress_label = wx.StaticText(
+            panel, label=f"Line progress: 0 of {len(self.solution)} moves"
+        )
+        self.answer_progress_label.SetName("Current lesson line move counter")
+        answer_row.Add(self.answer_progress_label, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 10)
+        self.answer_progress = wx.Gauge(panel, range=max(1, len(self.solution)), style=wx.GA_HORIZONTAL)
+        self.answer_progress.SetName("Current lesson line completion bar")
+        answer_row.Add(self.answer_progress, 1, wx.ALIGN_CENTER_VERTICAL)
+        root.Add(answer_row, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
         self.status = wx.TextCtrl(panel, style=wx.TE_MULTILINE | wx.TE_READONLY | wx.TE_WORDWRAP)
         self.status.SetName("Lesson challenge instructions, answer count, and feedback")
-        root.Add(self.status, 0, wx.ALL | wx.EXPAND, 8)
+        self.status.SetMinSize((-1, 72))
+        root.Add(self.status, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 10)
         self.board = ChessBoardPanel(
             panel, announce=self._announce, square_selected=self._select_square,
             shortcut_pressed=self._handle_board_shortcut,
         )
         self.board.SetName("Chess lesson practice board; arrows explore squares, Enter selects source and destination")
         self.board.set_position(self.position.fen())
-        root.Add(self.board, 1, wx.ALL | wx.ALIGN_CENTER, 8)
+        root.Add(self.board, 1, wx.ALIGN_CENTER | wx.LEFT | wx.RIGHT | wx.BOTTOM, 10)
+        help_row = wx.BoxSizer(wx.HORIZONTAL)
+        self.repeat_task_button = wx.Button(panel, label="Repeat task  ·  Shift+T")
+        self.repeat_task_button.SetName("Repeat the lesson task; keyboard shortcut Shift plus T")
+        self.repeat_task_button.Bind(wx.EVT_BUTTON, lambda _event: self._announce_lesson_task())
+        help_row.Add(self.repeat_task_button, 0, wx.RIGHT, 8)
+        self.hint_button = wx.Button(panel, label="Get a hint  ·  H")
+        self.hint_button.SetName("Give a hint for the current lesson move; keyboard shortcut H")
+        self.hint_button.Bind(wx.EVT_BUTTON, lambda _event: self._announce_lesson_hint())
+        help_row.Add(self.hint_button, 0, wx.RIGHT, 8)
+        key_note = wx.StaticText(panel, label="Explore with arrows. Enter selects the piece, then its destination.")
+        key_note.SetName("Lesson board movement instructions")
+        help_row.Add(key_note, 1, wx.ALIGN_CENTER_VERTICAL | wx.LEFT, 4)
+        root.Add(help_row, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 10)
         self.close_button = wx.Button(panel, wx.ID_OK, "Finish practice")
+        self.close_button.SetName("Close this lesson practice board and return to Teach Me")
         self.close_button.Bind(wx.EVT_BUTTON, lambda _event: self.EndModal(wx.ID_OK))
-        root.Add(self.close_button, 0, wx.ALIGN_RIGHT | wx.ALL, 8)
+        root.Add(self.close_button, 0, wx.ALIGN_RIGHT | wx.ALL, 12)
         panel.SetSizer(root)
-        self._announce(f"{lesson['prompt']} White to move. Use arrows to explore; press Enter on a piece, then its destination.")
+        self._announce_lesson_task()
         self.board.squares[self.board._cursor_square].SetFocus()
+
+    def _update_lesson_progress(self):
+        total = len(self.solution)
+        current = min(self.line_index, total)
+        self.answer_progress.SetValue(current)
+        self.answer_progress_label.SetLabel(f"Line progress: {current} of {total} moves")
 
     def _announce(self, message):
         self.status.ChangeValue(message)
@@ -8311,6 +10606,43 @@ class LessonPracticeDialog(AccessibleDialog):
 
     def _handle_board_shortcut(self, event):
         return _practice_board_shortcut(self, event)
+
+    def _announce_lesson_task(self):
+        self._update_lesson_progress()
+        if self.completed:
+            self._announce(f"Task complete: {self.lesson['prompt']} Your progress is saved.")
+            return
+        side = "White" if self.position.turn == chess.WHITE else "Black"
+        move_number = min(self.line_index + 1, len(self.solution))
+        self._announce(
+            f"Task: {self.lesson['prompt']} {side} to move. Your next answer is move "
+            f"{move_number} of {len(self.solution)}. Use arrows to explore; press Enter on a piece, "
+            "then Enter on its destination."
+        )
+
+    def _announce_lesson_hint(self):
+        if self.completed or self.line_index >= len(self.solution):
+            self._announce("There is no hint needed; this lesson challenge is complete.")
+            return
+        unit_hints = {
+            "Start here": "Look for a simple legal move that follows the task; the board starts with all pieces in place.",
+            "Pieces and special rules": "Use the movement or special rule from this lesson, and keep your king safe.",
+            "Openings": "Control the center and develop a knight or bishop before starting an attack.",
+            "Middlegame": "Identify the target or pawn break in the task, then check the opponent's strongest reply.",
+            "Tactics": "Look for forcing moves first: checks, captures, and attacks on undefended pieces.",
+            "Endgames": "Activate your king or rook; calculate the route before advancing a pawn.",
+        }
+        try:
+            move = self.position.parse_san(self.solution[self.line_index])
+            piece = self.position.piece_at(move.from_square)
+            color = "White" if piece and piece.color == chess.WHITE else "Black"
+            piece_name = chess.piece_name(piece.piece_type) if piece else "piece"
+            origin = chess.square_name(move.from_square)
+            location_hint = f" Consider the {color.lower()} {piece_name} on {origin}."
+        except (ValueError, IndexError):
+            location_hint = " Review the pieces and their legal moves."
+        self._announce(unit_hints.get(self.lesson.get("unit"), "Look for a legal move that directly serves the task.")
+                        + location_hint + " The hint does not give away the destination square.")
 
     def _select_square(self, square, description):
         if self.completed:
@@ -8322,9 +10654,11 @@ class LessonPracticeDialog(AccessibleDialog):
                 self._announce(description)
                 return
             self.source_square = square
+            self.board.set_selected_square(square)
             self._announce(f"Selected {chess.square_name(square)}. Select a destination square.")
             return
         source, self.source_square = self.source_square, None
+        self.board.set_selected_square(None)
         candidates = [move for move in self.position.legal_moves
                       if move.from_square == source and move.to_square == square]
         if not candidates:
@@ -8368,6 +10702,7 @@ class LessonPracticeDialog(AccessibleDialog):
             self._last_move_san = reply_san
             self.board.set_position(self.position.fen(), reply)
             _play_ui_sound("Move")
+        self._update_lesson_progress()
         if self.line_index >= len(self.solution):
             self.completed = True
             _play_ui_sound("Victory")
@@ -8393,6 +10728,14 @@ class TrainingWorkspaceDialog(AccessibleDialog):
             "Exercises are generated from Stockfish-reviewed inaccuracies, mistakes, and missed wins. "
             "Analyze a saved game to add more automatically, or generate from reviews already in your library."
         )),0,wx.ALL|wx.EXPAND,8)
+        progress_row = wx.BoxSizer(wx.HORIZONTAL)
+        self.overall_progress_label = wx.StaticText(panel, label="Practice progress: loading")
+        self.overall_progress_label.SetName("Overall training exercise success count")
+        progress_row.Add(self.overall_progress_label, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 10)
+        self.overall_progress = wx.Gauge(panel, range=100, style=wx.GA_HORIZONTAL)
+        self.overall_progress.SetName("Overall training exercise success rate")
+        progress_row.Add(self.overall_progress, 1, wx.ALIGN_CENTER_VERTICAL)
+        root.Add(progress_row, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
         self.list = wx.ListCtrl(panel, style=wx.LC_REPORT | wx.LC_SINGLE_SEL)
         self.list.SetName("Saved chess training exercises and practice results")
         self.theme_filter = wx.Choice(panel, choices=["All themes", "Tactics", "Endgame", "Strategy", "Defense", "Calculation", "Other"])
@@ -8447,6 +10790,13 @@ class TrainingWorkspaceDialog(AccessibleDialog):
                 log.error("Hiding invalid training exercise %r (position or solution is illegal)", item.get("id"))
                 continue
             self.items.append(item)
+        attempts_total = sum(item["attempts"] for item in self.items)
+        successes_total = sum(item["successes"] for item in self.items)
+        success_rate = round(100 * successes_total / attempts_total) if attempts_total else 0
+        self.overall_progress.SetValue(success_rate)
+        self.overall_progress_label.SetLabel(
+            f"Practice progress: {successes_total} solved of {attempts_total} attempts · {success_rate}%"
+        )
         self.list.DeleteAllItems()
         for item in self.items:
             row = self.list.InsertItem(self.list.GetItemCount(), item["prompt"])
@@ -8555,7 +10905,7 @@ class TrainingExerciseDialog(AccessibleDialog):
     """Accessible two-square-at-a-time board exercise; only legal moves are accepted."""
 
     def __init__(self, parent, item, database):
-        super().__init__(parent, title="Practice chess exercise", size=(650, 650))
+        super().__init__(parent, title="Practice chess exercise", size=(740, 760))
         self.item = item
         self.database = database
         try:
@@ -8578,6 +10928,14 @@ class TrainingExerciseDialog(AccessibleDialog):
         self.prompt_label = wx.StaticText(panel, label=item["prompt"])
         self.prompt_label.SetName("Training prompt")
         root.Add(self.prompt_label, 0, wx.ALL | wx.EXPAND, 10)
+        progress_row = wx.BoxSizer(wx.HORIZONTAL)
+        self.move_progress_label = wx.StaticText(panel, label="Your answer: move 0 of 1")
+        self.move_progress_label.SetName("Training answer move counter")
+        progress_row.Add(self.move_progress_label, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 10)
+        self.move_progress = wx.Gauge(panel, range=1, style=wx.GA_HORIZONTAL)
+        self.move_progress.SetName("Training exercise completion bar")
+        progress_row.Add(self.move_progress, 1, wx.ALIGN_CENTER_VERTICAL)
+        root.Add(progress_row, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
         self.board = ChessBoardPanel(
             panel, announce=self._announce, square_selected=self._square_selected,
             shortcut_pressed=self._handle_board_shortcut,
@@ -8613,10 +10971,12 @@ class TrainingExerciseDialog(AccessibleDialog):
                 self._announce(description)
                 return
             self.source_square = square
+            self.board.set_selected_square(square)
             self._announce(f"Selected {chess.square_name(square)}. Choose a destination square.")
             return
         source = self.source_square
         self.source_square = None
+        self.board.set_selected_square(None)
         candidates = [move for move in self.position.legal_moves
                       if move.from_square == source and move.to_square == square]
         if not candidates:
@@ -8641,6 +11001,8 @@ class TrainingExerciseDialog(AccessibleDialog):
                 break
         self._last_move_san = line[-1] if line else san
         self.board.set_position(self.position.fen(), move)
+        self.move_progress.SetValue(1)
+        self.move_progress_label.SetLabel("Your answer: move 1 of 1 · solved")
         self.finished = True
         self._announce(f"Correct. Solution line: {' '.join(line)}. Exercise completed.")
 

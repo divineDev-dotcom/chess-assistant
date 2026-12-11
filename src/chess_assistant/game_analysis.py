@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import math
 from collections.abc import Callable
 from dataclasses import dataclass
 from threading import Event
@@ -63,6 +64,7 @@ def analyze_game(
     initial_turn = board.turn
     sans: list[str] = []
     positions = [board.fen()]
+    position_boards = [board.copy(stack=True)]
     for expected_ply, item in enumerate(moves, 1):
         stored_ply = item.get("ply")
         if stored_ply is not None and int(stored_ply) != expected_ply:
@@ -78,27 +80,28 @@ def analyze_game(
             raise ValueError(f"Stored position after ply {expected_ply} does not match the PGN move list.")
         sans.append(san)
         positions.append(board.fen())
+        position_boards.append(board.copy(stack=True))
 
     evaluations: list[Candidate] = []
     total = len(positions)
-    for index, fen in enumerate(positions, 1):
+    for index, fen in enumerate(positions):
         if cancel is not None and cancel.is_set():
             raise AnalysisCancelled("Whole-game analysis was cancelled.")
-        position = chess.Board(fen)
+        position = position_boards[index]
         if position.is_checkmate():
             side_mated = "White" if position.turn == chess.WHITE else "Black"
             terminal = Candidate("", f"{side_mated} is checkmated", None,
                                  -1 if position.turn == chess.WHITE else 1, "")
-        elif position.is_stalemate() or position.is_insufficient_material() or position.is_seventyfive_moves():
+        elif position.is_game_over(claim_draw=False):
             terminal = Candidate("", "Terminal draw", 0, None, "")
         else:
             candidates = engine.analyse(fen, depth=depth, multipv=1, perspective=chess.WHITE)
             if not candidates:
-                raise RuntimeError(f"Stockfish returned no evaluation for position {index} of {total}.")
+                raise RuntimeError(f"Stockfish returned no evaluation for position {index + 1} of {total}.")
             terminal = candidates[0]
         evaluations.append(terminal)
         if progress:
-            progress(index, total)
+            progress(index + 1, total)
 
     reviews = []
     for index, san in enumerate(sans):
@@ -154,6 +157,47 @@ def _classify(loss_cp: int, inaccuracy_cp: int, mistake_cp: int, blunder_cp: int
     if loss_cp <= 10:
         return "Excellent move"
     return "Good move"
+
+
+def phase_accuracy_summary(initial_fen: str, reviews: list[dict | MoveReview]) -> dict[str, dict[str, float | int]]:
+    """Summarize opening/middlegame/endgame review quality by played position.
+
+    Phase estimates use remaining non-pawn material: 15 points or fewer is
+    endgame; otherwise moves through fullmove 12 are opening and later moves
+    are middlegame. Accuracy is an explicitly local loss-based index
+    (100*exp(-centipawn_loss/300)), not an official rating or win probability.
+    Mate-score changes are excluded from the numeric average.
+    """
+    board = chess.Board(initial_fen)
+    if not board.is_valid():
+        raise ValueError("The game's initial position is invalid.")
+    values: dict[str, list[int]] = {phase: [] for phase in ("Opening", "Middlegame", "Endgame")}
+    for item in reviews:
+        is_review = isinstance(item, MoveReview)
+        phase_material = sum(
+            len(board.pieces(piece_type, color)) * value
+            for piece_type, value in ((chess.QUEEN, 9), (chess.ROOK, 5),
+                                      (chess.BISHOP, 3), (chess.KNIGHT, 3))
+            for color in (chess.WHITE, chess.BLACK)
+        )
+        phase = "Endgame" if phase_material <= 15 else "Opening" if board.fullmove_number <= 12 else "Middlegame"
+        loss = item.loss_cp if is_review else item.get("loss_cp")
+        if loss is not None:
+            values[phase].append(max(0, int(loss)))
+        san = str(item.san if is_review else item.get("san"))
+        try:
+            board.push_san(san)
+        except ValueError as exc:
+            raise ValueError(f"Review contains an illegal move {san!r}.") from exc
+    return {
+        phase: {
+            "moves": len(losses),
+            "mean_loss_cp": round(sum(losses) / len(losses), 1) if losses else 0,
+            "accuracy": round(sum(100 * math.exp(-loss / 300) for loss in losses) / len(losses), 1)
+            if losses else 0,
+        }
+        for phase, losses in values.items()
+    }
 
 
 def format_evaluation_timeline(reviews: list[dict]) -> str:

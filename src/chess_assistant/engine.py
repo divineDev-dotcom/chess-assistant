@@ -5,9 +5,10 @@ from __future__ import annotations
 import subprocess
 import sys
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
-from threading import Event
+from threading import Event, RLock
 from time import monotonic
 
 import chess
@@ -22,6 +23,9 @@ class Candidate:
     mate: int | None
     pv: str
     depth: int | None = None
+    win_percent: int | None = None
+    draw_percent: int | None = None
+    loss_percent: int | None = None
 
 
 def bundled_stockfish_path(app_root: str | Path | None = None) -> Path | None:
@@ -34,6 +38,25 @@ def bundled_stockfish_path(app_root: str | Path | None = None) -> Path | None:
         root = Path(__file__).resolve().parent.parent
     candidate = root / "Stockfish" / "stockfish.exe"
     return candidate.resolve() if candidate.is_file() else None
+
+
+def bundled_maia3_path(app_root: str | Path | None = None) -> Path | None:
+    """Locate the separately packaged Maia-3 UCI engine in a frozen app."""
+    if app_root is not None:
+        roots = [Path(app_root)]
+    else:
+        roots = []
+        bundle_root = getattr(sys, "_MEIPASS", None)
+        if bundle_root:
+            roots.append(Path(bundle_root))
+        if getattr(sys, "frozen", False):
+            roots.append(Path(sys.executable).resolve().parent / "_internal")
+        roots.append(Path(__file__).resolve().parent.parent)
+    for root in roots:
+        candidate = root / "Maia3" / "maia3-uci.exe"
+        if candidate.is_file():
+            return candidate.resolve()
+    return None
 
 
 class Stockfish:
@@ -54,7 +77,13 @@ class Stockfish:
         self._engine = chess.engine.SimpleEngine.popen_uci(
             str(self.executable), timeout=10, **popen_args
         )
-        self._engine.configure({"Threads": self.threads, "Hash": self.hash_mb})
+        try:
+            self._engine.configure({"Threads": self.threads, "Hash": self.hash_mb})
+        except Exception:
+            engine, self._engine = self._engine, None
+            with suppress(chess.engine.EngineError, OSError):
+                engine.quit()
+            raise
 
     def analyse(
         self,
@@ -66,6 +95,7 @@ class Stockfish:
         cancel: Event | None = None,
         progress: Callable[[list[Candidate]], None] | None = None,
         progress_interval: float = 0.75,
+        root_moves: list[chess.Move] | None = None,
     ) -> list[Candidate]:
         if self._engine is None:
             raise RuntimeError("Stockfish is not started.")
@@ -82,12 +112,17 @@ class Stockfish:
         board = chess.Board(fen)
         if not board.is_valid():
             raise ValueError("Cannot analyze an invalid chess position.")
+        if root_moves is not None and any(move not in board.legal_moves for move in root_moves):
+            raise ValueError("Root move filter contains an illegal move.")
         limit = chess.engine.Limit(depth=depth) if depth is not None else chess.engine.Limit(time=time_limit)
+        engine_options = {"multipv": multipv}
+        if root_moves is not None:
+            engine_options["root_moves"] = root_moves
         try:
             if cancel is None and progress is None:
-                infos = self._engine.analyse(board, limit, multipv=multipv)
+                infos = self._engine.analyse(board, limit, **engine_options)
             else:
-                analysis = self._engine.analysis(board, limit, multipv=multipv)
+                analysis = self._engine.analysis(board, limit, **engine_options)
                 last_update = float("-inf")
                 try:
                     for _info in analysis:
@@ -110,7 +145,7 @@ class Stockfish:
                 return []
             self.restart()
             if cancel is None and progress is None:
-                infos = self._engine.analyse(board, limit, multipv=multipv)
+                infos = self._engine.analyse(board, limit, **engine_options)
             else:
                 raise
         if isinstance(infos, dict):
@@ -187,6 +222,11 @@ class Stockfish:
             score = score_info.pov(perspective)
             cp = score.score()
             mate = score.mate()
+            wdl = score.wdl(model="sf", ply=board.ply())
+            wdl_total = wdl.total()
+            win_percent = round(100 * wdl.wins / wdl_total) if wdl_total else None
+            draw_percent = round(100 * wdl.draws / wdl_total) if wdl_total else None
+            loss_percent = 100 - win_percent - draw_percent if wdl_total else None
             if mate is not None:
                 score_text = "Mate in zero" if mate == 0 else (f"Mate in {mate}" if mate > 0 else f"Getting mated in {abs(mate)}")
             else:
@@ -199,7 +239,8 @@ class Stockfish:
                 san_line.append(line_board.san(move))
                 line_board.push(move)
             candidates.append(Candidate(
-                board.san(pv[0]), score_text, cp, mate, " ".join(san_line), info.get("depth")
+                board.san(pv[0]), score_text, cp, mate, " ".join(san_line), info.get("depth"),
+                win_percent, draw_percent, loss_percent,
             ))
         return candidates
 
@@ -222,3 +263,76 @@ class Stockfish:
 
     def __exit__(self, *_: object) -> None:
         self.close()
+
+
+class Maia3Predictor:
+    """Optional CPU-only Maia-3 human-move predictor via its standard UCI entry point."""
+
+    def __init__(self, executable: str | Path, *, model: str = "maia3-5m", elo: int = 1500):
+        self.executable = Path(executable)
+        if model not in {"maia3-5m", "maia3-23m", "maia3-79m"}:
+            raise ValueError("Choose the Maia-3 5M, 23M, or 79M model.")
+        if not 400 <= int(elo) <= 3000:
+            raise ValueError("Maia-3 player rating must be between 400 and 3,000.")
+        self.model = model
+        self.elo = int(elo)
+        self._engine: chess.engine.SimpleEngine | None = None
+        self._lock = RLock()
+
+    def _start(self) -> chess.engine.SimpleEngine:
+        if not self.executable.is_file():
+            raise FileNotFoundError(f"Maia-3 UCI executable not found: {self.executable}")
+        if self.executable.stem.casefold() in {"maia3-5m", "maia3-23m", "maia3-79m"}:
+            alias_model = self.executable.stem.casefold()
+            if alias_model != self.model:
+                raise ValueError(f"The selected executable is {alias_model}; choose the matching model size.")
+            command = [str(self.executable), "--device", "cpu", "--no-use-amp", "--use-uci-history"]
+        else:
+            command = [str(self.executable), "--model", self.model, "--device", "cpu",
+                       "--no-use-amp", "--use-uci-history"]
+        popen_args: dict[str, object] = {}
+        if hasattr(subprocess, "CREATE_NO_WINDOW"):
+            popen_args["creationflags"] = subprocess.CREATE_NO_WINDOW
+        engine = chess.engine.SimpleEngine.popen_uci(command, timeout=180, **popen_args)
+        try:
+            options = {key: self.elo for key in ("Elo", "SelfElo", "OppoElo") if key in engine.options}
+            if options:
+                engine.configure(options)
+        except Exception:
+            with suppress(chess.engine.EngineError, OSError):
+                engine.quit()
+            raise
+        self._engine = engine
+        return engine
+
+    def predict(self, board: chess.Board, *, count: int = 5) -> list[dict[str, str | int]]:
+        """Return Maia's ranked human-like legal moves for a position with its history."""
+        if not 1 <= count <= 10:
+            raise ValueError("Prediction count must be from 1 through 10.")
+        if not board.is_valid():
+            raise ValueError("Cannot predict moves for an invalid chess position.")
+        with self._lock:
+            engine = self._engine or self._start()
+            try:
+                infos = engine.analyse(board, chess.engine.Limit(nodes=1), multipv=count)
+            except Exception:
+                self.close()
+                raise
+            if isinstance(infos, dict):
+                infos = [infos]
+            predictions = []
+            for index, info in enumerate(infos, 1):
+                pv = info.get("pv") or []
+                move = pv[0] if pv else None
+                if move is not None and move in board.legal_moves:
+                    predictions.append({"rank": int(info.get("multipv", index)), "san": board.san(move)})
+            return sorted(predictions, key=lambda item: int(item["rank"]))
+
+    def close(self) -> None:
+        with self._lock:
+            engine, self._engine = self._engine, None
+        if engine:
+            try:
+                engine.quit()
+            except (chess.engine.EngineError, OSError):
+                pass

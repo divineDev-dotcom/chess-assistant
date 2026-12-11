@@ -9,7 +9,7 @@ import sqlite3
 import tempfile
 import threading
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from datetime import date
 from functools import wraps
 from pathlib import Path
@@ -18,10 +18,41 @@ from typing import Any, TypeVar
 import chess
 
 from .chess_data import ParsedGame
+from .player_style import validate_player_style_model
 
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 12
 STANDARD_FEN = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
 _T = TypeVar("_T")
+
+
+def _position_key(fen: str) -> str:
+    """Normalize away move counters while retaining all position-defining state."""
+    try:
+        board = chess.Board(fen)
+    except (ValueError, TypeError) as exc:
+        raise ValueError("Enter a valid standard-chess FEN.") from exc
+    if not board.is_valid():
+        raise ValueError("The FEN describes an illegal chess position.")
+    return " ".join(board.fen(en_passant="legal").split()[:4])
+
+
+def _normalize_rating_filter(label: str, value: int | None) -> int | None:
+    """Validate a whole-number Elo filter once before comparing or binding it."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ValueError(f"{label} rating must be a whole number between 0 and 4000.")
+    try:
+        normalized = int(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"{label} rating must be a whole number between 0 and 4000.") from exc
+    if isinstance(value, float) and not value.is_integer():
+        raise ValueError(f"{label} rating must be a whole number between 0 and 4000.")
+    if isinstance(value, str) and value.strip() != str(normalized):
+        raise ValueError(f"{label} rating must be a whole number between 0 and 4000.")
+    if not 0 <= normalized <= 4000:
+        raise ValueError(f"{label} rating must be between 0 and 4000.")
+    return normalized
 
 
 def _database_locked(method: Callable[..., _T]) -> Callable[..., _T]:
@@ -342,6 +373,39 @@ class GameDatabase:
                 PRAGMA user_version = 10;
                 COMMIT;
             """)
+            version = 10
+        if version == 10:
+            game_columns = {row["name"] for row in self.connection.execute("PRAGMA table_info(games)")}
+            with self.connection:
+                if "rated" not in game_columns:
+                    self.connection.execute(
+                        "ALTER TABLE games ADD COLUMN rated INTEGER CHECK(rated IS NULL OR rated IN (0,1))"
+                    )
+                self.connection.execute("CREATE INDEX IF NOT EXISTS games_initial_fen_idx ON games(initial_fen)")
+                self.connection.execute("""CREATE TABLE IF NOT EXISTS moves (
+                    game_id INTEGER NOT NULL REFERENCES games(id) ON DELETE CASCADE,
+                    ply INTEGER NOT NULL,
+                    san TEXT NOT NULL,
+                    fen TEXT NOT NULL,
+                    PRIMARY KEY(game_id, ply)
+                )""")
+                self.connection.execute("CREATE INDEX IF NOT EXISTS moves_fen_idx ON moves(fen)")
+                self.connection.execute("CREATE INDEX IF NOT EXISTS games_rated_idx ON games(rated)")
+                self.connection.execute("PRAGMA user_version = 11")
+            version = 11
+        if version == 11:
+            self.connection.executescript("""BEGIN IMMEDIATE;
+                CREATE TABLE IF NOT EXISTS player_style_models (
+                    player TEXT PRIMARY KEY COLLATE NOCASE,
+                    source_signature TEXT NOT NULL,
+                    model_json TEXT NOT NULL,
+                    games_trained INTEGER NOT NULL DEFAULT 0,
+                    positions_trained INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                );
+                PRAGMA user_version = 12;
+                COMMIT;
+            """)
 
     @staticmethod
     def _int_or_none(value: str | None) -> int | None:
@@ -367,6 +431,8 @@ class GameDatabase:
 
     def _import_game_in_transaction(self, game: ParsedGame, source: str, game_url: str | None) -> int:
         h = game.headers
+        rated_header = (h.get("Rated") or h.get("EventType") or h.get("Event") or "").strip().casefold()
+        rated = 0 if "unrated" in rated_header else 1 if "rated" in rated_header else None
         remote_id = h.get("GameId", "") or h.get("LichessURL", "")
         if not remote_id and h.get("Site", "").startswith("https://lichess.org/"):
             remote_id = h["Site"].split("lichess.org/", 1)[1].split("/", 1)[0]
@@ -377,17 +443,18 @@ class GameDatabase:
         identity = f"remote:{remote_id}" if remote_id else f"sha256:{hashlib.sha256(game.pgn.encode('utf-8')).hexdigest()}"
         cur = self.connection.execute("""
                 INSERT INTO games(game_key, game_id, game_url, white, black, white_elo, black_elo,
-                    date, result, time_control, opening, eco, pgn, initial_fen, final_fen, move_count, recording_source)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    date, result, time_control, opening, eco, pgn, initial_fen, final_fen, move_count, recording_source, rated)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(game_key) DO UPDATE SET
                     game_url=COALESCE(excluded.game_url, games.game_url),
                     pgn=excluded.pgn, initial_fen=excluded.initial_fen, final_fen=excluded.final_fen, move_count=excluded.move_count,
-                    result=CASE WHEN excluded.result='*' THEN games.result ELSE excluded.result END
+                    result=CASE WHEN excluded.result='*' THEN games.result ELSE excluded.result END,
+                    rated=COALESCE(excluded.rated, games.rated)
                 RETURNING id
             """, (identity, remote_id or None, game_url, h.get("White"), h.get("Black"),
                   self._int_or_none(h.get("WhiteElo")), self._int_or_none(h.get("BlackElo")),
                   h.get("Date"), h.get("Result", "*"), h.get("TimeControl"), h.get("Opening"),
-                  h.get("ECO"), game.pgn, game.positions[0], game.final_fen, game.move_count, source))
+                  h.get("ECO"), game.pgn, game.positions[0], game.final_fen, game.move_count, source, rated))
         game_id = int(cur.fetchone()[0])
         self.connection.execute("DELETE FROM moves WHERE game_id=?", (game_id,))
         self.connection.executemany("INSERT INTO moves(game_id, ply, san, fen) VALUES (?, ?, ?, ?)",
@@ -411,6 +478,7 @@ class GameDatabase:
         tag: str | None = None,
         collection_id: int | None = None,
         tournament_id: int | None = None,
+        rated: bool | str | None = None,
         sort_by: str = "date_desc",
     ) -> list[dict[str, Any]]:
         if not 1 <= limit <= 2000:
@@ -421,6 +489,8 @@ class GameDatabase:
             raise ValueError("Choose a valid chess game result filter.")
         if player_color not in {None, "white", "black"}:
             raise ValueError("Choose white or black for the player-color filter.")
+        if rated not in {None, True, False, "unknown"}:
+            raise ValueError("Choose rated, unrated, unknown, or all game statuses.")
         sort_sql = {
             "date_desc": "date DESC, id DESC",
             "date_asc": "date ASC, id ASC",
@@ -444,9 +514,8 @@ class GameDatabase:
         date_from, date_to = normalize_date(date_from), normalize_date(date_to)
         if date_from and date_to and date_from > date_to:
             raise ValueError("Start date must be on or before end date.")
-        for name, rating in (("Minimum", min_rating), ("Maximum", max_rating)):
-            if rating is not None and not 0 <= int(rating) <= 4000:
-                raise ValueError(f"{name} rating must be between 0 and 4000.")
+        min_rating = _normalize_rating_filter("Minimum", min_rating)
+        max_rating = _normalize_rating_filter("Maximum", max_rating)
         if min_rating is not None and max_rating is not None and min_rating > max_rating:
             raise ValueError("Minimum rating must not exceed maximum rating.")
 
@@ -468,6 +537,11 @@ class GameDatabase:
         if result is not None:
             clauses.append("result=?")
             parameters.append(result)
+        if rated == "unknown":
+            clauses.append("rated IS NULL")
+        elif rated is not None:
+            clauses.append("rated=?")
+            parameters.append(int(rated))
         if time_control and time_control.strip():
             clauses.append("time_control LIKE ? ESCAPE '\\'")
             escaped_time_control = time_control.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
@@ -503,6 +577,109 @@ class GameDatabase:
             ORDER BY {sort_sql[sort_by]} LIMIT ? OFFSET ?
         """, parameters).fetchall()
         return [dict(row) for row in rows]
+
+    @_database_locked
+    def search_position(
+        self, fen: str, *, limit: int = 100, offset: int = 0,
+        min_rating: int | None = None, max_rating: int | None = None,
+        rated: bool | str | None = None, result: str | None = None,
+        time_control: str | None = None, player: str | None = None,
+    ) -> dict[str, Any]:
+        """Find indexed occurrences of a chess position and summarize game results.
+
+        Halfmove/fullmove counters are ignored, but side-to-move, castling rights,
+        and a legally capturable en-passant square remain part of the position key.
+        """
+        if not 1 <= limit <= 1000 or not isinstance(offset, int) or offset < 0:
+            raise ValueError("Position search page size must be 1–1,000 with a non-negative offset.")
+        key = _position_key(fen)
+        if result not in {None, "1-0", "0-1", "1/2-1/2", "*"}:
+            raise ValueError("Choose a valid game result filter.")
+        if rated not in {None, True, False, "unknown"}:
+            raise ValueError("Choose rated, unrated, unknown, or all game statuses.")
+        min_rating = _normalize_rating_filter("Minimum", min_rating)
+        max_rating = _normalize_rating_filter("Maximum", max_rating)
+        if min_rating is not None and max_rating is not None and min_rating > max_rating:
+            raise ValueError("Minimum rating must not exceed maximum rating.")
+        clauses = []
+        params: list[Any] = [f"{key} *", f"{key} *"]
+        if result is not None:
+            clauses.append("g.result=?")
+            params.append(result)
+        if rated == "unknown":
+            clauses.append("g.rated IS NULL")
+        elif rated is not None:
+            clauses.append("g.rated=?")
+            params.append(int(rated))
+        if player and player.strip():
+            clauses.append("(g.white LIKE ? OR g.black LIKE ?)")
+            params.extend((f"%{player.strip()}%", f"%{player.strip()}%"))
+        if time_control and time_control.strip():
+            clauses.append("g.time_control LIKE ? ESCAPE '\\'")
+            term = time_control.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            params.append(f"%{term}%")
+        if min_rating is not None and max_rating is not None:
+            clauses.append("((g.white_elo BETWEEN ? AND ?) OR (g.black_elo BETWEEN ? AND ?))")
+            params.extend((min_rating, max_rating, min_rating, max_rating))
+        elif min_rating is not None:
+            clauses.append("(g.white_elo>=? OR g.black_elo>=?)")
+            params.extend((min_rating, min_rating))
+        elif max_rating is not None:
+            clauses.append("((g.white_elo BETWEEN 0 AND ?) OR (g.black_elo BETWEEN 0 AND ?))")
+            params.extend((max_rating, max_rating))
+        where = " AND ".join(clauses) or "1=1"
+        cte = """
+            WITH positions AS (
+                SELECT id AS game_id, 0 AS ply, initial_fen AS fen FROM games WHERE initial_fen GLOB ?
+                UNION ALL
+                SELECT game_id, ply, fen FROM moves WHERE fen GLOB ?
+            ), matched AS (
+                SELECT p.game_id,p.ply,p.fen,g.white,g.black,g.white_elo,g.black_elo,g.date,
+                       g.result,g.opening,g.eco,g.time_control,g.rated
+                FROM positions p JOIN games g ON g.id=p.game_id
+                WHERE """ + where + """
+            )
+        """
+        stats_row = self.connection.execute(cte + """
+            SELECT (SELECT COUNT(*) FROM matched) AS occurrences,
+                   (SELECT COUNT(DISTINCT game_id) FROM matched) AS games,
+                   (SELECT COUNT(DISTINCT game_id) FROM matched WHERE result='1-0') AS white_wins,
+                   (SELECT COUNT(DISTINCT game_id) FROM matched WHERE result='1/2-1/2') AS draws,
+                   (SELECT COUNT(DISTINCT game_id) FROM matched WHERE result='0-1') AS black_wins,
+                   (SELECT COUNT(DISTINCT game_id) FROM matched WHERE result='*') AS unfinished,
+                   (SELECT COUNT(DISTINCT game_id) FROM matched WHERE rated=1) AS rated_games,
+                   (SELECT COUNT(DISTINCT game_id) FROM matched WHERE rated=0) AS unrated_games,
+                   (SELECT COUNT(DISTINCT game_id) FROM matched WHERE rated IS NULL) AS status_unknown_games,
+                   (SELECT AVG(white_elo) FROM (SELECT game_id,white_elo FROM matched GROUP BY game_id)) AS average_white_rating,
+                   (SELECT AVG(black_elo) FROM (SELECT game_id,black_elo FROM matched GROUP BY game_id)) AS average_black_rating,
+                   (SELECT MIN(white_elo) FROM (SELECT game_id,white_elo FROM matched GROUP BY game_id)) AS minimum_white_rating,
+                   (SELECT MAX(white_elo) FROM (SELECT game_id,white_elo FROM matched GROUP BY game_id)) AS maximum_white_rating,
+                   (SELECT MIN(black_elo) FROM (SELECT game_id,black_elo FROM matched GROUP BY game_id)) AS minimum_black_rating,
+                   (SELECT MAX(black_elo) FROM (SELECT game_id,black_elo FROM matched GROUP BY game_id)) AS maximum_black_rating
+        """, params).fetchone()
+        time_controls = self.connection.execute(cte + """
+            SELECT COALESCE(time_control,'Unknown') AS label,COUNT(DISTINCT game_id) AS games
+            FROM matched GROUP BY time_control ORDER BY games DESC,label LIMIT 8
+        """, params).fetchall()
+        openings = self.connection.execute(cte + """
+            SELECT COALESCE(NULLIF(opening,''),NULLIF(eco,''),'Unknown') AS label,
+                   COUNT(DISTINCT game_id) AS games
+            FROM matched GROUP BY label ORDER BY games DESC,label LIMIT 8
+        """, params).fetchall()
+        page_params = [*params, limit, offset]
+        page = self.connection.execute(cte + """
+            SELECT * FROM matched ORDER BY date DESC,game_id DESC,ply DESC LIMIT ? OFFSET ?
+        """, page_params).fetchall()
+        stats = dict(stats_row)
+        for key_name in ("occurrences", "games", "white_wins", "draws", "black_wins", "unfinished",
+                         "rated_games", "unrated_games", "status_unknown_games"):
+            stats[key_name] = int(stats[key_name] or 0)
+        for key_name in ("average_white_rating", "average_black_rating", "minimum_white_rating",
+                         "maximum_white_rating", "minimum_black_rating", "maximum_black_rating"):
+            stats[key_name] = round(stats[key_name]) if stats[key_name] is not None else None
+        return {"position_key": key, "stats": stats, "occurrences": [dict(row) for row in page],
+                "time_controls": [dict(row) for row in time_controls],
+                "openings": [dict(row) for row in openings], "limit": limit, "offset": offset}
 
     @_database_locked
     def get_game_pgn(self, game_id: int) -> str:
@@ -1425,15 +1602,20 @@ class GameDatabase:
 
     @_database_locked
     def generate_training_exercises_from_reviews(self, *, game_id: int | None = None,
-                                                  limit: int = 100) -> int:
+                                                  player: str | None = None, limit: int = 100) -> int:
         """Create board-ready exercises from distinct, engine-reviewed critical moves."""
         if not 1 <= limit <= 1000:
             raise ValueError("Generate between 1 and 1,000 exercises at a time.")
         params: list[Any] = []
         game_filter = ""
+        player_filter = ""
         if game_id is not None:
             game_filter = "AND g.id=?"
             params.append(int(game_id))
+        if player and player.strip():
+            player_filter = "AND ((g.white=? COLLATE NOCASE AND r.mover='White') OR " \
+                            "(g.black=? COLLATE NOCASE AND r.mover='Black'))"
+            params.extend((player.strip(), player.strip()))
         params.append(limit)
         rows = self.connection.execute(f"""
             SELECT g.id AS game_id,g.initial_fen,g.white,g.black,r.ply,r.mover,r.san,
@@ -1450,6 +1632,7 @@ class GameDatabase:
               AND NOT EXISTS (SELECT 1 FROM training_positions p
                               WHERE p.source_game_id=g.id AND p.source_ply=r.ply-1)
               {game_filter}
+              {player_filter}
             ORDER BY CASE r.classification WHEN 'Blunder threshold' THEN 0
                  WHEN 'Missed winning opportunity' THEN 1 WHEN 'Mate evaluation worsened' THEN 2
                  WHEN 'Mistake threshold' THEN 3 ELSE 4 END,
@@ -1490,6 +1673,44 @@ class GameDatabase:
                     continue
                 created += 1
         return created
+
+    @_database_locked
+    def get_player_review_profile(self, player: str, *, limit: int = 5000) -> dict[str, Any]:
+        """Summarize saved Stockfish review evidence for one imported player."""
+        name = player.strip()
+        if not name:
+            raise ValueError("Choose a player name.")
+        if not 1 <= limit <= 20000:
+            raise ValueError("Review profile limit must be from 1 through 20,000 positions.")
+        rows = self.connection.execute("""
+            SELECT g.id AS game_id,g.white,g.black,g.opening,g.eco,r.ply,r.mover,r.san,r.best_move,
+                   r.loss_cp,r.classification,r.depth
+            FROM move_reviews r JOIN games g ON g.id=r.game_id
+            WHERE ((g.white=? COLLATE NOCASE AND r.mover='White')
+                OR (g.black=? COLLATE NOCASE AND r.mover='Black'))
+              AND r.depth=(SELECT MAX(r2.depth) FROM move_reviews r2
+                           WHERE r2.game_id=r.game_id AND r2.ply=r.ply)
+            ORDER BY r.game_id DESC,r.ply LIMIT ?
+        """, (name, name, limit)).fetchall()
+        counts: Counter[str] = Counter()
+        losses: dict[str, list[int]] = {}
+        openings: Counter[str] = Counter()
+        blunders = []
+        for row in rows:
+            classification = str(row["classification"] or "Unclassified")
+            counts[classification] += 1
+            if row["loss_cp"] is not None:
+                losses.setdefault(classification, []).append(max(0, int(row["loss_cp"])))
+            if row["opening"] or row["eco"]:
+                openings[str(row["opening"] or row["eco"])] += 1
+            if classification in {"Inaccuracy threshold", "Mistake threshold", "Blunder threshold",
+                                  "Missed winning opportunity", "Mate evaluation worsened"}:
+                blunders.append(dict(row))
+        return {
+            "player": name, "positions_reviewed": len(rows), "classifications": dict(counts),
+            "average_loss_cp": {key: round(sum(values) / len(values)) for key, values in losses.items() if values},
+            "reviewed_openings": openings.most_common(8), "critical_moves": blunders[:100],
+        }
 
     @_database_locked
     def save_journal_entry(self, kind: str, title: str, body: str = "", *, due_date: str | None = None,
@@ -1679,6 +1900,287 @@ class GameDatabase:
                 lines.append(f"{key}: {top_moves}.")
         lines.append("Use these as historical tendencies, not predictions of the opponent's next move.")
         return "\n".join(lines)
+
+    @_database_locked
+    def list_opponent_profiles(self, limit: int = 100) -> list[dict[str, Any]]:
+        """List locally imported players that can supply a lightweight style profile."""
+        if not 1 <= limit <= 1000:
+            raise ValueError("Opponent profile list limit must be between 1 and 1,000.")
+        rows = self.connection.execute("""
+            SELECT player, SUM(games) AS games FROM (
+                SELECT white AS player, COUNT(*) AS games FROM games
+                WHERE white IS NOT NULL AND trim(white)!='' GROUP BY white COLLATE NOCASE
+                UNION ALL
+                SELECT black AS player, COUNT(*) AS games FROM games
+                WHERE black IS NOT NULL AND trim(black)!='' GROUP BY black COLLATE NOCASE
+            ) GROUP BY player COLLATE NOCASE ORDER BY games DESC, player COLLATE NOCASE LIMIT ?
+        """, (limit,)).fetchall()
+        profiles = []
+        for row in rows:
+            name = row["player"]
+            model = self.connection.execute(
+                "SELECT source_signature FROM player_style_models WHERE player=? COLLATE NOCASE",
+                (name,),
+            ).fetchone()
+            exists = model is not None
+            current = self._player_style_signature(name)
+            profiles.append({"name": name, "games": int(row["games"]),
+                             "model_trained": bool(exists and model["source_signature"] == current),
+                             "model_stale": bool(exists and model["source_signature"] != current)})
+        return profiles
+
+    def iter_player_style_games(self, player: str) -> Iterator[tuple[str, list[str], chess.Color]]:
+        """Stream all saved main lines for one player without buffering a large PGN library."""
+        for _game_id, initial_fen, sans, player_color in self.iter_player_style_games_with_ids(player):
+            yield initial_fen, sans, player_color
+
+    def iter_player_style_games_with_ids(
+        self, player: str, *, after_game_id: int = 0,
+    ) -> Iterator[tuple[int, str, list[str], chess.Color]]:
+        """Stream one player's games, optionally starting after a known game ID."""
+        name = player.strip()
+        if not name or after_game_id < 0:
+            raise ValueError("Choose a player to train.")
+        with self._lock:
+            rows = self.connection.execute("""
+                SELECT g.id,g.initial_fen,g.white,g.black,m.san
+                FROM games g LEFT JOIN moves m ON m.game_id=g.id
+                WHERE (g.white=? COLLATE NOCASE OR g.black=? COLLATE NOCASE)
+                  AND g.id>?
+                ORDER BY g.id,m.ply
+            """, (name, name, after_game_id))
+            game_id = None
+            initial_fen = chess.STARTING_FEN
+            player_color = chess.WHITE
+            sans: list[str] = []
+        while True:
+            with self._lock:
+                row = rows.fetchone()
+            if row is None:
+                break
+            if game_id is not None and row["id"] != game_id:
+                if sans:
+                    yield int(game_id), initial_fen, sans, player_color
+                sans = []
+            if row["id"] != game_id:
+                game_id = row["id"]
+                initial_fen = row["initial_fen"]
+                player_color = chess.WHITE if (row["white"] or "").casefold() == name.casefold() else chess.BLACK
+            if row["san"]:
+                sans.append(row["san"])
+        if sans:
+            yield int(game_id), initial_fen, sans, player_color
+
+    @_database_locked
+    def get_player_style_model(self, player: str, *, include_stale: bool = False) -> dict[str, Any] | None:
+        name = player.strip()
+        if not name:
+            return None
+        row = self.connection.execute(
+            "SELECT source_signature,model_json FROM player_style_models WHERE player=? COLLATE NOCASE",
+            (name,),
+        ).fetchone()
+        if row is None or (not include_stale
+                           and row["source_signature"] != self._player_style_signature(name)):
+            return None
+        try:
+            model = json.loads(row["model_json"])
+            return model if validate_player_style_model(model) else None
+        except (TypeError, json.JSONDecodeError):
+            return None
+
+    @_database_locked
+    def player_style_signature(self, player: str) -> str:
+        """Snapshot the imported-game set so background training cannot bless stale data."""
+        name = player.strip()
+        if not name:
+            raise ValueError("Choose a player to train.")
+        return self._player_style_signature(name)
+
+    @_database_locked
+    def incremental_player_learning_is_safe(self, player: str, previous_signature: str) -> bool:
+        """Allow online updates only when the signature change is explained by appended games."""
+        name = player.strip()
+        try:
+            parts = previous_signature.split(":")
+            old_count, old_plies, old_max_id = int(parts[0]), int(parts[1]), int(parts[-1])
+        except (AttributeError, TypeError, ValueError):
+            return False
+        current = self.connection.execute("""
+            SELECT COUNT(*) AS games,COALESCE(SUM(move_count),0) AS plies,
+                   COALESCE(MAX(id),0) AS max_id
+            FROM games WHERE white=? COLLATE NOCASE OR black=? COLLATE NOCASE
+        """, (name, name)).fetchone()
+        added = int(current["games"]) - old_count
+        if added <= 0 or int(current["plies"]) < old_plies or int(current["max_id"]) <= old_max_id:
+            return False
+        rows = self.connection.execute("""
+            SELECT COUNT(*) FROM games WHERE id>? AND (white=? COLLATE NOCASE OR black=? COLLATE NOCASE)
+        """, (old_max_id, name, name)).fetchone()
+        return int(rows[0]) == added
+
+    @_database_locked
+    def player_style_source_signature(self, player: str) -> str | None:
+        name = player.strip()
+        if not name:
+            raise ValueError("Choose a player to train.")
+        row = self.connection.execute(
+            "SELECT source_signature FROM player_style_models WHERE player=? COLLATE NOCASE", (name,)
+        ).fetchone()
+        return str(row["source_signature"]) if row else None
+
+    @_database_locked
+    def has_player_style_games_after(self, player: str, game_id: int) -> bool:
+        name = player.strip()
+        if not name or game_id < 0:
+            return False
+        row = self.connection.execute("""
+            SELECT 1 FROM games WHERE id>? AND (white=? COLLATE NOCASE OR black=? COLLATE NOCASE) LIMIT 1
+        """, (game_id, name, name)).fetchone()
+        return row is not None
+
+    @_database_locked
+    def stale_player_style_models(self, limit: int = 2) -> list[str]:
+        """Return a small, oldest-updated-first batch of trained models due for refresh."""
+        if not 1 <= limit <= 10:
+            raise ValueError("Automatic player learning is limited to 1 through 10 models per batch.")
+        rows = self.connection.execute(
+            "SELECT player,source_signature FROM player_style_models ORDER BY updated_at,player COLLATE NOCASE"
+        ).fetchall()
+        stale = []
+        for row in rows:
+            player = str(row["player"])
+            if row["source_signature"] != self._player_style_signature(player):
+                stale.append(player)
+                if len(stale) >= limit:
+                    break
+        return stale
+
+    @_database_locked
+    def player_progress_trend_report(self, player: str, *, window_games: int = 10) -> str:
+        """Compare recent per-game review loss with the preceding sample, using SQL aggregates."""
+        name = player.strip()
+        if not name:
+            raise ValueError("Choose a player name.")
+        if not 2 <= window_games <= 50:
+            raise ValueError("The progress window must contain 2 through 50 games.")
+        rows = self.connection.execute("""
+            SELECT g.id AS game_id,COALESCE(g.date,'') AS game_date,
+                   AVG(r.loss_cp) AS average_loss,
+                   SUM(CASE WHEN r.classification IN (
+                       'Inaccuracy threshold','Mistake threshold','Blunder threshold',
+                       'Missed winning opportunity','Mate evaluation worsened') THEN 1 ELSE 0 END) AS errors,
+                   COUNT(*) AS positions
+            FROM move_reviews r JOIN games g ON g.id=r.game_id
+            WHERE ((g.white=? COLLATE NOCASE AND r.mover='White')
+                OR (g.black=? COLLATE NOCASE AND r.mover='Black'))
+              AND r.depth=(SELECT MAX(r2.depth) FROM move_reviews r2
+                           WHERE r2.game_id=r.game_id AND r2.ply=r.ply)
+            GROUP BY g.id
+            ORDER BY game_date DESC,g.id DESC LIMIT ?
+        """, (name, name, window_games * 2)).fetchall()
+        if len(rows) < 4:
+            return (f"Progress trend for {name}: review at least four of their games to compare "
+                    "recent performance with the earlier baseline.")
+        recent = rows[:window_games]
+        earlier = rows[window_games:window_games * 2]
+        if len(earlier) < 2:
+            return (f"Progress trend for {name}: there are {len(rows)} reviewed games. "
+                    f"Review more games to fill both {window_games}-game comparison windows.")
+
+        def summarize(sample):
+            positions = sum(int(row["positions"]) for row in sample)
+            loss_values = [float(row["average_loss"]) for row in sample if row["average_loss"] is not None]
+            error_count = sum(int(row["errors"]) for row in sample)
+            error_rate = (100.0 * error_count / positions) if positions else 0.0
+            mean_loss = sum(loss_values) / len(loss_values) if loss_values else 0.0
+            return mean_loss, error_rate, positions
+
+        recent_loss, recent_errors, recent_positions = summarize(recent)
+        earlier_loss, earlier_errors, earlier_positions = summarize(earlier)
+        change = recent_loss - earlier_loss
+        if change <= -5:
+            status = "Improving in the recent reviewed sample"
+        elif change >= 5:
+            status = "Recent reviewed games show more average evaluation loss"
+        else:
+            status = "Average evaluation loss is broadly steady across these samples"
+        return (f"Review progress trend for {name}. {status}. "
+                f"Recent: {recent_loss:.0f} centipawns average loss across {recent_positions} reviewed moves; "
+                f"critical-move rate {recent_errors:.1f} percent. Earlier baseline: {earlier_loss:.0f} centipawns "
+                f"across {earlier_positions} reviewed moves; critical-move rate {earlier_errors:.1f} percent. "
+                "This is a descriptive trend from saved engine reviews, not a rating prediction; different opponents, "
+                "time controls, and review depth can affect the comparison.")
+
+    def _player_style_signature(self, player: str) -> str:
+        row = self.connection.execute("""
+            SELECT COUNT(*) AS games,COALESCE(SUM(move_count),0) AS plies,
+                   COALESCE(MAX(imported_at),'') AS newest,COALESCE(MAX(id),0) AS max_id
+            FROM games WHERE white=? COLLATE NOCASE OR black=? COLLATE NOCASE
+        """, (player, player)).fetchone()
+        return f"{row['games']}:{row['plies']}:{row['newest']}:{row['max_id']}"
+
+    @_database_locked
+    def save_player_style_model(self, player: str, model: dict[str, Any], *,
+                                expected_signature: str | None = None,
+                                source_signature_override: str | None = None) -> None:
+        name = player.strip()
+        if not name or not validate_player_style_model(model):
+            raise ValueError("The trained player model is invalid.")
+        signature = self._player_style_signature(name)
+        if expected_signature is not None and signature != expected_signature:
+            raise RuntimeError("The player's imported games changed during training. Retry the model update.")
+        stored_signature = source_signature_override or signature
+        latest = self.connection.execute(
+            "SELECT COALESCE(MAX(id),0) FROM games WHERE white=? COLLATE NOCASE OR black=? COLLATE NOCASE",
+            (name, name),
+        ).fetchone()[0]
+        model = dict(model)
+        model["last_game_id"] = int(model.get("last_game_id") or latest)
+        if model["last_game_id"] > int(latest):
+            raise ValueError("The player model resume point is beyond the latest imported game.")
+        with self.connection:
+            self.connection.execute("""
+                INSERT INTO player_style_models(player,source_signature,model_json,games_trained,positions_trained)
+                VALUES (?,?,?,?,?) ON CONFLICT(player) DO UPDATE SET
+                    source_signature=excluded.source_signature,model_json=excluded.model_json,
+                    games_trained=excluded.games_trained,positions_trained=excluded.positions_trained,
+                    updated_at=CURRENT_TIMESTAMP
+            """, (name, stored_signature, json.dumps(model, separators=(",", ":")),
+                  int(model.get("games", 0)), int(model.get("positions", 0))))
+
+    @_database_locked
+    def opponent_style_move(self, opponent: str, fen: str, mover_color: str) -> dict[str, Any] | None:
+        """Return the most frequent legal historical move for this exact position.
+
+        This is a transparent local frequency model, not machine learning. It
+        uses the opponent's imported games and returns None when the position
+        has not occurred, allowing the caller to fall back to Stockfish.
+        """
+        name = opponent.strip()
+        if not name or mover_color not in {"white", "black"}:
+            raise ValueError("Choose a player and a valid bot color for style preparation.")
+        key = _position_key(fen)
+        pattern = f"{key} *"
+        rows = self.connection.execute("""
+            SELECT m.san,COUNT(*) AS frequency,COUNT(DISTINCT m.game_id) AS games
+            FROM games g JOIN moves m ON m.game_id=g.id
+            WHERE ((?='white' AND g.white=? COLLATE NOCASE AND (
+                       (g.initial_fen LIKE '% w %' AND m.ply%2=1) OR
+                       (g.initial_fen LIKE '% b %' AND m.ply%2=0))) OR
+                   (?='black' AND g.black=? COLLATE NOCASE AND (
+                       (g.initial_fen LIKE '% w %' AND m.ply%2=0) OR
+                       (g.initial_fen LIKE '% b %' AND m.ply%2=1)))) AND (
+                (m.ply=1 AND g.initial_fen GLOB ?) OR
+                EXISTS (SELECT 1 FROM moves prior WHERE prior.game_id=m.game_id
+                        AND prior.ply=m.ply-1 AND prior.fen GLOB ?)
+            )
+            GROUP BY m.san ORDER BY frequency DESC,m.san LIMIT 1
+        """, (mover_color, name, mover_color, name, pattern, pattern)).fetchone()
+        if not rows:
+            return None
+        return {"san": rows["san"], "frequency": int(rows["frequency"]),
+                "games": int(rows["games"])}
 
     @_database_locked
     def delete_duplicate_games(self, groups: list[list[int]]) -> int:

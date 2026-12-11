@@ -6,6 +6,7 @@ import importlib.metadata
 import importlib.util
 import platform
 import sqlite3
+import sys
 from pathlib import Path
 from typing import Any
 

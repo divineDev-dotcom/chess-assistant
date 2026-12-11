@@ -21,9 +21,16 @@ jobs:
         with:
           path: build/voice-cache
           key: voice-models-piper-hfc-female-medium-v1-vosk-small-en-us-0.15
+      - uses: actions/cache@v4
+        with:
+          path: |
+            build/maia3/venv
+            build/maia3-dist
+          key: maia3-cpu-uci-v1-1e13597c42d4858b7cfd7cfdae01e297263364b2-${{ runner.os }}-py311
       - run: python -m pip install -e ".[dev,standalone]"
       - run: python -m pytest
       - run: python -m compileall -q src tools
+      - run: pwsh -File tools/build_maia3_uci.ps1
       - run: python tools/build_standalone.py
       - uses: actions/upload-artifact@v4
         with:
