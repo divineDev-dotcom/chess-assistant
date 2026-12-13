@@ -37,10 +37,10 @@ def write_text_pdf(text: str, destination: str | Path) -> Path:
         commands = ["BT", "/F1 10 Tf", "48 756 Td", "13 TL"]
         for line in page:
             commands.extend([f"{pdf_string(line).decode('latin-1')} Tj", "T*"])
-        commands.extend([f"0 -8 Td", f"/F1 8 Tf", f"(Page {number} of {len(page_lines)}) Tj", "ET"])
+        commands.extend(["0 -8 Td", "/F1 8 Tf", f"(Page {number} of {len(page_lines)}) Tj", "ET"])
         stream = "\n".join(commands).encode("latin-1")
         objects.append(
-            f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
             f"/Resources << /Font << /F1 3 0 R >> >> /Contents {stream_id} 0 R >>".encode("ascii")
         )
         objects.append(b"<< /Length " + str(len(stream)).encode("ascii") + b" >>\nstream\n" + stream + b"\nendstream")

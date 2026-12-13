@@ -2525,7 +2525,7 @@ def _window_palette_commands(frame, owner):
 
 def _command_palette_context(owner, main_frame):
     """Return a concise live status snapshot for the command palette's read-only context pane."""
-    rows = [f"Application: Chess Assistant", f"Current view: {type(owner).__name__.removesuffix('Dialog')}"]
+    rows = ["Application: Chess Assistant", f"Current view: {type(owner).__name__.removesuffix('Dialog')}"]
     board = getattr(owner, "board_state", None)
     if isinstance(board, chess.Board):
         board = board.copy()
@@ -4830,7 +4830,6 @@ class ChessFrame(AccessibleFrame):
          realtime, record_broadcast_game) = dialog.get_values()
         dialog.Destroy()
         announcement_mode = self.database.get_setting("lichess.live_announcement_mode", "every_move")
-        spectator_analysis = _spectator_analysis_enabled(self.database)
         if realtime and not token:
             wx.MessageBox("Save a Lichess API token with board:play scope before using real-time positions.",
                           "Real-time Lichess positions", wx.OK | wx.ICON_INFORMATION, self)
@@ -5548,7 +5547,7 @@ class ChessFrame(AccessibleFrame):
                     )
                     updated.append((name, model["games"], model["positions"]))
                     more_data = more_data or has_more
-                except Exception as exc:
+                except Exception:
                     log.exception("Automatic local learning failed for %s", name)
                     skipped.append(name)
             if updated and not skipped:
@@ -9240,7 +9239,6 @@ class PlayStockfishFrame(AccessibleFrame):
         ready = threading.Event()
         self._announce("Opening the microphone. Wait for the listening cue, then say a move.")
         try:
-            import ctypes
             key_code = self.GetParent()._windows_hotkey_parts(
                 self.database.get_setting("keyboard.global.voice_move", WINDOWS_SHORTCUT_DEFAULTS["voice_move"])
             )[1]
@@ -9302,8 +9300,6 @@ class PlayStockfishFrame(AccessibleFrame):
             return
         if self._local_position_analysis_cancel is not None:
             self._local_position_analysis_cancel.set()
-        source = chess.square_name(move.from_square)
-        destination = chess.square_name(move.to_square)
         self._selected_square = None
         san = self.board_state.san(move)
         self.board_state.push(move)
@@ -12866,7 +12862,6 @@ class ManualRecordingDialog(AccessibleDialog):
         if wx.Window.FindFocus() not in self.board.squares.values():
             event.Skip()
             return
-        key = event.GetKeyCode()
         if self._dispatch_recording_shortcut(event):
             return
         event.Skip()
@@ -15837,7 +15832,6 @@ class ChessLessonsDialog(AccessibleDialog):
         lesson = lesson or self._selected_lesson()
         if not lesson:
             return
-        index = LESSONS.index(lesson)
         previous_id = previous_lesson_id(lesson["id"])
         if previous_id and not self.progress[previous_id]["completed"]:
             self._announce("Complete the previous lesson first.")
