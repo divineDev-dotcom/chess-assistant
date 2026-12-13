@@ -89,6 +89,8 @@ On the local Stockfish play board, Ctrl+K directly starts analysis, requests the
 
 In **Study tools**, Ctrl+K searches puzzle fetch/practice/hints, Masters and local-library lookups, book import/position/line actions, and study bookmarks. The read-only context pane includes the current FEN field. Actions that require a loaded puzzle, parsed book position, line, or bookmark stay visible but are marked unavailable until that content is ready.
 
+On the active Lichess puzzle practice board, **H** gives progressively clearer hints and **Shift+H** reveals the full solution line while marking its first move on the current board. Neither command exits practice or plays a move. Both actions are also listed in that board's **Ctrl+K** command palette.
+
 On the dashboard, Ctrl+K also lists its quick actions (Teach me, Study tools, import, repertoire, opening performance, training, Chess intelligence, engine play, Lichess monitoring, and tournament desk). Choosing one closes the dashboard and opens that workspace.
 
 Within modal workspaces, Ctrl+K adds their direct actions: Teach me starts the selected lesson; Training generates, practices, opens source games, or deletes exercises; repertoire adds, practices, edits notes, or deletes lines; Tournament manages events, rounds, matches, reviews, and opponent preparation. Opening Explorer, the theoretical opening browser, opponent-style training, and position search also expose their main actions. Selection-dependent commands are marked unavailable until an item is selected. Actions that close the current workspace, such as finishing practice or leaving a recording, close the command center first so focus returns cleanly to the parent window.

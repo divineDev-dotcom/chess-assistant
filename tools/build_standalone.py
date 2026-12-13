@@ -200,6 +200,33 @@ def _write_release_archive(app_dir: Path, archive: Path) -> None:
                 package.write(path, (Path("ChessAssistant") / path.relative_to(app_dir)).as_posix())
 
 
+def _verify_standalone_bundle(app_dir: Path) -> None:
+    """Fail packaging early if required runtime files were not collected."""
+    required = [
+        app_dir / "ChessAssistant.exe",
+        app_dir / "_internal" / "chess_assistant" / "openings_data" / "a.tsv",
+        app_dir / "_internal" / "chess_assistant" / "openings_data" / "b.tsv",
+        app_dir / "_internal" / "chess_assistant" / "openings_data" / "c.tsv",
+        app_dir / "_internal" / "chess_assistant" / "openings_data" / "d.tsv",
+        app_dir / "_internal" / "chess_assistant" / "openings_data" / "e.tsv",
+        app_dir / "_internal" / "Stockfish" / "stockfish.exe",
+        app_dir / "_internal" / "Maia3" / "maia3-uci.exe",
+        app_dir / "_internal" / "VoiceModels" / "en_US-hfc_female-medium.onnx",
+        app_dir / "_internal" / "VoiceModels" / "en_US-hfc_female-medium.onnx.json",
+        app_dir / "_internal" / "VoiceModels" / "vosk-model-small-en-us-0.15" / "am" / "final.mdl",
+        app_dir / "_internal" / "chess_assistant" / "assets" / "sounds" / "KENNEY_ATTRIBUTION.txt",
+        app_dir / "_internal" / "chess_assistant" / "assets" / "sounds" / "soft_wood_Move.wav",
+        app_dir / "_internal" / "chess_assistant" / "assets" / "sounds" / "bright_clicks_Move.wav",
+        app_dir / "_internal" / "chess_assistant" / "assets" / "sounds" / "retro_arcade_Move.wav",
+    ]
+    missing = [str(path.relative_to(app_dir)) for path in required if not path.is_file()]
+    pydantic_extensions = list((app_dir / "_internal" / "pydantic_core").glob("_pydantic_core*.pyd"))
+    if not pydantic_extensions:
+        missing.append("_internal/pydantic_core/_pydantic_core*.pyd")
+    if missing:
+        raise SystemExit("Standalone bundle is incomplete; missing: " + ", ".join(missing))
+
+
 def main() -> None:
     if sys.platform != "win32":
         raise SystemExit("Build the portable desktop package on Windows; wxPython binaries are platform-specific.")
@@ -237,19 +264,27 @@ def main() -> None:
         raise SystemExit(f"Release tag {release_tag!r} does not match project version {version!r}.")
     output_dir = args.output_dir.resolve()
     app_dir = output_dir / "ChessAssistant"
-    output_dir.mkdir(exist_ok=True)
-    shutil.rmtree(app_dir, ignore_errors=True)
+    archive = output_dir / f"ChessAssistant-{version}-windows-x64.zip"
+    output_dir.mkdir(parents=True, exist_ok=True)
+    if app_dir.exists() or archive.exists():
+        raise SystemExit(
+            f"Refusing to overwrite an existing app or archive in {output_dir}. Choose a fresh --output-dir; "
+            "the existing files may belong to a running application or an earlier build."
+        )
     with tempfile.TemporaryDirectory(prefix="chess-assistant-build-") as temporary:
         temp = Path(temporary)
+        staging_dist = temp / "dist"
+        staging_dist.mkdir()
         _stage_stockfish(temp / "Stockfish")
         _stage_voice_models(temp / "VoiceModels")
         _stage_nvda_controller_client(temp / "Accessibility")
         command = [
             sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", "--onedir", "--windowed",
-            "--name", "ChessAssistant", "--distpath", str(output_dir),
+            "--name", "ChessAssistant", "--distpath", str(staging_dist),
             "--workpath", str(temp / "work"), "--specpath", str(temp),
             "--paths", str(ROOT / "src"), "--collect-data", "chess_assistant",
-            "--collect-submodules", "openai", "--collect-all", "tzdata",
+            "--collect-submodules", "openai", "--collect-all", "pydantic", "--collect-all", "pydantic_core",
+            "--hidden-import", "pydantic_core._pydantic_core", "--collect-all", "tzdata",
             "--hidden-import", piper_voice_module, "--collect-data", piper_package,
             "--collect-all", "vosk", "--collect-all", "sounddevice",
             "--collect-all", "_sounddevice_data", "--add-data",
@@ -261,12 +296,17 @@ def main() -> None:
             str(ROOT / "tools" / "standalone_entry.py"),
         ]
         subprocess.run(command, cwd=ROOT, check=True)
-    if not (app_dir / "ChessAssistant.exe").is_file():
-        raise SystemExit("PyInstaller completed without creating ChessAssistant.exe.")
-    _stage_maia3(app_dir)
-    _stage_documentation(app_dir)
-    archive = output_dir / f"ChessAssistant-{version}-windows-x64.zip"
-    _write_release_archive(app_dir, archive)
+        staged_app = staging_dist / "ChessAssistant"
+        if not (staged_app / "ChessAssistant.exe").is_file():
+            raise SystemExit("PyInstaller completed without creating ChessAssistant.exe.")
+        _stage_maia3(staged_app)
+        _stage_documentation(staged_app)
+        _verify_standalone_bundle(staged_app)
+        staged_archive = temp / archive.name
+        _write_release_archive(staged_app, staged_archive)
+        # Publish only after the executable, required runtime assets, and ZIP validate.
+        shutil.move(str(staged_app), str(app_dir))
+        shutil.move(str(staged_archive), str(archive))
     print(archive)
 
 

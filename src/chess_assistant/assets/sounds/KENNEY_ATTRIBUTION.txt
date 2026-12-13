@@ -1,0 +1,6 @@
+Kenney UI SFX Set (selected variations)
+Author: Kenney Vleugels (Kenney.nl)
+Source pack: https://kenney.nl/assets/ui-audio
+Source mirror: https://github.com/Calinou/kenney-ui-audio
+License: Creative Commons Zero (CC0 1.0), as included in KENNEY_CC0_LICENSE.txt.
+The WAV files are unchanged; the application maps different source clips to chess events for the Soft Wood, Bright Clicks, and Retro Arcade themes.

@@ -911,6 +911,29 @@ WINDOWS_SHORTCUT_LABELS = {
     "commentary_toggle": "Toggle live AI commentary",
 }
 
+SOUND_THEME_CHOICES = (
+    ("Lichess Classic", "lichess"),
+    ("Soft Wood", "soft_wood"),
+    ("Bright Clicks", "bright_clicks"),
+    ("Retro Arcade", "retro_arcade"),
+)
+_ACTIVE_SOUND_THEME = "lichess"
+_SOUND_THEME_FILES = {
+    "lichess": {"Move": "Move.wav", "Capture": "Capture.wav", "Check": "Check.wav",
+                "Victory": "Victory.wav", "Error": "Error.wav", "GenericNotify": "GenericNotify.wav"},
+    "soft_wood": {"Move": "soft_wood_Move.wav", "Capture": "soft_wood_Capture.wav", "Check": "soft_wood_Check.wav",
+                  "Victory": "soft_wood_Victory.wav", "Error": "soft_wood_Error.wav", "GenericNotify": "soft_wood_GenericNotify.wav"},
+    "bright_clicks": {"Move": "bright_clicks_Move.wav", "Capture": "bright_clicks_Capture.wav", "Check": "bright_clicks_Check.wav",
+                      "Victory": "bright_clicks_Victory.wav", "Error": "bright_clicks_Error.wav", "GenericNotify": "bright_clicks_GenericNotify.wav"},
+    "retro_arcade": {"Move": "retro_arcade_Move.wav", "Capture": "retro_arcade_Capture.wav", "Check": "retro_arcade_Check.wav",
+                     "Victory": "retro_arcade_Victory.wav", "Error": "retro_arcade_Error.wav", "GenericNotify": "retro_arcade_GenericNotify.wav"},
+}
+
+
+def _sound_file(name: str) -> Path:
+    theme = _SOUND_THEME_FILES.get(_ACTIVE_SOUND_THEME, _SOUND_THEME_FILES["lichess"])
+    return Path(__file__).parent / "assets" / "sounds" / theme.get(name, "GenericNotify.wav")
+
 
 def _play_chess_move_sound(board: chess.Board, move: chess.Move, was_capture: bool) -> None:
     """Play an asynchronously loaded Lichess SFX on Windows."""
@@ -922,7 +945,7 @@ def _play_chess_move_sound(board: chess.Board, move: chess.Move, was_capture: bo
         name = "Capture"
     else:
         name = "Move"
-    path = Path(__file__).parent / "assets" / "sounds" / f"{name}.wav"
+    path = _sound_file(name)
     try:
         import winsound
 
@@ -933,7 +956,7 @@ def _play_chess_move_sound(board: chess.Board, move: chess.Move, was_capture: bo
 
 def _play_ui_sound(name: str) -> None:
     """Play short packaged UI feedback asynchronously."""
-    path = Path(__file__).parent / "assets" / "sounds" / f"{name}.wav"
+    path = _sound_file(name)
     try:
         import winsound
         winsound.PlaySound(str(path), winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_NODEFAULT)
@@ -1031,6 +1054,12 @@ def _practice_board_shortcut(dialog, event) -> bool:
         if shortcut in {"h", "shift+h"}:
             dialog._announce_lesson_hint()
             return True
+    elif hasattr(dialog, "solution_san") and shortcut in {"h", "shift+h"}:
+        if shortcut == "h":
+            dialog._give_puzzle_hint()
+        else:
+            dialog._reveal_puzzle_solution()
+        return True
     if _board_shortcut_matches(dialog.database, "command_palette", shortcut):
         _open_command_palette(dialog)
         return True
@@ -1290,6 +1319,8 @@ def _board_palette_commands(owner, *, coach_setup=None):
         ("Fetch Lichess puzzle", "_fetch_puzzle", (None,), "Fetch the entered puzzle or daily puzzle and save it to training."),
         ("Practice current puzzle", "_practice_puzzle", (None,), "Open the loaded puzzle on the accessible practice board."),
         ("Give puzzle hint", "_give_hint", (None,), "Read a progressive hint for the loaded puzzle."),
+        ("Hint on practice board", "_give_puzzle_hint", (), "Read a progressive hint without leaving the puzzle board. Shortcut: H."),
+        ("Show puzzle solution", "_reveal_puzzle_solution", (), "Show the complete solution line and mark its first move on this board. Shortcut: Shift+H."),
         ("Look up Masters and library games", "_lookup_masters", (None,), "Compare the entered position with Masters and your imported games."),
         ("Open selected Masters game", "_open_masters_move", (None,), "Open the selected Masters database game for review."),
         ("Open selected local game", "_open_local_move", (None,), "Open the selected imported game for review."),
@@ -1459,6 +1490,10 @@ def _board_palette_commands(owner, *, coach_setup=None):
             return None
 
         shortcut = ""
+        if method_name == "_give_puzzle_hint":
+            shortcut = "h"
+        elif method_name == "_reveal_puzzle_solution":
+            shortcut = "shift+h"
         shortcut_action = board_shortcut_actions.get(method_name)
         if shortcut_action and shortcut_database is not None:
             configured = shortcut_database.get_setting(
@@ -2829,6 +2864,9 @@ class ChessFrame(AccessibleFrame):
             log.debug("Could not determine main-window display work area", exc_info=True)
         super().__init__(None, title="Chess Assistant — Chess Library", size=initial_size)
         self.database = database
+        global _ACTIVE_SOUND_THEME
+        saved_sound_theme = database.get_setting("sound.theme", "lichess")
+        _ACTIVE_SOUND_THEME = saved_sound_theme if saved_sound_theme in _SOUND_THEME_FILES else "lichess"
         self._accessibility_output = WindowsAccessibilityOutput()
         self._accessibility_output.on_speech_error = self._on_piper_speech_error
         self._registered_windows_hotkeys = []
@@ -2875,7 +2913,7 @@ class ChessFrame(AccessibleFrame):
         panel.SetScrollRate(0, 14)
         self.main_scroll_area = panel
         root = wx.BoxSizer(wx.VERTICAL)
-        title_row = wx.BoxSizer(wx.HORIZONTAL)
+        title_row = wx.BoxSizer(wx.VERTICAL)
         title_stack = wx.BoxSizer(wx.VERTICAL)
         heading = wx.StaticText(panel, label="Chess Assistant")
         heading.SetName("Chess Assistant professional chess workspace")
@@ -2893,11 +2931,11 @@ class ChessFrame(AccessibleFrame):
         )
         scroll_hint.SetName("Keyboard instructions for scrolling the main workspace and searching all commands")
         title_stack.Add(scroll_hint, 0, wx.TOP, 3)
-        title_row.Add(title_stack, 1, wx.ALIGN_CENTER_VERTICAL)
+        title_row.Add(title_stack, 0, wx.EXPAND)
         self.dashboard_button = wx.Button(panel, label="Workspace dashboard")
         self.dashboard_button.SetName("Open workspace dashboard and current chess activity")
         self.dashboard_button.Bind(wx.EVT_BUTTON, self._show_dashboard)
-        title_row.Add(self.dashboard_button, 0, wx.ALIGN_CENTER_VERTICAL | wx.LEFT, 10)
+        title_row.Add(self.dashboard_button, 0, wx.ALIGN_RIGHT | wx.TOP, 8)
         root.Add(title_row, 0, wx.EXPAND | wx.ALL, 14)
         library_heading = wx.StaticText(panel, label="LIBRARY OVERVIEW")
         library_heading.SetName("Library overview section heading")
@@ -2941,32 +2979,38 @@ class ChessFrame(AccessibleFrame):
         find_heading = wx.StaticText(panel, label="FIND AND ORGANIZE GAMES")
         find_heading.SetName("Find and organize games section heading")
         root.Add(find_heading, 0, wx.LEFT | wx.RIGHT | wx.TOP, 8)
-        controls = wx.BoxSizer(wx.HORIZONTAL)
+        search_controls = wx.BoxSizer(wx.HORIZONTAL)
         self.search = wx.TextCtrl(panel, style=wx.TE_PROCESS_ENTER)
-        self.search.SetName("Search games by player or opening")
-        self.search.SetHint("Search games by player or opening")
+        self.search.SetName("Search games by player, opening, or ECO code")
+        self.search.SetHint("Search by player, opening, or ECO code")
         self.search.Bind(wx.EVT_TEXT_ENTER, self._search_games)
-        controls.Add(self.search, 1, wx.RIGHT, 8)
+        search_controls.Add(self.search, 1, wx.RIGHT, 8)
         filters_button = wx.Button(panel, label="Filters…")
         filters_button.SetName("Filter saved games by results, rating, date, review status, tags, and tournament")
         filters_button.Bind(wx.EVT_BUTTON, self._configure_game_filters)
-        controls.Add(filters_button, 0, wx.RIGHT, 6)
+        search_controls.Add(filters_button, 0)
+        root.Add(search_controls, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 10)
+        controls = wx.GridSizer(rows=0, cols=4, vgap=4, hgap=8)
+        self._main_library_action_grid = controls
         self.clear_filters_button = wx.Button(panel, label="Clear filters")
         self.clear_filters_button.SetName("Remove saved-game filters while keeping the text search")
         self.clear_filters_button.Bind(wx.EVT_BUTTON, self._clear_game_filters)
         self.clear_filters_button.Disable()
-        controls.Add(self.clear_filters_button, 0, wx.RIGHT, 6)
+        controls.Add(self.clear_filters_button, 0, wx.EXPAND)
         self.reviewed_games_button = wx.Button(panel, label="Reviewed games")
         self.reviewed_games_button.SetName("Show games with a saved Stockfish move review")
         self.reviewed_games_button.Bind(wx.EVT_BUTTON, self._show_reviewed_games)
-        controls.Add(self.reviewed_games_button, 0, wx.RIGHT, 6)
+        controls.Add(self.reviewed_games_button, 0, wx.EXPAND)
         self.import_button = wx.Button(panel, label="Import PGN…")
         self.import_button.Bind(wx.EVT_BUTTON, self._import_pgn)
-        controls.Add(self.import_button, 0)
+        controls.Add(self.import_button, 0, wx.EXPAND)
         compare_players_button = wx.Button(panel, label="Compare players…")
         compare_players_button.SetName("Compare two players across games in the library")
         compare_players_button.Bind(wx.EVT_BUTTON, self._compare_players)
-        controls.Add(compare_players_button, 0, wx.LEFT, 8)
+        controls.Add(compare_players_button, 0, wx.EXPAND)
+        self._main_library_action_cell_width = max(
+            1, (controls.CalcMin()[0] - 8 * 3) // 4
+        )
         root.Add(controls, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 10)
         self.filter_summary = wx.StaticText(panel, label="Active filters: none.")
         self.filter_summary.SetName("Current saved-game filters and search summary")
@@ -2974,7 +3018,8 @@ class ChessFrame(AccessibleFrame):
         workspace_heading = wx.StaticText(panel, label="WORKSPACES")
         workspace_heading.SetName("Chess workspaces grouped by learning, play, and preparation")
         root.Add(workspace_heading, 0, wx.LEFT | wx.RIGHT | wx.TOP, 8)
-        workspace_grid = wx.WrapSizer(wx.HORIZONTAL)
+        workspace_grid = wx.GridSizer(rows=0, cols=2, vgap=8, hgap=8)
+        self._main_workspace_grid = workspace_grid
         self.main_workspace_action_buttons = {}
         self.workspace_action_groups = {}
         for group_name, items in (
@@ -2994,25 +3039,28 @@ class ChessFrame(AccessibleFrame):
         ):
             group = wx.StaticBoxSizer(wx.VERTICAL, panel, group_name)
             group.GetStaticBox().SetName(f"Main-window workspace group: {group_name}")
-            actions = wx.WrapSizer(wx.HORIZONTAL)
+            actions = wx.GridSizer(rows=0, cols=2, vgap=4, hgap=6)
             group_buttons = []
             for label, accessible_name, handler in items:
                 button = wx.Button(group.GetStaticBox(), label=label)
                 button.SetName(accessible_name)
                 button.Bind(wx.EVT_BUTTON, handler)
-                actions.Add(button, 0, wx.RIGHT | wx.BOTTOM, 6)
+                actions.Add(button, 0, wx.EXPAND)
                 self.main_workspace_action_buttons[label] = button
                 group_buttons.append(button)
             group.Add(actions, 0, wx.ALL | wx.EXPAND, 5)
-            workspace_grid.Add(group, 1, wx.EXPAND | wx.BOTTOM, 8)
+            workspace_grid.Add(group, 1, wx.EXPAND)
             self.workspace_action_groups[group_name] = tuple(group_buttons)
+        self._main_workspace_group_min_width = max(
+            (group.CalcMin()[0] for group in workspace_grid.GetChildren() if group.IsSizer()), default=1
+        )
         root.Add(workspace_grid, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
         games_heading = wx.StaticText(panel, label="YOUR GAMES")
         games_heading.SetName("Your saved games section heading")
         root.Add(games_heading, 0, wx.LEFT | wx.RIGHT | wx.TOP, 8)
         self.games = wx.ListCtrl(panel, style=wx.LC_REPORT)
         self.games.SetName("Saved chess games")
-        self.games.SetMinSize((600, 180))
+        self.games.SetMinSize((320, 180))
         for index, (label, width) in enumerate((("White", 150), ("Black", 150), ("Date", 100),
                                                  ("Result", 80), ("Opening", 220), ("Tags", 180))):
             self.games.InsertColumn(index, label, width=width)
@@ -3028,7 +3076,7 @@ class ChessFrame(AccessibleFrame):
                    "Ctrl+Shift+G organizes; Ctrl+Shift+E exports; Ctrl+Shift+T prepares for an opponent."),
         )
         self.library_action_shortcut_help.SetName("Keyboard shortcuts for selected game actions")
-        self.library_action_shortcut_help.Wrap(600)
+        self.library_action_shortcut_help.Wrap(460)
         selection_actions.Add(self.library_action_shortcut_help, 0, wx.ALL, 6)
         self.selection_summary = wx.StaticText(selection_actions.GetStaticBox(), label="No games selected")
         self.selection_summary.SetName("Number of selected games and available library actions")
@@ -3076,6 +3124,9 @@ class ChessFrame(AccessibleFrame):
         root.Add(self.status, 0, wx.EXPAND | wx.ALL, 10)
         panel.SetSizer(root)
         panel.FitInside()
+        panel.Bind(wx.EVT_SIZE, self._on_main_workspace_size)
+        self.Bind(wx.EVT_SIZE, self._on_main_workspace_size)
+        self._update_main_workspace_responsive_layout()
         menu_bar = wx.MenuBar()
         file_menu = wx.Menu()
         library_menu = wx.Menu()
@@ -3998,6 +4049,36 @@ class ChessFrame(AccessibleFrame):
             self.status.SetLabel("There is no recommended next action in the current library state.")
             return
         action(None)
+
+    def _update_main_workspace_responsive_layout(self):
+        """Reflow the library home controls to the current usable width."""
+        panel = getattr(self, "main_scroll_area", None)
+        if panel is None or not hasattr(self, "_main_library_action_grid"):
+            return
+        panel_width = panel.GetClientSize().width
+        width = max(1, panel_width if panel_width > 0 else self.GetClientSize().width)
+        action_cell_width = max(1, self._main_library_action_cell_width)
+        usable_action_width = max(1, width - 28)  # reserve the library row's left/right padding
+        action_columns = max(1, min(4, (usable_action_width + 8) // (action_cell_width + 8)))
+        changed = self._main_library_action_grid.GetCols() != action_columns
+        if changed:
+            self._main_library_action_grid.SetCols(action_columns)
+
+        group_width = max(1, self._main_workspace_group_min_width)
+        workspace_columns = 2 if width >= 2 * group_width + 24 else 1
+        if self._main_workspace_grid.GetCols() != workspace_columns:
+            self._main_workspace_grid.SetCols(workspace_columns)
+            changed = True
+
+        help_width = max(260, min(600, width - 100))
+        self.library_action_shortcut_help.Wrap(help_width)
+        if changed:
+            panel.Layout()
+            panel.FitInside()
+
+    def _on_main_workspace_size(self, event):
+        wx.CallAfter(self._update_main_workspace_responsive_layout)
+        event.Skip()
 
     def _search_games(self, _event=None):
         self._game_library_page = 0
@@ -12703,7 +12784,7 @@ class GeneralSettingsDialog(AccessibleDialog):
     """Persist startup destination and commonly used announcement preferences."""
 
     def __init__(self, parent, database):
-        super().__init__(parent, title="General settings", size=(580, 390))
+        super().__init__(parent, title="General settings", size=(620, 450))
         panel = wx.Panel(self)
         root = wx.BoxSizer(wx.VERTICAL)
         grid = wx.FlexGridSizer(cols=2, vgap=10, hgap=12)
@@ -12722,6 +12803,15 @@ class GeneralSettingsDialog(AccessibleDialog):
         grid.Add(self.startup_view, 1, wx.EXPAND)
 
         root.Add(grid, 0, wx.ALL | wx.EXPAND, 12)
+        root.Add(wx.StaticText(panel, label="Chess and interface sound theme"), 0, wx.LEFT | wx.RIGHT | wx.TOP, 12)
+        self.sound_theme = wx.Choice(panel, choices=[label for label, _value in SOUND_THEME_CHOICES])
+        self.sound_theme.SetName("Chessboard and application sound theme")
+        saved_theme = database.get_setting("sound.theme", "lichess")
+        theme_values = [value for _label, value in SOUND_THEME_CHOICES]
+        self.sound_theme.SetSelection(theme_values.index(saved_theme) if saved_theme in theme_values else 0)
+        root.Add(self.sound_theme, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 12)
+        root.Add(wx.StaticText(panel, label="Themes change move, capture, check, completion, error, and interface sounds."),
+                 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 12)
         self.position_style = wx.Choice(panel, choices=[
             "Full piece list", "Compact side and piece-count summary", "Read rank by rank",
             "Read file by file", "Attacked pieces, empty squares, and king safety",
@@ -12759,6 +12849,11 @@ class GeneralSettingsDialog(AccessibleDialog):
         panel.SetSizer(root)
 
     def save(self, database):
+        global _ACTIVE_SOUND_THEME
+        theme_values = [value for _label, value in SOUND_THEME_CHOICES]
+        selected = self.sound_theme.GetSelection()
+        _ACTIVE_SOUND_THEME = theme_values[selected] if 0 <= selected < len(theme_values) else "lichess"
+        database.set_setting("sound.theme", _ACTIVE_SOUND_THEME)
         database.set_setting("general.language", "en")
         database.set_setting("general.startup_view", "dashboard" if self.startup_view.GetSelection() == 1 else "library")
         styles = ("full", "summary", "ranks", "files", "threats")
@@ -15667,6 +15762,7 @@ class TrainingExerciseDialog(AccessibleDialog):
     def __init__(self, parent, item, database):
         super().__init__(parent, title="Practice chess exercise", size=(740, 760))
         self.item = item
+        self.solution_san = list(item.get("solution_san", []))
         self.database = database
         try:
             self.position = chess.Board(item["fen"])
@@ -15683,6 +15779,7 @@ class TrainingExerciseDialog(AccessibleDialog):
         self.started = time.monotonic()
         self.source_square = None
         self.finished = False
+        self._hint_level = 0
         panel = wx.Panel(self)
         root = wx.BoxSizer(wx.VERTICAL)
         self.prompt_label = wx.StaticText(panel, label=item["prompt"])
@@ -15712,7 +15809,46 @@ class TrainingExerciseDialog(AccessibleDialog):
         self.board.squares[self.board._cursor_square].SetFocus()
 
     def _handle_board_shortcut(self, event):
+        shortcut = _event_shortcut(event)
+        if shortcut == "h":
+            self._give_puzzle_hint()
+            return True
+        if shortcut == "shift+h":
+            self._reveal_puzzle_solution()
+            return True
         return _practice_board_shortcut(self, event)
+
+    def _give_puzzle_hint(self):
+        if self.finished:
+            self._announce("This puzzle is complete. Review the solution with Shift+H.")
+            return
+        try:
+            move = self.position.parse_san(self.item["solution_san"][0])
+            piece = self.position.piece_at(move.from_square)
+            piece_name = chess.piece_name(piece.piece_type) if piece else "piece"
+        except (ValueError, IndexError, KeyError, TypeError):
+            self._announce("A hint is unavailable because this puzzle solution is invalid.")
+            return
+        messages = (
+            f"Hint 1: Look for a forcing move with your {piece_name}.",
+            f"Hint 2: The {piece_name} starts on {chess.square_name(move.from_square)}.",
+            f"Hint 3: The destination is {chess.square_name(move.to_square)}.",
+        )
+        self._announce(messages[min(self._hint_level, len(messages) - 1)])
+        self._hint_level = min(self._hint_level + 1, len(messages) - 1)
+
+    def _reveal_puzzle_solution(self):
+        try:
+            board = self.position.copy()
+            san_line = list(self.item["solution_san"])
+            first_move = board.parse_san(san_line[0])
+            for san in san_line:
+                board.push_san(san)
+        except (ValueError, IndexError, KeyError, TypeError):
+            self._announce("The saved puzzle solution is invalid and cannot be shown.")
+            return
+        self.board.set_annotation_marks(arrows=[(first_move.from_square, first_move.to_square, "green")])
+        self._announce("Solution: " + ", then ".join(san_line) + ". The first move is marked on the board.")
 
     def _announce(self, text):
         self.status.SetValue(text)

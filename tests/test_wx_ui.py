@@ -152,6 +152,14 @@ def test_main_library_controls_are_named_and_available_from_command_center(tmp_p
     frame.Layout()
     scroll_area.FitInside()
     assert scroll_area.GetSizer().CalcMin()[0] <= scroll_area.GetClientSize()[0]
+    frame.SetSize((552, 560))
+    frame.Layout()
+    scroll_area.FitInside()
+    _app.Yield()
+    frame._update_main_workspace_responsive_layout()
+    assert frame._main_library_action_grid.GetCols() <= 3
+    assert frame._main_workspace_grid.GetCols() == 1
+    assert scroll_area.GetSizer().CalcMin()[0] <= scroll_area.GetClientSize()[0]
     min_width = scroll_area.GetSizer().CalcMin()[0]
     frame.status.SetLabel("Long status and error message. " * 40)
     scroll_area.FitInside()
@@ -705,8 +713,8 @@ def test_library_keyboard_entry_points_have_accessible_names(tmp_path):
     database = GameDatabase(tmp_path / "accessible-library.sqlite3")
     frame = ChessFrame(database)
 
-    assert frame.search.GetName() == "Search games by player or opening"
-    assert frame.search.GetHint() == "Search games by player or opening"
+    assert frame.search.GetName() == "Search games by player, opening, or ECO code"
+    assert frame.search.GetHint() == "Search by player, opening, or ECO code"
     assert frame.import_button.GetLabelText() == "Import PGN…"
     assert frame.games.GetName() == "Saved chess games"
     assert [frame.games.GetColumn(i).GetText() for i in range(frame.games.GetColumnCount())] == [
@@ -821,7 +829,7 @@ def test_accessible_frames_and_dialogs_construct_without_showing(tmp_path, monke
     frame.Show()
     app.Yield()
     assert frame.games.GetItemCount() == 1
-    assert frame.search.GetName() == "Search games by player or opening"
+    assert frame.search.GetName() == "Search games by player, opening, or ECO code"
     assert frame.search.HasFocus()
     assert not frame.open_selected_button.IsEnabled()
     assert not frame._selection_menu_items["report"].IsEnabled()
@@ -1547,6 +1555,50 @@ def test_dashboard_command_center_includes_all_workspace_quick_actions(tmp_path)
     assert "Resume recording" in quick_actions
     dashboard.Destroy()
     frame.Destroy()
+    database.close()
+    wx.App.GetInstance().ProcessPendingEvents()
+
+
+def test_puzzle_practice_board_hints_solution_and_palette_stay_on_board(tmp_path):
+    _app = wx.App.GetInstance() or wx.App(False)
+    database = GameDatabase(tmp_path / "puzzle-hints.sqlite3")
+    parent = wx.Frame(None)
+    fen = "rnbqkbnr/pppp1ppp/8/4p3/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 2"
+    item = {"id": 1, "fen": fen, "prompt": "Find the tactic", "solution_san": ["Nf3", "Nc6"]}
+    dialog = ui_module.TrainingExerciseDialog(parent, item, database)
+    initial_fen = dialog.position.fen()
+    dialog._give_puzzle_hint()
+    assert "forcing move" in dialog.status.GetValue()
+    dialog._give_puzzle_hint()
+    assert "starts on g1" in dialog.status.GetValue()
+    dialog._reveal_puzzle_solution()
+    assert "Solution: Nf3, then Nc6" in dialog.status.GetValue()
+    assert "first move is marked" in dialog.status.GetValue()
+    assert dialog.position.fen() == initial_fen
+    commands = {entry.label: entry for entry in ui_module._board_palette_commands(dialog)}
+    assert commands["Hint on practice board"].shortcut == "h"
+    assert commands["Show puzzle solution"].shortcut == "shift+h"
+    dialog.Destroy()
+    parent.Destroy()
+    database.close()
+    wx.App.GetInstance().ProcessPendingEvents()
+
+
+def test_sound_theme_setting_persists_and_all_event_assets_exist(tmp_path):
+    _app = wx.App.GetInstance() or wx.App(False)
+    database = GameDatabase(tmp_path / "sound-theme.sqlite3")
+    parent = wx.Frame(None)
+    dialog = GeneralSettingsDialog(parent, database)
+    labels = [label for label, _value in ui_module.SOUND_THEME_CHOICES]
+    assert labels == ["Lichess Classic", "Soft Wood", "Bright Clicks", "Retro Arcade"]
+    dialog.sound_theme.SetSelection(3)
+    dialog.save(database)
+    assert database.get_setting("sound.theme") == "retro_arcade"
+    ui_module._ACTIVE_SOUND_THEME = "retro_arcade"
+    for event in ("Move", "Capture", "Check", "Victory", "Error", "GenericNotify"):
+        assert ui_module._sound_file(event).is_file()
+    dialog.Destroy()
+    parent.Destroy()
     database.close()
     wx.App.GetInstance().ProcessPendingEvents()
 
@@ -2320,13 +2372,13 @@ def test_command_center_indexes_main_window_search_and_filters(tmp_path):
     commands = ui_module._collect_command_palette_entries(frame, frame)
     labels = {command.label for command in commands}
 
-    assert "Search games by player or opening — Main window" in labels
+    assert "Search games by player, opening, or ECO code — Main window" in labels
     assert any(command.path == "Main window / Fields" for command in commands)
     search_command = next(command for command in commands
-                          if command.label == "Search games by player or opening — Main window")
+                          if command.label == "Search games by player, opening, or ECO code — Main window")
     assert search_command.enabled
     assert "editable field" in search_command.description
-    assert "Focused Search games by player or opening." == search_command.callback()
+    assert "Focused Search games by player, opening, or ECO code." == search_command.callback()
     labels_in_order = [command.label for command in commands]
     identifiers = [command.identifier for command in commands]
     assert len(labels_in_order) == len(set(labels_in_order))
