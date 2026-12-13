@@ -5,6 +5,7 @@ Notable changes to Chess Assistant are recorded here.
 ## Unreleased
 
 - Synchronize Chess intelligence's player-specific buttons with the profile/model readiness shown in Ctrl+K, and run targeted exercise generation asynchronously with matching busy state.
+- Run player-specific preparation, review, training-plan, and progress reports in the background while showing matching busy and disabled states in the workspace and Ctrl+K.
 - Make dashboard library metrics actionable: browse games, compare players, inspect engine-reviewed games, open repertoire and training, and reach events or lessons directly from their cards.
 - Add a non-blocking, library-aware next-step action to the main window and reuse the cached recent-game/recording summary in the dashboard.
 - Group the main library's launch buttons under **Learn and study** and **Play and preparation**, add direct Lichess monitoring access, and keep every button reachable through Ctrl+K's main-window route.
@@ -18,7 +19,7 @@ Notable changes to Chess Assistant are recorded here.
 - Keep training practice, deletion, and source-game review actions synchronized with the filtered exercise selection.
 - Keep Study tools actions synchronized with their loaded puzzle, Masters moves, book positions/lines, and bookmarks; failed lookups no longer leave stale actions enabled.
 - Disable empty Study tools result selectors and inputs while background requests run, then restore only selectors backed by valid results.
-- Speed up board navigation by updating only changed square highlights, caching legal destinations, and using concise native accessible names instead of duplicate manual focus speech.
+- Speed up board navigation by accepting repeated arrow keydown events, updating only changed square highlights, and caching legal destinations; keep square focus speech to the square, piece, and legal destinations without repeating selection announcements on Space.
 - Mark **Ask AI coach** unavailable in Ctrl+K until both the configured model and saved credential are present; the command explains the missing setup without displaying secret values.
 - Keep board command availability synchronized with the underlying action buttons during active analysis, coach requests, and study selection changes.
 - Explain why Ctrl+K library actions are disabled, including the exact number of saved games required and whether filters can be cleared.

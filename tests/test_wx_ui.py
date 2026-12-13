@@ -100,6 +100,43 @@ def test_chessboard_navigation_uses_compact_square_speech_and_avoids_full_redraw
     _app.ProcessPendingEvents()
 
 
+def test_chessboard_accepts_repeated_arrow_keydown_and_space_selects_once():
+    _app = wx.App.GetInstance() or wx.App(False)
+    frame = wx.Frame(None)
+    announcements = []
+    board = ChessBoardPanel(frame, announce=announcements.append)
+
+    class KeyEvent:
+        def __init__(self, key):
+            self.key = key
+
+        def GetKeyCode(self):
+            return self.key
+
+        def AltDown(self):
+            return False
+
+        def ControlDown(self):
+            return False
+
+        def ShiftDown(self):
+            return False
+
+    board._cursor_square = chess.E4
+    board._on_key_down(KeyEvent(wx.WXK_DOWN))
+    board._on_key_down(KeyEvent(wx.WXK_DOWN))
+    assert board._cursor_square == chess.E2
+
+    selected = []
+    board._square_selected = lambda square, description: selected.append((square, description))
+    board._on_key_down(KeyEvent(wx.WXK_SPACE))
+    assert selected == [(chess.E2, "e2, White pawn, legal moves e3, e4")]
+    assert announcements == []
+
+    frame.Destroy()
+    _app.ProcessPendingEvents()
+
+
 def test_accessible_dialog_base_caps_fixed_windows_to_available_work_area(monkeypatch):
     _app = wx.App.GetInstance() or wx.App(False)
     frame = wx.Frame(None)
@@ -3382,6 +3419,55 @@ def test_targeted_exercise_generation_runs_in_background_and_syncs_controls(tmp_
     assert not dialog._targeted_exercise_generation_active
     assert button.IsEnabled()
     assert "Created 2 new exercises" in dialog.report.GetValue()
+    dialog.Destroy()
+    database.close()
+
+
+def test_player_reports_run_in_background_and_sync_command_center(tmp_path, monkeypatch):
+    app = wx.App.GetInstance() or wx.App(False)
+    database = GameDatabase(tmp_path / "player-report-background.sqlite3")
+    database.import_game(parse_pgn(
+        '[Event "Report background"]\n[White "Alice"]\n[Black "Bob"]\n'
+        '[Date "2026.12.11"]\n[Result "1-0"]\n\n1. e4 e5 2. Nf3 Nc6 1-0'
+    ))
+    dialog = ChessIntelligenceDialog(None, database)
+    captured = {}
+
+    class DeferredThread:
+        def __init__(self, *, target, **kwargs):
+            captured["target"] = target
+            captured["name"] = kwargs.get("name")
+
+        def start(self):
+            captured["started"] = True
+
+    monkeypatch.setattr(ui_module.threading, "Thread", DeferredThread)
+    reports = []
+    monkeypatch.setattr(database, "player_progress_trend_report",
+                        lambda player: reports.append(player) or f"Progress report for {player}.")
+    button = dialog._profile_action_buttons["_show_player_progress"][0]
+    assert button.IsEnabled()
+
+    dialog._show_player_progress(None)
+
+    assert captured["started"]
+    assert captured["name"] == "chess-intelligence-player-report"
+    assert reports == []
+    assert dialog._profile_report_busy
+    assert not dialog.profile_choice.IsEnabled()
+    assert not button.IsEnabled()
+    command = next(item for item in ui_module._workflow_palette_commands(dialog)
+                   if item.label == "Show player progress trend")
+    assert not command.enabled
+
+    captured["target"]()
+    app.Yield()
+    assert reports == ["Alice"]
+    assert not dialog._profile_report_busy
+    assert dialog.profile_choice.IsEnabled()
+    assert button.IsEnabled()
+    assert dialog.report.GetValue() == "Progress report for Alice."
+
     dialog.Destroy()
     database.close()
 

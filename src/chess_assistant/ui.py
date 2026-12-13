@@ -1899,6 +1899,12 @@ def _workflow_palette_commands(owner):
                 enabled = bool(profile and not owner._targeted_exercise_generation_active)
                 if owner._targeted_exercise_generation_active:
                     description += " Targeted exercise generation is already running."
+            elif method_name in {
+                "_show_training_plan", "_prepare_opponent", "_show_mistake_profile", "_show_player_progress"
+            }:
+                enabled = bool(profile and not owner._profile_report_busy)
+                if owner._profile_report_busy:
+                    description += " A player report is already being prepared."
             else:
                 enabled = (method_name == "_open_model_settings" or profile is not None)
         elif workspace == "StockfishGameConfigurationDialog":
@@ -6030,7 +6036,6 @@ class ChessBoardPanel(wx.Panel):
         self._annotation_arrows: list[tuple[int, int, str]] = []
         self._annotation_squares: list[tuple[int, str]] = []
         self._legal_destinations_by_square = {}
-        self._held_keys = set()
         self._current_square_size = 30
         self._current_glyph_size = 36
         self.squares = {}
@@ -6076,8 +6081,6 @@ class ChessBoardPanel(wx.Panel):
                 button.SetFont(font)
                 button.SetMinSize((30, 30))
                 button.Bind(wx.EVT_BUTTON, lambda _event, sq=square: self._on_square_button(sq))
-                button.Bind(wx.EVT_KEY_DOWN, self._on_key_down)
-                button.Bind(wx.EVT_KEY_UP, self._on_key_up)
                 self.squares[square] = button
                 grid.Add(button, (row + 1, column + 1), flag=wx.EXPAND)
             right_rank = wx.StaticText(self, label=str(rank))
@@ -6109,7 +6112,6 @@ class ChessBoardPanel(wx.Panel):
         self.SetMinSize((280, 310))
         self.Bind(wx.EVT_SIZE, self._resize_to_available_space)
         self.Bind(wx.EVT_CHAR_HOOK, self._on_key_down)
-        self.Bind(wx.EVT_KEY_UP, self._on_key_up)
         self.set_position(self._board.fen())
 
     def _resize_to_available_space(self, event):
@@ -6399,9 +6401,6 @@ class ChessBoardPanel(wx.Panel):
 
     def _on_key_down(self, event):
         key = event.GetKeyCode()
-        if key in self._held_keys:
-            return
-        self._held_keys.add(key)
         if event.AltDown() and not event.ControlDown() and not event.ShiftDown():
             if 0 <= key < 128 and chr(key).casefold() in {
                 "k", "q", "r", "b", "n", "p",
@@ -6428,10 +6427,6 @@ class ChessBoardPanel(wx.Panel):
             return
         if self._shortcut_pressed and self._shortcut_pressed(event):
             return
-        event.Skip()
-
-    def _on_key_up(self, event):
-        self._held_keys.discard(event.GetKeyCode())
         event.Skip()
 
     def flip(self):
@@ -6957,11 +6952,10 @@ class GameViewerDialog(AccessibleDialog):
         piece = board.piece_at(square)
         if self._variation_from_square is None:
             if piece is None or piece.color != board.turn:
-                self._speak_gesture_text(description)
+                self._speak_gesture_text("No movable piece on this square.")
                 return
             self._variation_from_square = square
             self.board.set_selected_square(square)
-            self._speak_gesture_text(f"Selected {chess.square_name(square)}.")
             return
         moves = [move for move in board.legal_moves
                  if move.from_square == self._variation_from_square and move.to_square == square]
@@ -6969,7 +6963,6 @@ class GameViewerDialog(AccessibleDialog):
             if piece is not None and piece.color == board.turn:
                 self._variation_from_square = square
                 self.board.set_selected_square(square)
-                self._speak_gesture_text(f"Selected {chess.square_name(square)}.")
             else:
                 self._variation_from_square = None
                 self.board.set_selected_square(None)
@@ -9238,17 +9231,15 @@ class PlayStockfishFrame(AccessibleFrame):
         piece = self.board_state.piece_at(square)
         if self._selected_square is None:
             if piece is None or piece.color != self.human_color:
-                self._announce(description)
+                self._announce("No movable piece on this square.")
                 return
             self._selected_square = square
-            self._announce(f"Selected {chess.square_name(square)}.")
             return
         candidates = [move for move in self.board_state.legal_moves
                       if move.from_square == self._selected_square and move.to_square == square]
         if not candidates:
             if piece is not None and piece.color == self.human_color:
                 self._selected_square = square
-                self._announce(f"Selected {chess.square_name(square)}.")
             else:
                 self._announce("Illegal destination. Selection cleared.")
                 self._selected_square = None
@@ -11306,6 +11297,7 @@ class ChessIntelligenceDialog(AccessibleDialog):
         self.position_board = position_board.copy(stack=True) if position_board else chess.Board(self.fen)
         self._prediction_busy = False
         self._targeted_exercise_generation_active = False
+        self._profile_report_busy = False
         panel = wx.Panel(self)
         root = wx.BoxSizer(wx.VERTICAL)
         intro = wx.StaticText(panel, label=(
@@ -11434,6 +11426,7 @@ class ChessIntelligenceDialog(AccessibleDialog):
 
     def _update_model_status(self, _event):
         profile = self._selected_profile()
+        self.profile_choice.Enable(bool(self.profiles) and not self._profile_report_busy)
         if profile is None:
             self.model_status.SetLabel("Import player games to enable personalized models and reports.")
             for button, accessible in self._profile_action_buttons.values():
@@ -11447,7 +11440,12 @@ class ChessIntelligenceDialog(AccessibleDialog):
         for method_name, (button, accessible) in self._profile_action_buttons.items():
             enabled = True
             reason = ""
-            if method_name == "_train_player" and not can_train:
+            if self._profile_report_busy and method_name in {
+                "_show_training_plan", "_prepare_opponent", "_show_mistake_profile", "_show_player_progress"
+            }:
+                enabled = False
+                reason = "a player report is being prepared"
+            elif method_name == "_train_player" and not can_train:
                 enabled = False
                 reason = (
                     f"Import {MIN_GAMES_FOR_STYLE_MODEL - training_game_count} more games with moves; "
@@ -11582,14 +11580,53 @@ class ChessIntelligenceDialog(AccessibleDialog):
             self.profile_choice.SetSelection(selected)
         self._update_model_status(None)
 
-    def _show_training_plan(self, _event):
+    def _start_profile_report(self, builder):
         profile = self._selected_profile()
         if not profile:
             self._show_report("Select a player from your imported games first.")
             return
+        if self._profile_report_busy:
+            return
+        context = {
+            "profile": dict(profile),
+            "game": dict(self.game) if self.game else None,
+            "position_ply": self.position_ply,
+            "fen": self.fen,
+            "player_to_move": self._selected_player_is_to_move(profile),
+        }
+        self._profile_report_busy = True
+        self._update_model_status(None)
+        self._show_report(f"Preparing report for {profile['name']}…")
+
+        def work():
+            try:
+                result = (builder(context), None)
+            except Exception as exc:  # noqa: BLE001 - report failures are returned to the workspace.
+                log.exception("Could not prepare chess intelligence report for %s", profile["name"])
+                result = (None, str(exc))
+            wx.CallAfter(self._finish_profile_report, profile["name"], result)
+
+        threading.Thread(target=work, name="chess-intelligence-player-report", daemon=True).start()
+
+    def _finish_profile_report(self, player_name, result):
+        if self.IsBeingDeleted():
+            return
+        self._profile_report_busy = False
+        self._update_model_status(None)
+        report, error = result
+        if error:
+            self._show_report(f"Could not prepare report for {player_name}: {error}")
+        else:
+            self._show_report(report)
+
+    def _show_training_plan(self, _event):
+        self._start_profile_report(self._build_training_plan)
+
+    def _build_training_plan(self, context):
+        profile = context["profile"]
         summary = self.database.get_player_review_profile(profile["name"])
         if not summary["positions_reviewed"]:
-            self._show_report(
+            return (
                 f"No saved Stockfish reviews for {profile['name']} yet. Analyze their imported games, then return here. "
                 "Review-based recommendations are local and use saved engine classifications."
             )
@@ -11613,7 +11650,7 @@ class ChessIntelligenceDialog(AccessibleDialog):
             themes.append("tactics and calculation")
         lines.append("Suggested focus: " + (", ".join(themes) if themes else "review the most frequent error labels") + ".")
         lines.append("Open Training workspace and practice the targeted exercises generated from these reviewed positions.")
-        self._show_report("\n".join(lines))
+        return "\n".join(lines)
 
     def _create_targeted_exercises(self, _event):
         profile = self._selected_profile()
@@ -11668,23 +11705,21 @@ class ChessIntelligenceDialog(AccessibleDialog):
         dialog.Destroy()
 
     def _prepare_opponent(self, _event):
-        profile = self._selected_profile()
-        if not profile:
-            self._show_report("Select a player from your imported games first.")
-            return
-        self._show_report(self.database.opponent_preparation_summary(profile["name"], limit=5000))
+        self._start_profile_report(self._build_opponent_preparation)
+
+    def _build_opponent_preparation(self, context):
+        return self.database.opponent_preparation_summary(context["profile"]["name"], limit=5000)
 
     def _show_mistake_profile(self, _event):
-        profile = self._selected_profile()
-        if not profile:
-            self._show_report("Select a player from your imported games first.")
-            return
+        self._start_profile_report(self._build_mistake_profile)
+
+    def _build_mistake_profile(self, context):
+        profile = context["profile"]
         summary = self.database.get_player_review_profile(profile["name"])
         counts = summary["classifications"]
         total = summary["positions_reviewed"]
         if not total:
-            self._show_report(f"No saved engine reviews for {profile['name']}. Analyze games to build a mistake profile.")
-            return
+            return f"No saved engine reviews for {profile['name']}. Analyze games to build a mistake profile."
         error_labels = ("Inaccuracy threshold", "Mistake threshold", "Blunder threshold",
                         "Missed winning opportunity", "Mate evaluation worsened")
         errors = sum(counts.get(label, 0) for label in error_labels)
@@ -11696,10 +11731,11 @@ class ChessIntelligenceDialog(AccessibleDialog):
             lines.append("Mean loss by classification: " + "; ".join(
                 f"{label}: {value} centipawns" for label, value in summary["average_loss_cp"].items()) + ".")
         model = self.database.get_player_style_model(profile["name"])
-        if (self.game and model is not None and self.position_ply is not None
-                and self._selected_player_is_to_move(profile)):
-            predictions = rank_human_moves(model, self.fen, limit=3)
-            saved = self.database.get_analysis_candidates(int(self.game["id"]), int(self.position_ply))
+        game = context["game"]
+        position_ply = context["position_ply"]
+        if (game and model is not None and position_ply is not None and context["player_to_move"]):
+            predictions = rank_human_moves(model, context["fen"], limit=3)
+            saved = self.database.get_analysis_candidates(int(game["id"]), int(position_ply))
             if saved:
                 depth = max(int(row["depth"]) for row in saved)
                 saved = [row for row in saved if int(row["depth"]) == depth]
@@ -11730,14 +11766,13 @@ class ChessIntelligenceDialog(AccessibleDialog):
             else:
                 lines.append("No Stockfish candidate analysis is saved for this selected position. Analyze it first for an engine risk comparison.")
         lines.append("Generate targeted exercises to practice the reviewed critical positions.")
-        self._show_report("\n".join(lines))
+        return "\n".join(lines)
 
     def _show_player_progress(self, _event):
-        profile = self._selected_profile()
-        if not profile:
-            self._show_report("Select a player from your imported games first.")
-            return
-        self._show_report(self.database.player_progress_trend_report(profile["name"]))
+        self._start_profile_report(self._build_player_progress)
+
+    def _build_player_progress(self, context):
+        return self.database.player_progress_trend_report(context["profile"]["name"])
 
 
 class OpponentStyleTrainingDialog(AccessibleDialog):
@@ -12349,17 +12384,15 @@ class ManualRecordingDialog(AccessibleDialog):
         piece = board.piece_at(square)
         if self.board._selected_recording_square is None:
             if piece is None or piece.color != board.turn:
-                self._announce(description)
+                self._announce("No movable piece on this square.")
                 return
             self.board.set_selected_square(square)
-            self._announce(f"Selected {chess.square_name(square)}.")
             return
         source = self.board._selected_recording_square
         choices = [move for move in board.legal_moves if move.from_square == source and move.to_square == square]
         if not choices:
             if piece is not None and piece.color == board.turn:
                 self.board.set_selected_square(square)
-                self._announce(f"Selected {chess.square_name(square)}.")
             else:
                 self.board.set_selected_square(None)
                 self._announce("Illegal destination. Selection cleared.")
@@ -15211,11 +15244,10 @@ class LessonPracticeDialog(AccessibleDialog):
         piece = self.position.piece_at(square)
         if self.source_square is None:
             if piece is None or piece.color != self.position.turn:
-                self._announce(description)
+                self._announce("No movable piece on this square.")
                 return
             self.source_square = square
             self.board.set_selected_square(square)
-            self._announce(f"Selected {chess.square_name(square)}.")
             return
         source, self.source_square = self.source_square, None
         self.board.set_selected_square(None)
@@ -15627,11 +15659,10 @@ class TrainingExerciseDialog(AccessibleDialog):
         piece = self.position.piece_at(square)
         if self.source_square is None:
             if piece is None or piece.color != self.position.turn:
-                self._announce(description)
+                self._announce("No movable piece on this square.")
                 return
             self.source_square = square
             self.board.set_selected_square(square)
-            self._announce(f"Selected {chess.square_name(square)}. Choose a destination square.")
             return
         source = self.source_square
         self.source_square = None
@@ -16326,8 +16357,8 @@ class OpeningPracticeDialog(AccessibleDialog):
         piece=self.position.piece_at(square)
         if self.source_square is None:
             if piece is None or piece.color!=self.player_color:
-                self._announce(description); return
-            self.source_square=square; self._announce(f"Selected {chess.square_name(square)}. Choose the destination."); return
+                self._announce("No movable piece on this square."); return
+            self.source_square=square; return
         source=self.source_square; self.source_square=None
         moves=[m for m in self.position.legal_moves if m.from_square==source and m.to_square==square]
         if not moves: self._announce("Illegal move. Select the piece and destination again."); return
