@@ -2220,7 +2220,8 @@ def test_analyze_saved_opening_line_opens_shared_board_at_final_position(tmp_pat
     database.set_setting("engine.path", "configured-stockfish.exe")
     database.save_repertoire_line("Sicilian Defense", "white", ["e4", "c5", "Nf3"])
     frame = ChessFrame(database)
-    dialog = OpeningRepertoireDialog(frame, database)
+    performance = OpeningExplorerDialog(frame, [], "Alice")
+    dialog = OpeningRepertoireDialog(performance, database)
     dialog.list.SetItemState(0, wx.LIST_STATE_SELECTED, wx.LIST_STATE_SELECTED)
     dialog._select(type("Selection", (), {"GetIndex": lambda _self: 0})())
     assert dialog.analyze_button.IsEnabled()
@@ -2234,6 +2235,7 @@ def test_analyze_saved_opening_line_opens_shared_board_at_final_position(tmp_pat
     assert opened == [{"initial_fen": chess.STARTING_FEN,
                        "initial_moves_san": ["e4", "c5", "Nf3"]}]
     dialog.Destroy()
+    performance.Destroy()
     frame.Destroy()
     database.close()
     wx.App.GetInstance().ProcessPendingEvents()

@@ -11358,6 +11358,14 @@ class OpeningRepertoireDialog(AccessibleDialog):
                           "Invalid saved line", wx.OK | wx.ICON_ERROR, self)
             return
         frame = self.GetParent()
+        while frame is not None and not callable(getattr(frame, "_open_board_editor", None)):
+            frame = frame.GetParent()
+        if frame is None:
+            wx.MessageBox(
+                "The analysis board is unavailable from this study window. Reopen My study lines from the main library.",
+                "Analysis board unavailable", wx.OK | wx.ICON_ERROR, self,
+            )
+            return
         moves_san = list(item["moves_san"])
         self.EndModal(wx.ID_OK)
         wx.CallAfter(lambda: frame._open_board_editor(
