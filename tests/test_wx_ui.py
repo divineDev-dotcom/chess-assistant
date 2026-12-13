@@ -1899,6 +1899,27 @@ def test_command_center_runs_board_action_and_keeps_context_visible():
     dialog.Destroy()
 
 
+def test_board_close_actions_dismiss_command_center_before_closing_owner():
+    class BoardOwner:
+        def _close_dialog(self, _event):
+            pass
+
+        def _close(self, _event):
+            pass
+
+        def _request_close(self, _event):
+            pass
+
+    commands = ui_module._board_palette_commands(BoardOwner())
+    close_commands = {
+        item.label: item for item in commands
+        if item.label in {"Close current board", "Close local engine game", "Close Study tools"}
+    }
+
+    assert set(close_commands) == {"Close current board", "Close local engine game", "Close Study tools"}
+    assert all(not item.keep_open for item in close_commands.values())
+
+
 def test_command_center_refreshes_stateful_actions_after_running_one():
     _app = wx.App.GetInstance() or wx.App(False)
     state = {"commentary": False}

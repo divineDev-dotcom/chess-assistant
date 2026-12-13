@@ -1452,9 +1452,12 @@ def _board_palette_commands(owner, *, coach_setup=None):
                 shortcut = _normalize_shortcut(configured)
             except (TypeError, ValueError):
                 shortcut = BOARD_SHORTCUT_DEFAULTS[shortcut_action]
+        closes_current_workspace = method_name in {
+            "_close_dialog", "_close", "_request_close",
+        }
         entries.append(CommandPaletteEntry(
             "Current board", label, f"board:{method_name}", "Board and analysis",
-            description, run, True, enabled=enabled, shortcut=shortcut,
+            description, run, not closes_current_workspace, enabled=enabled, shortcut=shortcut,
             keywords=board_search_keywords.get(method_name, ""),
         ))
     go_method = getattr(owner, "_go", None)
