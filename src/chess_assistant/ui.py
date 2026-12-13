@@ -1787,6 +1787,7 @@ def _workflow_palette_commands(owner):
         "OpeningRepertoireDialog": (
             ("Add opening line", "_add_line", (None,), "Create a repertoire line by entering legal SAN moves."),
             ("Practice selected opening line", "_practice_selected", (None,), "Practice the selected repertoire line on the board."),
+            ("Analyze selected line on board", "_analyze_selected_line", (None,), "Open the saved line's final position on the full analysis board."),
             ("Edit selected opening notes", "_edit_notes", (None,), "Edit preparation notes for the selected line."),
             ("Delete selected opening line", "_delete_selected", (None,), "Delete the selected repertoire line."),
         ),
@@ -4449,7 +4450,7 @@ class ChessFrame(AccessibleFrame):
         )
         self.announce_to_screen_reader(self.status.GetLabel())
 
-    def _open_board_editor(self, _event=None):
+    def _open_board_editor(self, _event=None, *, initial_fen=None, initial_moves_san=()):
         """Open the shared editable engine board from the starting position or a validated FEN."""
         engine_path = self.database.get_setting("engine.path", "") or ""
         if not engine_path:
@@ -4457,17 +4458,28 @@ class ChessFrame(AccessibleFrame):
             self.status.SetLabel(message)
             self.announce_to_screen_reader(message)
             return
-        dialog = PositionBoardSetupDialog(self, self.database)
-        try:
-            if dialog.ShowModal() != wx.ID_OK:
+        if initial_fen is None:
+            dialog = PositionBoardSetupDialog(self, self.database)
+            try:
+                if dialog.ShowModal() != wx.ID_OK:
+                    return
+                initial_fen = dialog.get_fen()
+            except (ValueError, TypeError) as exc:
+                wx.MessageBox(str(exc), "Invalid board position", wx.OK | wx.ICON_ERROR, self)
                 return
-            initial_fen = dialog.get_fen()
+            finally:
+                dialog.Destroy()
+        try:
+            board = chess.Board(initial_fen)
+            for san in initial_moves_san:
+                board.push_san(san)
         except (ValueError, TypeError) as exc:
             wx.MessageBox(str(exc), "Invalid board position", wx.OK | wx.ICON_ERROR, self)
             return
-        finally:
-            dialog.Destroy()
-        board = chess.Board(initial_fen)
+        if not board.is_valid():
+            wx.MessageBox("The board editor requires a legal standard-chess position with both kings.",
+                          "Invalid board position", wx.OK | wx.ICON_ERROR, self)
+            return
         opponent_name = self.database.get_setting("engine.opponent_profile", "") or None
         try:
             clock_seconds = max(60, int(self.database.get_setting("engine.clock_minutes", "5")) * 60)
@@ -4480,7 +4492,8 @@ class ChessFrame(AccessibleFrame):
             clock_enabled=self.database.get_setting("engine.clock_enabled", "false").casefold() == "true",
             clock_seconds=clock_seconds, clock_increment=clock_increment,
             opponent_name=opponent_name, style_safety_cp=style_safety,
-            initial_fen=initial_fen, position_editor=True,
+            initial_fen=initial_fen, initial_moves_san=initial_moves_san,
+            position_editor=True,
         )
         if not hasattr(self, "_board_editor_frames"):
             self._board_editor_frames = []
@@ -9019,7 +9032,8 @@ class PlayStockfishFrame(AccessibleFrame):
 
     def __init__(self, parent, database, engine_path, *, human_color=chess.WHITE,
                  clock_enabled=False, clock_seconds=300, clock_increment=0, opponent_name=None,
-                 style_safety_cp=150, initial_fen=chess.STARTING_FEN, position_editor=False):
+                 style_safety_cp=150, initial_fen=chess.STARTING_FEN,
+                 initial_moves_san=(), position_editor=False):
         try:
             display_index = wx.Display.GetFromWindow(parent)
             display_area = wx.Display(display_index).GetClientArea()
@@ -9039,13 +9053,21 @@ class PlayStockfishFrame(AccessibleFrame):
             raise ValueError("The board editor FEN is invalid.") from exc
         if not self._starting_board.is_valid():
             raise ValueError("The board editor requires a legal standard-chess position with both kings.")
-        self.board_state = self._starting_board.copy(stack=False)
+        self.board_state = self._starting_board.copy(stack=True)
+        self._initial_moves = []
+        try:
+            for san in initial_moves_san:
+                move = self.board_state.parse_san(san)
+                self.board_state.push(move)
+                self._initial_moves.append(move)
+        except (ValueError, TypeError) as exc:
+            raise ValueError("The board editor opening line contains an invalid move.") from exc
         self._position_editor_mode = bool(position_editor)
         self.human_color = human_color
         self.opponent_name = opponent_name
         self._maia_predictor = None
         self.style_safety_cp = max(0, min(1000, int(style_safety_cp)))
-        self.moves = []
+        self.moves = list(self._initial_moves)
         self._selected_square = None
         self._thinking = False
         self._engine_cancel = None
@@ -9446,9 +9468,11 @@ class PlayStockfishFrame(AccessibleFrame):
             self._announce(message)
             return
         self.config_summary.SetLabel(self._game_configuration())
-        self.board_state = self._starting_board.copy(stack=False)
+        self.board_state = self._starting_board.copy(stack=True)
+        for move in self._initial_moves:
+            self.board_state.push(move)
         self.board.set_orientation(self.human_color == chess.BLACK)
-        self.moves.clear()
+        self.moves = list(self._initial_moves)
         self.evaluation_graph.set_reviews([])
         self.evaluation_bar.set_score(None)
         self.evaluation_label.SetLabel(f"{self.engine_name} evaluation: checking the starting position")
@@ -11156,7 +11180,7 @@ class OpeningRepertoireDialog(AccessibleDialog):
     """Manage, study, and practice user-saved opening lines."""
 
     def __init__(self, parent, database):
-        super().__init__(parent, title="My saved opening repertoire", size=(980, 700))
+        super().__init__(parent, title="My study lines (opening repertoire)", size=(980, 700))
         self.database = database
         self._visible = []
         panel = wx.Panel(self)
@@ -11201,6 +11225,12 @@ class OpeningRepertoireDialog(AccessibleDialog):
         self.practice_button.SetName("Practice the selected saved repertoire line on the chessboard")
         self.practice_button.Bind(wx.EVT_BUTTON, self._practice_selected)
         buttons.Add(self.practice_button, 0, wx.RIGHT, 8)
+        self.analyze_button = wx.Button(panel, label="Analyze selected line on board")
+        self.analyze_button.SetName(
+            "Open the selected saved opening line's final position on the full analysis board with engine, Maia, AI, and commentary tools"
+        )
+        self.analyze_button.Bind(wx.EVT_BUTTON, self._analyze_selected_line)
+        buttons.Add(self.analyze_button, 0, wx.RIGHT, 8)
         self.notes_button = wx.Button(panel, label="Edit preparation notes")
         self.notes_button.SetName("Edit preparation notes for the selected opening line")
         self.notes_button.Bind(wx.EVT_BUTTON, self._edit_notes)
@@ -11224,10 +11254,12 @@ class OpeningRepertoireDialog(AccessibleDialog):
         self.details.SetValue(
             f"{len(self._visible)} saved repertoire line(s). Select a row to read the complete move sequence, "
             "preparation notes, and practice statistics. Use Add line by SAN to create a line here, or open a saved "
-            "game and use Save opening line on its board."
+            "game and use Save opening line on its board. Analyze selected line on board opens its final position "
+            "in the full analysis workspace."
         )
         has_selection = self.list.GetFirstSelected() != -1
         self.practice_button.Enable(has_selection)
+        self.analyze_button.Enable(has_selection and bool(self.database.get_setting("engine.path", "")))
         self.notes_button.Enable(has_selection)
         self.delete_button.Enable(has_selection)
         for item in self._visible:
@@ -11263,6 +11295,7 @@ class OpeningRepertoireDialog(AccessibleDialog):
             return
         item = self._visible[index]
         self.practice_button.Enable(True)
+        self.analyze_button.Enable(bool(self.database.get_setting("engine.path", "")))
         self.notes_button.Enable(True)
         self.delete_button.Enable(True)
         turns = []
@@ -11304,6 +11337,32 @@ class OpeningRepertoireDialog(AccessibleDialog):
         dialog.ShowModal()
         dialog.Destroy()
         self._refresh()
+
+    def _analyze_selected_line(self, _event=None):
+        item = self._selected_entry()
+        if not item:
+            wx.MessageBox("Select an opening line first.", "No line selected", wx.OK | wx.ICON_INFORMATION, self)
+            return
+        if not self.database.get_setting("engine.path", ""):
+            wx.MessageBox(
+                "Configure a UCI engine in Settings → Engine & analysis before opening the analysis board.",
+                "Engine required", wx.OK | wx.ICON_INFORMATION, self,
+            )
+            return
+        board = chess.Board()
+        try:
+            for san in item["moves_san"]:
+                board.push_san(san)
+        except (ValueError, TypeError) as exc:
+            wx.MessageBox(f"This saved line is invalid and cannot be opened on the board: {exc}",
+                          "Invalid saved line", wx.OK | wx.ICON_ERROR, self)
+            return
+        frame = self.GetParent()
+        moves_san = list(item["moves_san"])
+        self.EndModal(wx.ID_OK)
+        wx.CallAfter(lambda: frame._open_board_editor(
+            None, initial_fen=chess.STARTING_FEN, initial_moves_san=moves_san,
+        ))
 
     def _delete_selected(self, _event):
         index = self.list.GetFirstSelected()

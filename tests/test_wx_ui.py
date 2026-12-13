@@ -2149,9 +2149,11 @@ def test_workflow_command_center_exposes_training_repertoire_and_tournament_acti
     repertoire_commands = {command.label: command
                            for command in ui_module._workflow_palette_commands(repertoire)}
     assert {"Add opening line", "Practice selected opening line",
+            "Analyze selected line on board",
             "Edit selected opening notes", "Delete selected opening line"} <= repertoire_commands.keys()
     assert repertoire_commands["Add opening line"].enabled
     assert not repertoire_commands["Practice selected opening line"].enabled
+    assert not repertoire_commands["Analyze selected line on board"].enabled
 
     lessons = ui_module.ChessLessonsDialog(frame, database)
     lesson_commands = {command.label: command
@@ -2188,12 +2190,14 @@ def test_opening_repertoire_actions_follow_selection_and_filter_state(tmp_path):
     dialog = OpeningRepertoireDialog(None, database)
 
     assert not dialog.practice_button.IsEnabled()
+    assert not dialog.analyze_button.IsEnabled()
     assert not dialog.notes_button.IsEnabled()
     assert not dialog.delete_button.IsEnabled()
 
     dialog.list.SetItemState(0, wx.LIST_STATE_SELECTED, wx.LIST_STATE_SELECTED)
     dialog._select(type("Selection", (), {"GetIndex": lambda _self: 0})())
     assert dialog.practice_button.IsEnabled()
+    assert not dialog.analyze_button.IsEnabled()  # requires the shared UCI engine
     assert dialog.notes_button.IsEnabled()
     assert dialog.delete_button.IsEnabled()
 
@@ -2201,10 +2205,70 @@ def test_opening_repertoire_actions_follow_selection_and_filter_state(tmp_path):
     dialog._refresh()
     assert dialog.list.GetItemCount() == 0
     assert not dialog.practice_button.IsEnabled()
+    assert not dialog.analyze_button.IsEnabled()
     assert not dialog.notes_button.IsEnabled()
     assert not dialog.delete_button.IsEnabled()
 
     dialog.Destroy()
+    database.close()
+    wx.App.GetInstance().ProcessPendingEvents()
+
+
+def test_analyze_saved_opening_line_opens_shared_board_at_final_position(tmp_path, monkeypatch):
+    _app = wx.App.GetInstance() or wx.App(False)
+    database = GameDatabase(tmp_path / "repertoire-analysis-board.sqlite3")
+    database.set_setting("engine.path", "configured-stockfish.exe")
+    database.save_repertoire_line("Sicilian Defense", "white", ["e4", "c5", "Nf3"])
+    frame = ChessFrame(database)
+    dialog = OpeningRepertoireDialog(frame, database)
+    dialog.list.SetItemState(0, wx.LIST_STATE_SELECTED, wx.LIST_STATE_SELECTED)
+    dialog._select(type("Selection", (), {"GetIndex": lambda _self: 0})())
+    assert dialog.analyze_button.IsEnabled()
+
+    opened = []
+    monkeypatch.setattr(frame, "_open_board_editor", lambda _event=None, **kwargs: opened.append(kwargs))
+    monkeypatch.setattr(ui_module.wx, "CallAfter", lambda callback, *args, **kwargs: callback(*args, **kwargs))
+    monkeypatch.setattr(OpeningRepertoireDialog, "EndModal", lambda _self, _code: None)
+    dialog._analyze_selected_line()
+
+    assert opened == [{"initial_fen": chess.STARTING_FEN,
+                       "initial_moves_san": ["e4", "c5", "Nf3"]}]
+    dialog.Destroy()
+    frame.Destroy()
+    database.close()
+    wx.App.GetInstance().ProcessPendingEvents()
+
+
+def test_shared_board_editor_preserves_opening_line_as_pgn_context(tmp_path, monkeypatch):
+    _app = wx.App.GetInstance() or wx.App(False)
+    database = GameDatabase(tmp_path / "opening-line-board-context.sqlite3")
+    frame = ChessFrame(database)
+    monkeypatch.setattr(ui_module.PlayStockfishFrame, "_start_local_position_analysis",
+                        lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(ui_module, "_queue_auto_learning_from_owner", lambda *_args, **_kwargs: None)
+    editor = ui_module.PlayStockfishFrame(
+        frame, database, "unused-stockfish.exe", human_color=chess.BLACK,
+        initial_fen=chess.STARTING_FEN, initial_moves_san=["e4", "c5", "Nf3"],
+        position_editor=True,
+    )
+    expected = chess.Board()
+    for san in ("e4", "c5", "Nf3"):
+        expected.push_san(san)
+    assert editor.board_state.fen() == expected.fen()
+    replay = editor._starting_board.copy(stack=False)
+    replay_san = []
+    for move in editor.moves:
+        replay_san.append(replay.san(move))
+        replay.push(move)
+    assert replay_san == ["e4", "c5", "Nf3"]
+
+    payloads = []
+    monkeypatch.setattr(frame, "_ask_ai_about_live_position",
+                        lambda payload, _board: payloads.append(payload))
+    editor._ask_coach_about_position()
+    assert "1. e4 c5 2. Nf3" in payloads[0]["pgn"]
+    editor.Destroy()
+    frame.Destroy()
     database.close()
     wx.App.GetInstance().ProcessPendingEvents()
 
