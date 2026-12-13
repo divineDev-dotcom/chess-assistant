@@ -1472,6 +1472,40 @@ def test_main_library_workspaces_are_grouped_and_all_stay_discoverable(tmp_path)
     wx.App.GetInstance().ProcessPendingEvents()
 
 
+def test_main_library_recommended_action_updates_and_runs_from_current_state(tmp_path, monkeypatch):
+    _app = wx.App.GetInstance() or wx.App(False)
+    database = GameDatabase(tmp_path / "main-next-step.sqlite3")
+    frame = ChessFrame(database)
+    frame._finish_library_metrics(
+        {"games": 0, "players": 0, "reviewed_games": 0, "opening_lines": 0,
+         "training_positions": 0, "tournaments": 0, "lessons_completed": 0},
+        None,
+    )
+    assert frame.main_recommendation_button.IsEnabled()
+    assert frame.main_recommendation_button.GetLabel() == "Import games to start your library"
+    assert "review reports, training, opening preparation" in frame.main_recommendation_button.GetName()
+    commands = ui_module._collect_command_palette_entries(frame, frame)
+    command = next(item for item in commands if item.label == "Import games to start your library — Main window")
+    assert command.enabled
+    assert command.path == "Main window / Buttons"
+    calls = []
+    monkeypatch.setattr(frame, "_import_pgn", lambda event: calls.append(("import", event)))
+    frame._run_main_recommendation()
+    assert calls == [("import", None)]
+
+    frame._finish_library_metrics(
+        {"games": 20, "players": 8, "reviewed_games": 3, "opening_lines": 2,
+         "training_positions": 0, "tournaments": 0, "lessons_completed": 1},
+        None,
+        {"id": 41, "white": "Alice", "black": "Bob"},
+    )
+    assert frame.main_recommendation_button.GetLabel() == "Create training from game reviews"
+    assert frame._main_recommendation_method == "_show_training_from_reviews"
+    frame.Destroy()
+    database.close()
+    wx.App.GetInstance().ProcessPendingEvents()
+
+
 def test_dashboard_recommendations_connect_import_review_training_and_repertoire():
     empty = ui_module._dashboard_recommendations(
         {"games": 0, "reviewed_games": 0, "training_positions": 0,

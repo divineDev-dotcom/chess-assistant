@@ -2840,6 +2840,10 @@ class ChessFrame(AccessibleFrame):
         self._metrics_loaded = False
         self._metrics_refreshing = False
         self._metrics_refresh_pending = False
+        self._workspace_recent_game = None
+        self._workspace_has_open_recordings = False
+        self._workspace_open_recording_count = 0
+        self._main_recommendation_method = None
         panel = wx.Panel(self)
         root = wx.BoxSizer(wx.VERTICAL)
         title_row = wx.BoxSizer(wx.HORIZONTAL)
@@ -2885,6 +2889,20 @@ class ChessFrame(AccessibleFrame):
         self.library_metrics.SetSizer(metrics_row)
         self._update_library_metrics()
         root.Add(self.library_metrics, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 12)
+        next_step = wx.StaticBoxSizer(wx.HORIZONTAL, panel, "Recommended next step")
+        self.main_recommendation_summary = wx.StaticText(
+            next_step.GetStaticBox(), label="Checking your chess library…"
+        )
+        self.main_recommendation_summary.SetName(
+            "Recommended next workflow based on saved games, reviews, training, and lesson progress"
+        )
+        next_step.Add(self.main_recommendation_summary, 1, wx.ALIGN_CENTER_VERTICAL | wx.ALL, 7)
+        self.main_recommendation_button = wx.Button(next_step.GetStaticBox(), label="Checking…")
+        self.main_recommendation_button.SetName("Recommended next workflow action; availability is being checked")
+        self.main_recommendation_button.Disable()
+        self.main_recommendation_button.Bind(wx.EVT_BUTTON, self._run_main_recommendation)
+        next_step.Add(self.main_recommendation_button, 0, wx.ALIGN_CENTER_VERTICAL | wx.ALL, 5)
+        root.Add(next_step, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
         find_heading = wx.StaticText(panel, label="FIND AND ORGANIZE GAMES")
         find_heading.SetName("Find and organize games section heading")
         root.Add(find_heading, 0, wx.LEFT | wx.RIGHT | wx.TOP, 8)
@@ -3350,11 +3368,7 @@ class ChessFrame(AccessibleFrame):
     def _show_dashboard(self, _event=None):
         """Show an accessible, evidence-based snapshot of current assistant state."""
         lines = []
-        try:
-            recent_game = (self.database.search_games(limit=1, sort_by="date_desc") or [None])[0]
-        except (sqlite3.Error, ValueError):
-            log.exception("Could not locate the most recent saved game for the dashboard")
-            recent_game = None
+        recent_game = self._workspace_recent_game
         monitor_active = self._lichess_monitor_stop is not None
         connections = []
         if monitor_active:
@@ -3435,8 +3449,9 @@ class ChessFrame(AccessibleFrame):
                 lines.append(f"Selected saved game's latest Stockfish result at final position: best candidate {first['san']}, {score}; depth {first['depth']}; {len(candidates)} candidate(s).")
             else:
                 lines.append("Selected saved-game Stockfish evaluation, best move, and candidates: no analysis saved for the final position.")
-        sessions = self.database.get_open_recordings()
-        record_state = f"{len(sessions)} manual recording session(s) open" if sessions else "No manual recording in progress"
+        session_count = self._workspace_open_recording_count
+        record_state = (f"{session_count} manual recording session(s) open" if session_count
+                        else "No manual recording in progress")
         active_recording_sources = []
         if monitor_active:
             active_recording_sources.append("Lichess game monitor active")
@@ -3458,7 +3473,7 @@ class ChessFrame(AccessibleFrame):
         dialog = DashboardDialog(self, "Chess assistant dashboard", "\n\n".join(lines),
                                  fen=(current_snapshot or {}).get("fen"), live_frame=self,
                                  metrics=self._workspace_metrics if self._metrics_loaded else None,
-                                 recent_game=recent_game, has_open_recordings=bool(sessions))
+                                 recent_game=recent_game, has_open_recordings=bool(session_count))
         dialog.ShowModal()
         dialog.Destroy()
 
@@ -3870,31 +3885,79 @@ class ChessFrame(AccessibleFrame):
         self._metrics_refreshing = True
 
         def load_metrics():
+            result = None
+            error = None
             try:
                 result = self.database.get_workspace_metrics()
-                error = None
             except Exception as exc:
                 log.exception("Could not refresh chess library overview")
-                result, error = None, exc
-            wx.CallAfter(self._finish_library_metrics, result, error)
+                error = exc
+            try:
+                recent_game = (self.database.search_games(limit=1, sort_by="date_desc") or [None])[0]
+            except Exception:
+                log.exception("Could not locate the most recent saved game for workspace recommendations")
+                recent_game = None
+            try:
+                recording_count = len(self.database.get_open_recordings())
+            except Exception:
+                log.exception("Could not inspect unfinished recordings for workspace recommendations")
+                recording_count = 0
+            wx.CallAfter(self._finish_library_metrics, result, error, recent_game, recording_count)
 
         threading.Thread(target=load_metrics, name="library-overview", daemon=True).start()
 
-    def _finish_library_metrics(self, metrics, error):
+    def _finish_library_metrics(self, metrics, error, recent_game=None, recording_count=0):
         self._metrics_refreshing = False
         if self._closing or self.IsBeingDeleted():
             return
+        self._workspace_recent_game = recent_game
+        self._workspace_open_recording_count = max(0, int(recording_count or 0))
+        self._workspace_has_open_recordings = bool(self._workspace_open_recording_count)
         if metrics is not None:
             self._workspace_metrics = metrics
             self._metrics_loaded = True
             for key, control in self._library_metric_values.items():
                 control.SetLabel(f"{metrics[key]:,}")
+            self._update_main_recommendation(metrics, recent_game, self._workspace_has_open_recordings)
         elif not self._metrics_loaded:
             for control in self._library_metric_values.values():
                 control.SetLabel("Unavailable")
+            self.main_recommendation_summary.SetLabel(
+                "Library progress is unavailable, so there is no data-based suggestion right now."
+            )
+            self.main_recommendation_button.SetLabel("No recommendation")
+            self.main_recommendation_button.SetName("No recommended action is available because library metrics could not be loaded")
+            self.main_recommendation_button.Disable()
         if self._metrics_refresh_pending:
             self._metrics_refresh_pending = False
             self._update_library_metrics()
+
+    def _update_main_recommendation(self, metrics, recent_game, has_open_recordings=False):
+        recommendations = _dashboard_recommendations(metrics, recent_game, has_open_recordings)
+        summary_width = max(220, self.GetClientSize().width - 310)
+        if not recommendations:
+            self._main_recommendation_method = None
+            self.main_recommendation_summary.SetLabel("Your library is up to date. Choose a workspace below to continue.")
+            self.main_recommendation_summary.Wrap(summary_width)
+            self.main_recommendation_button.SetLabel("Browse workspaces")
+            self.main_recommendation_button.SetName("No follow-up is pending; choose a workspace from the grouped buttons below")
+            self.main_recommendation_button.Disable()
+            return
+        label, accessible_name, method = recommendations[0]
+        self._main_recommendation_method = method
+        self.main_recommendation_summary.SetLabel(accessible_name)
+        self.main_recommendation_summary.Wrap(summary_width)
+        self.main_recommendation_button.SetLabel(label)
+        self.main_recommendation_button.SetName(accessible_name)
+        self.main_recommendation_button.Enable(True)
+
+    def _run_main_recommendation(self, _event=None):
+        method = self._main_recommendation_method
+        action = getattr(self, method, None) if method else None
+        if not callable(action):
+            self.status.SetLabel("There is no recommended next action in the current library state.")
+            return
+        action(None)
 
     def _search_games(self, _event=None):
         self._game_library_page = 0
