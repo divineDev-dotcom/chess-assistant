@@ -2854,7 +2854,10 @@ class ChessFrame(AccessibleFrame):
         self._workspace_has_open_recordings = False
         self._workspace_open_recording_count = 0
         self._main_recommendation_method = None
-        panel = wx.Panel(self)
+        panel = wx.ScrolledWindow(self, style=wx.VSCROLL)
+        panel.SetName("Scrollable main workspace. Tab through controls or use Ctrl+K to reach the complete game library and workspace actions.")
+        panel.SetScrollRate(0, 14)
+        self.main_scroll_area = panel
         root = wx.BoxSizer(wx.VERTICAL)
         title_row = wx.BoxSizer(wx.HORIZONTAL)
         title_stack = wx.BoxSizer(wx.VERTICAL)
@@ -2868,6 +2871,12 @@ class ChessFrame(AccessibleFrame):
         subtitle = wx.StaticText(panel, label="Your game library, preparation, analysis, and training workspace")
         subtitle.SetName("Chess Assistant workspace description")
         title_stack.Add(subtitle, 0)
+        scroll_hint = wx.StaticText(
+            panel,
+            label="Tab through the workspace; press Ctrl+K to find and run any action.",
+        )
+        scroll_hint.SetName("Keyboard instructions for scrolling the main workspace and searching all commands")
+        title_stack.Add(scroll_hint, 0, wx.TOP, 3)
         title_row.Add(title_stack, 1, wx.ALIGN_CENTER_VERTICAL)
         self.dashboard_button = wx.Button(panel, label="Workspace dashboard")
         self.dashboard_button.SetName("Open workspace dashboard and current chess activity")
@@ -3049,6 +3058,7 @@ class ChessFrame(AccessibleFrame):
         self.status.SetName("Status")
         root.Add(self.status, 0, wx.EXPAND | wx.ALL, 10)
         panel.SetSizer(root)
+        panel.FitInside()
         menu_bar = wx.MenuBar()
         file_menu = wx.Menu()
         library_menu = wx.Menu()

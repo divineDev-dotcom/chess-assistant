@@ -4,6 +4,7 @@ Notable changes to Chess Assistant are recorded here.
 
 ## Unreleased
 
+- Make the main library vertically scrollable on compact displays, add keyboard instructions for home-workspace navigation, and audit main-window control labels and Ctrl+K coverage.
 - Synchronize Chess intelligence's player-specific buttons with the profile/model readiness shown in Ctrl+K, and run targeted exercise generation asynchronously with matching busy state.
 - Run player-specific preparation, review, training-plan, and progress reports in the background while showing matching busy and disabled states in the workspace and Ctrl+K.
 - Make dashboard library metrics actionable: browse games, compare players, inspect engine-reviewed games, open repertoire and training, and reach events or lessons directly from their cards.

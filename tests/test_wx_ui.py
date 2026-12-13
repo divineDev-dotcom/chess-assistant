@@ -142,6 +142,12 @@ def test_main_library_controls_are_named_and_available_from_command_center(tmp_p
     database = GameDatabase(tmp_path / "main-window-accessibility.sqlite3")
     frame = ChessFrame(database)
     ui_module._ensure_accessible_names(frame)
+    scroll_area = frame.main_scroll_area
+    scroll_area.FitInside()
+    assert isinstance(scroll_area, wx.ScrolledWindow)
+    assert scroll_area.GetScrollPixelsPerUnit()[1] > 0
+    assert scroll_area.GetVirtualSize()[1] > scroll_area.GetClientSize()[1]
+    assert "Ctrl+K" in scroll_area.GetName()
     interactive = (
         wx.TextCtrl, wx.Choice, wx.ComboBox, wx.CheckBox, wx.RadioBox, wx.SpinCtrl,
         wx.Button, wx.ListCtrl, wx.ListBox, wx.TreeCtrl, wx.Notebook,

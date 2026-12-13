@@ -1,5 +1,7 @@
 # User manual
 
+The main library workspace scrolls vertically on compact displays so its metrics, workspace launchers, game list, selection actions, paging controls, and status remain reachable. Tab through controls to move focus into view, or press **Ctrl+K** to search for and run an action directly.
+
 Chess Assistant is a standalone Windows desktop app for keyboard-first chess play and analysis. Text fields, selectors, and numeric controls expose explicit names, roles, and field descriptions through Windows MSAA/UI Automation. Form labels are used as field descriptions, and read-only analysis and report fields have descriptive names. When NVDA is running, spoken announcements go directly to NVDA and use its configured voice. New installs keep game data under `%APPDATA%\ChessAssistant`; if the older `%APPDATA%\NVDAChessAssistant` profile has data, the app continues using that profile.
 
 ## Chessboards
