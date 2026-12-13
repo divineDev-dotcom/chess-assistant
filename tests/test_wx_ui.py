@@ -1526,6 +1526,33 @@ def test_workflow_command_center_exposes_training_repertoire_and_tournament_acti
     training.Destroy()
     frame.Destroy()
     database.close()
+
+
+def test_opening_repertoire_actions_follow_selection_and_filter_state(tmp_path):
+    _app = wx.App.GetInstance() or wx.App(False)
+    database = GameDatabase(tmp_path / "repertoire-action-state.sqlite3")
+    database.save_repertoire_line("King's Pawn", "white", ["e4"])
+    dialog = OpeningRepertoireDialog(None, database)
+
+    assert not dialog.practice_button.IsEnabled()
+    assert not dialog.notes_button.IsEnabled()
+    assert not dialog.delete_button.IsEnabled()
+
+    dialog.list.SetItemState(0, wx.LIST_STATE_SELECTED, wx.LIST_STATE_SELECTED)
+    dialog._select(type("Selection", (), {"GetIndex": lambda _self: 0})())
+    assert dialog.practice_button.IsEnabled()
+    assert dialog.notes_button.IsEnabled()
+    assert dialog.delete_button.IsEnabled()
+
+    dialog.color_filter.SetSelection(2)
+    dialog._refresh()
+    assert dialog.list.GetItemCount() == 0
+    assert not dialog.practice_button.IsEnabled()
+    assert not dialog.notes_button.IsEnabled()
+    assert not dialog.delete_button.IsEnabled()
+
+    dialog.Destroy()
+    database.close()
     wx.App.GetInstance().ProcessPendingEvents()
 
 

@@ -10666,7 +10666,10 @@ class OpeningRepertoireDialog(AccessibleDialog):
             "preparation notes, and practice statistics. Use Add line by SAN to create a line here, or open a saved "
             "game and use Save opening line on its board."
         )
-        self.delete_button.Enable(bool(self._visible))
+        has_selection = self.list.GetFirstSelected() != -1
+        self.practice_button.Enable(has_selection)
+        self.notes_button.Enable(has_selection)
+        self.delete_button.Enable(has_selection)
         for item in self._visible:
             row = self.list.InsertItem(self.list.GetItemCount(), item["name"])
             for column, value in enumerate((item["eco"] or "", item["color"].title(),
@@ -10699,6 +10702,9 @@ class OpeningRepertoireDialog(AccessibleDialog):
         if not 0 <= index < len(self._visible):
             return
         item = self._visible[index]
+        self.practice_button.Enable(True)
+        self.notes_button.Enable(True)
+        self.delete_button.Enable(True)
         turns = []
         for ply in range(0, len(item["moves_san"]), 2):
             fullmove = ply // 2 + 1
