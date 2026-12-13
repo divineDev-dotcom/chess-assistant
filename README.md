@@ -11,11 +11,15 @@
 
 **Chess Assistant** is a keyboard-first chess desktop application for Windows. It brings accessible chessboards, Stockfish analysis and play, a searchable PGN library, direct Lichess integration, and optional AI coaching into one screen-reader-friendly app.
 
+Visit the [Chess Assistant website](https://chesssk.site/) for the latest downloads, project overview, complete user guide, and changelog.
+
 Chess Assistant is designed for blind and low-vision players. Chess squares and standard controls expose accessible names and roles through Windows accessibility APIs. When NVDA is running, move announcements use NVDA's configured voice; AI commentary uses the bundled Piper voice.
 
 ## Get the app
 
-Download the latest [Windows x64 release](https://github.com/divineDev-dotcom/chess-assistant/releases/latest) (`ChessAssistant-<version>-windows-x64.zip`), extract the **entire** folder, and run `ChessAssistant.exe`. Keep the `_internal` directory beside the executable. The extracted app includes a `Documentation` folder with installation instructions, the keyboard guide, the user manual, and third-party asset notices. No separate Python or Stockfish installation is required for the portable build.
+Download the latest [Windows x64 release](https://github.com/divineDev-dotcom/chess-assistant/releases/latest). Each release offers three portable ZIPs: `full` includes Stockfish and Maia-3, `without-maia` includes Stockfish, and `without-maia-stockfish` includes neither engine. Extract the **entire** ZIP folder and run `ChessAssistant.exe`; keep `_internal` beside the executable. Every ZIP includes the `Documentation` folder and the same app features; Maia and Stockfish features require the corresponding engine package or a configured alternative. The engine source can be switched in Settings. No separate Python installation is required.
+
+To connect a remote chess engine, register and start an external engine provider with Lichess, then save a Lichess API token with the `engine:read` scope under **Settings → Lichess & live**. Under **Settings → Engine & analysis**, refresh the registered cloud engine list, connect the engine, and select it as the analysis source. Its client credential is stored in Windows Credential Manager. The locally configured UCI executable remains available as another selectable source.
 
 The application targets 64-bit Windows 10 and 11. It is not currently packaged for macOS or Linux.
 
@@ -84,7 +88,9 @@ Build the CPU-only Maia UCI executable and portable ZIP on Windows with:
 
 ```powershell
 pwsh -File tools/build_maia3_uci.ps1
-python tools/build_standalone.py
+python tools/build_standalone.py --variant full
+python tools/build_standalone.py --variant without-maia
+python tools/build_standalone.py --variant without-maia-stockfish
 ```
 
 The Maia build uses the pinned official source under `vendor/maia3` and CPU-only PyTorch. Its model checkpoint downloads when Maia is used. CI runs the source checks and creates a Windows build artifact. Push a version tag matching `pyproject.toml` to build the portable ZIP and create a GitHub Release automatically. See [Contributing](CONTRIBUTING.md) before opening a pull request.

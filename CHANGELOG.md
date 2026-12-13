@@ -2,8 +2,12 @@
 
 Notable changes to Chess Assistant are recorded here.
 
-## Unreleased
+## 0.4.9 - 2026-12-13
 
+- Add selectable local UCI and Lichess registered cloud-engine analysis. The app tests remote engines before connecting and stores their client secret in Windows Credential Manager.
+- Build three Windows release packages in CI and tagged releases: Stockfish plus Maia-3, Stockfish without Maia-3, and neither bundled engine.
+- Add an accessible React project website with direct latest-release downloads, the Markdown user guide and changelog, a Formspree-ready contact form, and GitHub Pages deployment.
+- Connect the shared local board editor to the current-position workflows: open Chess intelligence, save an exercise or standard-start repertoire line, attach a coach note, and launch Study tools at the exact FEN through Ctrl+K.
 - Prevent delayed Chess intelligence reports from touching a destroyed game window, and wrap live engine status inside the dashboard viewport.
 - Add a CI check for unused and undefined Python names, clean its existing findings, and fix the nested My study lines analysis route.
 - Make the main library and dashboard reflow their metric cards and workspace actions for compact displays; keep long status/errors readable in a wrapping output and Ctrl+K, and audit main-window control labels and command coverage.
@@ -116,7 +120,7 @@ Notable changes to Chess Assistant are recorded here.
 - Add saved PGN text comments and colored arrow/square annotations with visible board marks, square-level spoken descriptions, and a configurable board shortcut; add validated organizer CSV/XLSX round-sheet imports with preview and player-side inference.
 - Document study-center shortcuts, engine setup, local book formats, remote lookup behavior, and current scanned-diagram/PDF limitations.
 
-## 0.4.9
+### Calculation and model reliability
 
 - Add bundled CPU Maia-3 inference and a lightweight player-style model that can learn incrementally from newly imported games; document its data requirements and confidence limits.
 - Add review-based progress trends, player-specific training plans, mistake profiles, targeted exercises, and opponent preparation using the local game library.

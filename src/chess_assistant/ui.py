@@ -47,10 +47,12 @@ from .credentials import CredentialStore
 from .database import GameDatabase
 from .diagnostics import collect_diagnostics
 from .engine import (
+    LichessExternalEngine,
     Maia3Predictor,
     Stockfish,
     bundled_maia3_path,
     bundled_stockfish_path,
+    list_lichess_external_engines,
     probe_uci_engine,
 )
 from .game_analysis import (
@@ -106,7 +108,47 @@ def _configured_engine_options(database) -> dict:
     return value if isinstance(value, dict) else {}
 
 
+def _cloud_engine_credential_name(engine_id: str) -> str:
+    safe_id = re.sub(r"[^A-Za-z0-9_-]", "", (engine_id or ""))
+    if not safe_id or safe_id != engine_id or len(safe_id) > 160:
+        raise ValueError("The selected Lichess cloud engine ID is invalid.")
+    return f"lichess_external_engine_{safe_id}"
+
+
+def _analysis_engine_configured(database) -> bool:
+    """Whether the selected analysis backend has enough saved configuration to run."""
+    if database.get_setting("engine.analysis_backend", "local") == "lichess_external":
+        engine_id = (database.get_setting("engine.cloud.id", "") or "").strip()
+        if not engine_id:
+            return False
+        try:
+            return bool(CredentialStore().get(_cloud_engine_credential_name(engine_id)))
+        except (RuntimeError, ValueError, OSError):
+            return False
+    return bool((database.get_setting("engine.path", "") or "").strip())
+
+
+def _configured_analysis_engine(database, executable, *, threads=1, hash_mb=128, options=None):
+    """Build the configured local or remote analysis provider; local UCI remains separately saved."""
+    if database.get_setting("engine.analysis_backend", "local") == "lichess_external":
+        engine_id = (database.get_setting("engine.cloud.id", "") or "").strip()
+        if not engine_id:
+            raise RuntimeError("Choose a registered cloud engine in Settings → Engine & analysis first.")
+        secret = CredentialStore().get(_cloud_engine_credential_name(engine_id))
+        if not secret:
+            raise RuntimeError("Reconnect the selected cloud engine in Settings → Engine & analysis.")
+        return LichessExternalEngine(engine_id, secret, threads=threads, hash_mb=hash_mb)
+    if not executable:
+        raise RuntimeError("Select a local UCI engine or connect a Lichess cloud engine in Settings → Engine & analysis.")
+    return Stockfish(executable, threads=threads, hash_mb=hash_mb, options=options)
+
+
 def _configured_engine_name(database, default: str = "Stockfish") -> str:
+    if database.get_setting("engine.analysis_backend", "local") == "lichess_external":
+        cloud_name = (database.get_setting("engine.cloud.name", "") or "").strip()
+        if cloud_name:
+            return cloud_name[:128]
+        return "Lichess cloud engine"
     try:
         identity = json.loads(database.get_setting("engine.identity", "{}") or "{}")
     except (TypeError, ValueError):
@@ -1431,11 +1473,11 @@ def _board_palette_commands(owner, *, coach_setup=None):
 
         enabled = True
         if method_name == "_analyze_position":
-            enabled = bool(shortcut_database and shortcut_database.get_setting("engine.path", ""))
+            enabled = bool(shortcut_database and _analysis_engine_configured(shortcut_database))
             if hasattr(owner, "_live_analysis_cancel"):
                 enabled = enabled and owner._live_analysis_cancel is None and owner.analyze_button.IsEnabled()
         elif method_name == "_analyze_whole_game":
-            enabled = bool(shortcut_database and shortcut_database.get_setting("engine.path", ""))
+            enabled = bool(shortcut_database and _analysis_engine_configured(shortcut_database))
             if hasattr(owner, "_game_analysis_cancel"):
                 enabled = enabled and owner._game_analysis_cancel is None and owner.whole_game_button.IsEnabled()
         elif method_name == "_show_game_review" and shortcut_database is not None:
@@ -1446,7 +1488,7 @@ def _board_palette_commands(owner, *, coach_setup=None):
                 except (AttributeError, KeyError, RuntimeError, sqlite3.Error):
                     enabled = False
         elif method_name == "_create_game_report":
-            enabled = bool(shortcut_database and shortcut_database.get_setting("engine.path", ""))
+            enabled = bool(shortcut_database and _analysis_engine_configured(shortcut_database))
             if hasattr(owner, "_game_analysis_cancel"):
                 enabled = enabled and owner._game_analysis_cancel is None
         elif method_name == "_ask_coach":
@@ -1495,7 +1537,7 @@ def _board_palette_commands(owner, *, coach_setup=None):
             running = getattr(owner, "_live_analysis_cancel", None) is not None
             enabled = running if method_name == "_stop_live_analysis" else not running
             if method_name == "_start_live_analysis" and hasattr(owner, "live_analysis_button"):
-                enabled = (enabled and bool(shortcut_database and shortcut_database.get_setting("engine.path", ""))
+                enabled = (enabled and bool(shortcut_database and _analysis_engine_configured(shortcut_database))
                            and owner.live_analysis_button.IsEnabled()
                            and owner.whole_game_button.IsEnabled())
         action_button = getattr(owner, action_buttons.get(method_name, ""), None)
@@ -3219,12 +3261,12 @@ class ChessFrame(AccessibleFrame):
         )
         spectator_enabled = _spectator_analysis_enabled(self.database)
         self._spectator_analysis_item.Check(spectator_enabled)
-        self._spectator_analysis_item.Enable(bool(self.database.get_setting("engine.path", "")))
+        self._spectator_analysis_item.Enable(_analysis_engine_configured(self.database))
         self._own_game_analysis_item = live_menu.AppendCheckItem(
             wx.ID_ANY, "Stockfish advice in my verified live games (off by default)"
         )
         self._own_game_analysis_item.Check(_own_game_analysis_enabled(self.database))
-        self._own_game_analysis_item.Enable(bool(self.database.get_setting("engine.path", "")))
+        self._own_game_analysis_item.Enable(_analysis_engine_configured(self.database))
         self._live_commentary_item = live_menu.AppendCheckItem(wx.ID_ANY, "AI commentary for every live move")
         self._live_commentary_item.Check(self.database.get_setting("ai.live_commentary_enabled", "false").casefold() == "true")
         self._live_announcements_item = live_menu.AppendCheckItem(wx.ID_ANY, "Announce live game updates")
@@ -4419,8 +4461,8 @@ class ChessFrame(AccessibleFrame):
             return
         self._stockfish_game_frame = None
         engine_path = self.database.get_setting("engine.path", "") or ""
-        if not engine_path:
-            self.status.SetLabel("No analysis UCI engine is configured. Select one in Settings → Settings center → Engine & analysis tab.")
+        if not _analysis_engine_configured(self.database):
+            self.status.SetLabel("Select a local UCI engine or connect a cloud engine in Settings → Settings center → Engine & analysis tab.")
             self.announce_to_screen_reader(self.status.GetLabel())
             return
         self._stockfish_setup_in_progress = True
@@ -4462,8 +4504,8 @@ class ChessFrame(AccessibleFrame):
     def _open_board_editor(self, _event=None, *, initial_fen=None, initial_moves_san=()):
         """Open the shared editable engine board from the starting position or a validated FEN."""
         engine_path = self.database.get_setting("engine.path", "") or ""
-        if not engine_path:
-            message = "Configure a UCI engine in Settings → Engine & analysis before opening the position board."
+        if not _analysis_engine_configured(self.database):
+            message = "Select a local UCI engine or connect a cloud engine in Settings → Engine & analysis before opening the position board."
             self.status.SetLabel(message)
             self.announce_to_screen_reader(message)
             return
@@ -4566,8 +4608,7 @@ class ChessFrame(AccessibleFrame):
 
     def _toggle_spectator_analysis(self, _event, *, persist=True):
         enabled = self._spectator_analysis_item.IsChecked()
-        engine_path = self.database.get_setting("engine.path", "") or ""
-        if enabled and not engine_path:
+        if enabled and not _analysis_engine_configured(self.database):
             self._spectator_analysis_item.Check(False)
             wx.MessageBox("Set a Stockfish executable before enabling spectator analysis.",
                           "Stockfish required", wx.OK | wx.ICON_INFORMATION, self)
@@ -4602,7 +4643,7 @@ class ChessFrame(AccessibleFrame):
 
     def _toggle_own_game_analysis(self, _event, *, persist=True):
         enabled = self._own_game_analysis_item.IsChecked()
-        if enabled and not (self.database.get_setting("engine.path", "") or ""):
+        if enabled and not _analysis_engine_configured(self.database):
             self._own_game_analysis_item.Check(False)
             wx.MessageBox("Set a Stockfish executable before enabling live-game advice.",
                           "Stockfish required", wx.OK | wx.ICON_INFORMATION, self)
@@ -4660,7 +4701,8 @@ class ChessFrame(AccessibleFrame):
             threads = max(1, int(self.database.get_setting("engine.threads", "1")))
             hash_mb = max(16, int(self.database.get_setting("engine.hash_mb", "128")))
             multipv = min(3, max(1, int(self.database.get_setting("engine.multipv", "3"))))
-            with Stockfish(engine_path, threads=threads, hash_mb=hash_mb, options=_configured_engine_options(self.database)) as engine:
+            with _configured_analysis_engine(self.database, engine_path, threads=threads, hash_mb=hash_mb,
+                                             options=_configured_engine_options(self.database)) as engine:
                 while not self._spectator_analysis_stop.is_set():
                     try:
                         source, fen, game_id = self._spectator_analysis_queue.get(timeout=0.25)
@@ -4829,7 +4871,7 @@ class ChessFrame(AccessibleFrame):
         token = CredentialStore().get("lichess_api_token")
         dialog = LichessMonitorDialog(
             self, username,
-            engine_configured=bool(self.database.get_setting("engine.path", "")),
+            engine_configured=_analysis_engine_configured(self.database),
             board_api_available=bool(token),
         )
         if dialog.ShowModal() != wx.ID_OK:
@@ -5212,9 +5254,9 @@ class ChessFrame(AccessibleFrame):
             self._on_lichess_stream_announcement("Post-game Stockfish review is already running.")
             return
         engine_path = self.database.get_setting("engine.path", "") or ""
-        if not engine_path:
+        if not _analysis_engine_configured(self.database):
             self._on_lichess_stream_announcement(
-                "The game was recorded, but post-game review could not start because Stockfish is not configured."
+                "The game was recorded, but post-game review needs a configured local or cloud analysis engine."
             )
             return
         try:
@@ -5249,7 +5291,8 @@ class ChessFrame(AccessibleFrame):
 
         def work():
             try:
-                with Stockfish(engine_path, threads=threads, hash_mb=hash_mb, options=_configured_engine_options(self.database)) as engine:
+                with _configured_analysis_engine(self.database, engine_path, threads=threads, hash_mb=hash_mb,
+                                                 options=_configured_engine_options(self.database)) as engine:
                     reviews = analyze_game(
                         engine,
                         parsed.positions[0],
@@ -5787,9 +5830,9 @@ class ChessFrame(AccessibleFrame):
         self.database = new_database
         previous.close()
         self._spectator_analysis_item.Check(_spectator_analysis_enabled(new_database))
-        self._spectator_analysis_item.Enable(bool(new_database.get_setting("engine.path", "")))
+        self._spectator_analysis_item.Enable(_analysis_engine_configured(new_database))
         self._own_game_analysis_item.Check(_own_game_analysis_enabled(new_database))
-        self._own_game_analysis_item.Enable(bool(new_database.get_setting("engine.path", "")))
+        self._own_game_analysis_item.Enable(_analysis_engine_configured(new_database))
         self._refresh_games()
         self.status.SetLabel(f"Game library is now {target_path}.")
         self.announce_to_screen_reader(f"Game library changed. {health['game_count']} saved games.")
@@ -5837,9 +5880,9 @@ class ChessFrame(AccessibleFrame):
             return
         self.search.SetValue("")
         self._spectator_analysis_item.Check(_spectator_analysis_enabled(self.database))
-        self._spectator_analysis_item.Enable(bool(self.database.get_setting("engine.path", "")))
+        self._spectator_analysis_item.Enable(_analysis_engine_configured(self.database))
         self._own_game_analysis_item.Check(_own_game_analysis_enabled(self.database))
-        self._own_game_analysis_item.Enable(bool(self.database.get_setting("engine.path", "")))
+        self._own_game_analysis_item.Enable(_analysis_engine_configured(self.database))
         self._refresh_games()
         self.status.SetLabel("Game library restored from backup.")
 
@@ -7176,8 +7219,8 @@ class GameViewerDialog(AccessibleDialog):
             if self.review_commentary.GetValue():
                 self._queue_review_commentary(max(0, self.move_list.GetSelection()))
             return
-        if not self.database.get_setting("engine.path", ""):
-            message = "Automatic game analysis is ready, but Stockfish is not configured. Select one in Settings → Settings center → Engine & analysis tab."
+        if not _analysis_engine_configured(self.database):
+            message = "Automatic game analysis is ready, but no local or cloud engine is configured in Settings → Engine & analysis."
             self.live_analysis_output.ChangeValue(message)
             self._speak_gesture_text(message)
             return
@@ -7355,9 +7398,9 @@ class GameViewerDialog(AccessibleDialog):
                           "Stockfish is busy", wx.OK | wx.ICON_INFORMATION, self)
             return
         engine_path = self.database.get_setting("engine.path")
-        if not engine_path:
-            wx.MessageBox("Set the Stockfish executable from Play and Analyze menu first.",
-                          "Stockfish not configured", wx.OK | wx.ICON_INFORMATION, self)
+        if not _analysis_engine_configured(self.database):
+            wx.MessageBox("Select a local or cloud engine in Settings → Engine & analysis first.",
+                          "Analysis engine not configured", wx.OK | wx.ICON_INFORMATION, self)
             return
         try:
             multipv = int(self.database.get_setting("engine.multipv", "3"))
@@ -7383,7 +7426,8 @@ class GameViewerDialog(AccessibleDialog):
 
         def work():
             try:
-                with Stockfish(engine_path, threads=threads, hash_mb=hash_mb, options=_configured_engine_options(self.database)) as engine:
+                with _configured_analysis_engine(self.database, engine_path, threads=threads, hash_mb=hash_mb,
+                                                 options=_configured_engine_options(self.database)) as engine:
                     candidates = engine.analyse_live(
                         fen,
                         multipv=multipv,
@@ -7524,8 +7568,8 @@ class GameViewerDialog(AccessibleDialog):
         if self._live_analysis_cancel is not None or not self.whole_game_button.IsEnabled():
             return
         engine_path = self.database.get_setting("engine.path")
-        if not engine_path:
-            wx.MessageBox("Set the Stockfish executable from Play and Analyze menu first.", "Stockfish not configured", wx.OK | wx.ICON_INFORMATION, self)
+        if not _analysis_engine_configured(self.database):
+            wx.MessageBox("Select a local or cloud engine in Settings → Engine & analysis first.", "Analysis engine not configured", wx.OK | wx.ICON_INFORMATION, self)
             return
         index = self.move_list.GetSelection()
         fen = self._positions[max(0, index)]
@@ -7555,7 +7599,7 @@ class GameViewerDialog(AccessibleDialog):
 
         def work():
             try:
-                with Stockfish(engine_path,
+                with _configured_analysis_engine(self.database, engine_path,
                     threads=threads, hash_mb=hash_mb, options=_configured_engine_options(self.database)) as engine:
                     candidates = engine.analyse(
                         fen, depth=depth, multipv=multipv,
@@ -7657,8 +7701,8 @@ class GameViewerDialog(AccessibleDialog):
         if self._live_analysis_cancel is not None or not self.analyze_button.IsEnabled():
             return
         engine_path = self.database.get_setting("engine.path")
-        if not engine_path:
-            message = "Set the Stockfish executable from Play and Analyze menu before analyzing this game."
+        if not _analysis_engine_configured(self.database):
+            message = "Select a local or cloud engine in Settings → Engine & analysis before analyzing this game."
             self.live_analysis_output.ChangeValue(message)
             self._speak_gesture_text(message)
             return
@@ -7689,7 +7733,8 @@ class GameViewerDialog(AccessibleDialog):
 
         def work():
             try:
-                with Stockfish(engine_path, threads=threads, hash_mb=hash_mb, options=_configured_engine_options(self.database)) as engine:
+                with _configured_analysis_engine(self.database, engine_path, threads=threads, hash_mb=hash_mb,
+                                                 options=_configured_engine_options(self.database)) as engine:
                     reviews = analyze_game(
                         engine,
                         self._game["initial_fen"],
@@ -7774,9 +7819,9 @@ class GameViewerDialog(AccessibleDialog):
             self._speak_gesture_text("A whole-game analysis is already running.")
             return
         engine_path = (self.database.get_setting("engine.path", "") or "").strip()
-        if not engine_path:
-            self.live_analysis_output.ChangeValue("Choose a Stockfish engine in Settings → Settings center → Engine & analysis tab before creating a combined report.")
-            self._speak_gesture_text("Stockfish is not configured. Choose an engine first.")
+        if not _analysis_engine_configured(self.database):
+            self.live_analysis_output.ChangeValue("Choose a local or cloud analysis engine in Settings → Settings center → Engine & analysis before creating a combined report.")
+            self._speak_gesture_text("No local or cloud analysis engine is configured.")
             return
         try:
             depth = int(self.database.get_setting("engine.game_depth", "14"))
@@ -7819,7 +7864,8 @@ class GameViewerDialog(AccessibleDialog):
                     def report_progress(done, total):
                         wx.CallAfter(self._update_game_report_progress, done, total, "Stockfish")
 
-                    with Stockfish(engine_path, threads=threads, hash_mb=hash_mb, options=_configured_engine_options(self.database)) as engine:
+                    with _configured_analysis_engine(self.database, engine_path, threads=threads, hash_mb=hash_mb,
+                                                     options=_configured_engine_options(self.database)) as engine:
                         analyzed = analyze_game(
                             engine, game["initial_fen"], moves, depth=depth,
                             inaccuracy_cp=inaccuracy_cp, mistake_cp=mistake_cp, blunder_cp=blunder_cp,
@@ -8305,9 +8351,9 @@ class GameViewerDialog(AccessibleDialog):
         if cancel is not None:
             cancel.set()
         engine_path = self.database.get_setting("engine.path", "") or ""
-        if not engine_path:
+        if not _analysis_engine_configured(self.database):
             if self.review_commentary.GetValue():
-                self.ai_commentary_output.ChangeValue("AI commentary is waiting for the analysis engine. Configure the engine in Settings → Settings center → Engine & analysis tab.")
+                self.ai_commentary_output.ChangeValue("AI commentary is waiting for analysis. Configure a local or cloud engine in Settings → Settings center → Engine & analysis tab.")
             return
         try:
             _depth, _time_limit, multipv = _spectator_search_settings(self.database)
@@ -8331,7 +8377,8 @@ class GameViewerDialog(AccessibleDialog):
 
         def work():
             try:
-                with Stockfish(engine_path, threads=threads, hash_mb=hash_mb, options=_configured_engine_options(self.database)) as engine:
+                with _configured_analysis_engine(self.database, engine_path, threads=threads, hash_mb=hash_mb,
+                                                 options=_configured_engine_options(self.database)) as engine:
                     candidates = engine.analyse(
                         fen, depth=depth, time_limit=time_limit, multipv=multipv,
                         perspective=chess.WHITE, cancel=cancel,
@@ -8572,8 +8619,8 @@ class GameViewerDialog(AccessibleDialog):
         if self._live_analysis_cancel is not None or not self.analyze_button.IsEnabled():
             self._speak_gesture_text("Stockfish is already analyzing. Wait for it to finish before playing the best move.")
             return
-        if not self.database.get_setting("engine.path"):
-            message = "Set the Stockfish executable from Play and Analyze menu before playing the best move."
+        if not _analysis_engine_configured(self.database):
+            message = "Select a local or cloud engine in Settings → Engine & analysis before playing the best move."
             self.live_analysis_output.ChangeValue(message)
             self._speak_gesture_text(message)
             _play_ui_sound("Error")
@@ -9522,7 +9569,8 @@ class PlayStockfishFrame(AccessibleFrame):
 
         def work():
             try:
-                with Stockfish(engine_path, threads=threads, hash_mb=hash_mb, options=_configured_engine_options(self.database)) as engine:
+                with _configured_analysis_engine(self.database, engine_path, threads=threads, hash_mb=hash_mb,
+                                                 options=_configured_engine_options(self.database)) as engine:
                     candidates = engine.analyse(
                         fen, depth=None, time_limit=seconds, multipv=multipv,
                         perspective=chess.WHITE, cancel=cancel,
@@ -9682,7 +9730,8 @@ class PlayStockfishFrame(AccessibleFrame):
                     root_moves = [board.parse_san(item["san"]) for item in predictions]
                     if not root_moves:
                         raise RuntimeError("Maia-3 returned no legal move predictions.")
-                    with Stockfish(engine_path, threads=threads, hash_mb=hash_mb, options=_configured_engine_options(self.database)) as engine:
+                    with _configured_analysis_engine(self.database, engine_path, threads=threads, hash_mb=hash_mb,
+                                                     options=_configured_engine_options(self.database)) as engine:
                         baseline = engine.analyse(
                             fen, depth=depth, multipv=1, cancel=cancel,
                             progress=lambda candidates: wx.CallAfter(
@@ -9732,7 +9781,8 @@ class PlayStockfishFrame(AccessibleFrame):
                     return
                 style_model = self.database.get_player_style_model(self.opponent_name) if self.opponent_name else None
                 if style_model:
-                    with Stockfish(engine_path, threads=threads, hash_mb=hash_mb, options=_configured_engine_options(self.database)) as engine:
+                    with _configured_analysis_engine(self.database, engine_path, threads=threads, hash_mb=hash_mb,
+                                                     options=_configured_engine_options(self.database)) as engine:
                         result = engine.analyse(
                             fen, depth=depth, multipv=5, cancel=cancel,
                             progress=lambda candidates: wx.CallAfter(
@@ -9774,7 +9824,8 @@ class PlayStockfishFrame(AccessibleFrame):
                         style_choice = {"kind": "frequency", **profile_choice}
                         payload = (historical_move.uci(), None, None, style_choice)
                     else:
-                        with Stockfish(engine_path, threads=threads, hash_mb=hash_mb, options=_configured_engine_options(self.database)) as engine:
+                        with _configured_analysis_engine(self.database, engine_path, threads=threads, hash_mb=hash_mb,
+                                                         options=_configured_engine_options(self.database)) as engine:
                             result = engine.analyse(
                                 fen, depth=depth, multipv=1, cancel=cancel,
                                 progress=lambda candidates: wx.CallAfter(
@@ -10121,6 +10172,87 @@ class PlayStockfishFrame(AccessibleFrame):
     def _ask_coach(self, _event=None):
         return self._ask_coach_about_position(_event)
 
+    def _show_chess_intelligence(self, _event=None):
+        """Open player-model tools with the editable board's exact game context."""
+        game = {
+            "white": "You" if self.human_color == chess.WHITE else (self.opponent_name or self.engine_name),
+            "black": (self.opponent_name or self.engine_name) if self.human_color == chess.WHITE else "You",
+        }
+        dialog = ChessIntelligenceDialog(
+            self, self.database, game=game, fen=self.board_state.fen(),
+            position_board=self.board_state, position_ply=len(self.moves),
+        )
+        dialog.ShowModal()
+        dialog.Destroy()
+
+    def _save_training_position(self, _event=None):
+        """Save the current local-board position as a reusable training exercise."""
+        suggested_line = []
+        if (self._local_position_analysis_fen == self.board_state.fen()
+                and self._local_position_candidates):
+            suggested_line = [self._local_position_candidates[0].san]
+        dialog = TrainingPositionSetupDialog(self, " ".join(suggested_line))
+        if dialog.ShowModal() != wx.ID_OK:
+            dialog.Destroy()
+            return
+        prompt, solution, theme = dialog.get_values()
+        dialog.Destroy()
+        try:
+            position_id = self.database.save_training_position(
+                self.board_state.fen(), prompt, solution, source_ply=len(self.moves), theme=theme,
+            )
+        except (ValueError, sqlite3.Error) as exc:
+            wx.MessageBox(str(exc), "Could not save training exercise", wx.OK | wx.ICON_ERROR, self)
+            return
+        self._announce(f"Saved training exercise {position_id} from this board position.")
+        _play_ui_sound("GenericNotify")
+
+    def _save_repertoire_line(self, _event=None):
+        """Save the current standard-starting-position line to My study lines."""
+        if self._starting_board.fen() != chess.STARTING_FEN:
+            self._announce("A repertoire line can be saved only when this board started from the standard chess position.")
+            return
+        if not self.moves:
+            self._announce("Play or load at least one move before saving an opening line.")
+            return
+        default_color = "white" if self.human_color == chess.WHITE else "black"
+        dialog = SaveRepertoireLineDialog(self, {"opening": "", "eco": ""}, default_color)
+        if dialog.ShowModal() != wx.ID_OK:
+            dialog.Destroy()
+            return
+        values = dialog.get_values()
+        dialog.Destroy()
+        board = chess.Board()
+        moves_san = []
+        try:
+            for move in self.moves:
+                moves_san.append(board.san(move))
+                board.push(move)
+            entry_id = self.database.save_repertoire_line(
+                values["name"], values["color"], moves_san, eco=values["eco"],
+            )
+        except (ValueError, sqlite3.Error) as exc:
+            wx.MessageBox(str(exc), "Could not save opening line", wx.OK | wx.ICON_ERROR, self)
+            return
+        self._announce(f"Saved opening line {values['name']} to My study lines, entry {entry_id}.")
+        _play_ui_sound("GenericNotify")
+
+    def _add_position_journal_entry(self, _event=None):
+        dialog = CoachJournalEntryDialog(self, fen=self.board_state.fen())
+        if dialog.ShowModal() == wx.ID_OK:
+            try:
+                dialog.save(self.database)
+                self._announce("Coach note or goal saved for this position.")
+                _play_ui_sound("GenericNotify")
+            except (ValueError, sqlite3.Error) as exc:
+                wx.MessageBox(str(exc), "Could not save coach journal entry", wx.OK | wx.ICON_ERROR, self)
+        dialog.Destroy()
+
+    def _open_study_tools(self, _event=None):
+        dialog = StudyResourcesDialog(self, self.database, initial_fen=self.board_state.fen())
+        dialog.ShowModal()
+        dialog.Destroy()
+
     def _annotate_position(self, _event=None):
         return _apply_position_annotation(
             self, database=self.database, board_panel=self.board,
@@ -10168,7 +10300,8 @@ class PlayStockfishFrame(AccessibleFrame):
 
         def work():
             try:
-                with Stockfish(engine_path, threads=threads, hash_mb=hash_mb, options=_configured_engine_options(self.database)) as engine:
+                with _configured_analysis_engine(self.database, engine_path, threads=threads, hash_mb=hash_mb,
+                                                 options=_configured_engine_options(self.database)) as engine:
                     candidates = engine.analyse(
                         fen, depth=depth, time_limit=time_limit, multipv=multipv,
                         perspective=chess.WHITE,
@@ -10211,7 +10344,12 @@ class PlayStockfishFrame(AccessibleFrame):
         def work():
             try:
                 depth, time_limit, multipv = _spectator_search_settings(self.database)
-                with Stockfish(self.engine_path, threads=int(self.database.get_setting("engine.threads", "1")), hash_mb=int(self.database.get_setting("engine.hash_mb", "128")), options=_configured_engine_options(self.database)) as engine:
+                with _configured_analysis_engine(
+                    self.database, self.engine_path,
+                    threads=int(self.database.get_setting("engine.threads", "1")),
+                    hash_mb=int(self.database.get_setting("engine.hash_mb", "128")),
+                    options=_configured_engine_options(self.database),
+                ) as engine:
                     candidates = engine.analyse(
                         fen, depth=depth, time_limit=time_limit, multipv=multipv, cancel=cancel
                     )
@@ -11264,7 +11402,7 @@ class OpeningRepertoireDialog(AccessibleDialog):
         )
         has_selection = self.list.GetFirstSelected() != -1
         self.practice_button.Enable(has_selection)
-        self.analyze_button.Enable(has_selection and bool(self.database.get_setting("engine.path", "")))
+        self.analyze_button.Enable(has_selection and _analysis_engine_configured(self.database))
         self.notes_button.Enable(has_selection)
         self.delete_button.Enable(has_selection)
         for item in self._visible:
@@ -11300,7 +11438,7 @@ class OpeningRepertoireDialog(AccessibleDialog):
             return
         item = self._visible[index]
         self.practice_button.Enable(True)
-        self.analyze_button.Enable(bool(self.database.get_setting("engine.path", "")))
+        self.analyze_button.Enable(_analysis_engine_configured(self.database))
         self.notes_button.Enable(True)
         self.delete_button.Enable(True)
         turns = []
@@ -11348,9 +11486,9 @@ class OpeningRepertoireDialog(AccessibleDialog):
         if not item:
             wx.MessageBox("Select an opening line first.", "No line selected", wx.OK | wx.ICON_INFORMATION, self)
             return
-        if not self.database.get_setting("engine.path", ""):
+        if not _analysis_engine_configured(self.database):
             wx.MessageBox(
-                "Configure a UCI engine in Settings → Engine & analysis before opening the analysis board.",
+                "Configure a local or cloud analysis engine in Settings → Engine & analysis before opening the analysis board.",
                 "Engine required", wx.OK | wx.ICON_INFORMATION, self,
             )
             return
@@ -14652,6 +14790,53 @@ class SettingsCenterDialog(AccessibleDialog):
         test_engine.Bind(wx.EVT_BUTTON, self._test_configured_engine)
         engine_buttons.Add(test_engine, 0)
         engine_root.Add(engine_buttons, 0, wx.LEFT | wx.RIGHT | wx.TOP, 12)
+        analysis_source_label = wx.StaticText(engine_page, label="Analysis engine source")
+        analysis_source_label.SetName("Analysis engine source setting label")
+        engine_root.Add(analysis_source_label, 0, wx.LEFT | wx.RIGHT | wx.TOP, 12)
+        self.analysis_source_choice = wx.Choice(
+            engine_page, choices=["Local UCI executable", "Lichess registered cloud engine"],
+        )
+        self.analysis_source_choice.SetName(
+            "Select local UCI or connected Lichess cloud engine for analysis and local engine play"
+        )
+        saved_source = frame.database.get_setting("engine.analysis_backend", "local")
+        self.analysis_source_choice.SetSelection(1 if saved_source == "lichess_external" else 0)
+        engine_root.Add(self.analysis_source_choice, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 12)
+        cloud_id = (frame.database.get_setting("engine.cloud.id", "") or "").strip()
+        cloud_name = (frame.database.get_setting("engine.cloud.name", "") or "").strip()
+        self.cloud_engine_choice = wx.Choice(engine_page, choices=[])
+        self.cloud_engine_choice.SetName("Select one of your registered Lichess remote analysis engines")
+        self._cloud_engine_records = []
+        if cloud_id:
+            self._cloud_engine_records.append({"id": cloud_id, "name": cloud_name or cloud_id})
+            self.cloud_engine_choice.Append(f"{cloud_name or 'Saved engine'} · {cloud_id}")
+            self.cloud_engine_choice.SetSelection(0)
+        engine_root.Add(wx.StaticText(engine_page, label="Registered Lichess cloud engine"),
+                        0, wx.LEFT | wx.RIGHT | wx.TOP, 12)
+        engine_root.Add(self.cloud_engine_choice, 0, wx.LEFT | wx.RIGHT | wx.EXPAND, 12)
+        cloud_buttons = wx.BoxSizer(wx.HORIZONTAL)
+        self.refresh_cloud_engines_button = wx.Button(engine_page, label="Refresh cloud engines")
+        self.refresh_cloud_engines_button.SetName(
+            "Load engines registered to the configured Lichess account using its engine:read token"
+        )
+        self.refresh_cloud_engines_button.Bind(wx.EVT_BUTTON, self._refresh_cloud_engines)
+        cloud_buttons.Add(self.refresh_cloud_engines_button, 0, wx.RIGHT, 8)
+        self.connect_cloud_engine_button = wx.Button(engine_page, label="Test and connect cloud engine")
+        self.connect_cloud_engine_button.SetName(
+            "Verify the selected remote engine responds, then securely save its credential and select it for analysis"
+        )
+        self.connect_cloud_engine_button.Bind(wx.EVT_BUTTON, self._connect_cloud_engine)
+        cloud_buttons.Add(self.connect_cloud_engine_button, 0)
+        engine_root.Add(cloud_buttons, 0, wx.LEFT | wx.RIGHT | wx.TOP, 12)
+        cloud_help = wx.StaticText(engine_page, label=(
+            "Register and run an external engine provider through Lichess first. Create a Lichess API token with "
+            "engine:read, configure it under Lichess & live, refresh this list, then test and connect an engine. "
+            "Its client secret is stored in Windows Credential Manager. The local UCI path remains saved and "
+            "can be selected at any time."
+        ))
+        cloud_help.SetName("Steps, requirements, and secure storage for connecting remote Lichess engines")
+        cloud_help.Wrap(760)
+        engine_root.Add(cloud_help, 0, wx.LEFT | wx.RIGHT | wx.TOP | wx.EXPAND, 12)
         embed_form("Engine & analysis", engine_page, "Position and live engine settings",
                    StockfishSettingsDialog(self, frame.database), lambda form: form.save())
         embed_form("Engine & analysis", engine_page, "Whole-game review settings",
@@ -14939,7 +15124,10 @@ class SettingsCenterDialog(AccessibleDialog):
 
     def _save_current_tab(self, _event=None):
         title = self.notebook.GetPageText(self.notebook.GetSelection())
+        selected_analysis_backend = None
         if title == "Engine & analysis":
+            selected_analysis_backend = ("lichess_external" if self.analysis_source_choice.GetSelection() == 1
+                                         else "local")
             selected_engine = self.engine_path_picker.GetPath().strip()
             configured_engine = (self.frame.database.get_setting("engine.path", "") or "").strip()
             if selected_engine and selected_engine != configured_engine:
@@ -14947,11 +15135,22 @@ class SettingsCenterDialog(AccessibleDialog):
                 self.frame.announce_to_screen_reader(message)
                 wx.MessageBox(message, "Engine verification required", wx.OK | wx.ICON_INFORMATION, self)
                 return
+            if selected_analysis_backend == "lichess_external":
+                cloud_id = (self.frame.database.get_setting("engine.cloud.id", "") or "").strip()
+                try:
+                    connected = bool(cloud_id and CredentialStore().get(_cloud_engine_credential_name(cloud_id)))
+                except (RuntimeError, ValueError, OSError):
+                    connected = False
+                if not connected:
+                    message = "Refresh the registered cloud engines and connect one before selecting cloud analysis."
+                    self.frame.announce_to_screen_reader(message)
+                    wx.MessageBox(message, "Cloud engine not connected", wx.OK | wx.ICON_INFORMATION, self)
+                    return
         if title == "Lichess & live":
             if ((self.own_game_analysis.GetValue() or self.spectator_analysis.GetValue())
-                    and not (self.frame.database.get_setting("engine.path", "") or "")):
-                wx.MessageBox("Configure a Stockfish engine before enabling live engine analysis.",
-                              "Stockfish required", wx.OK | wx.ICON_INFORMATION, self)
+                    and not _analysis_engine_configured(self.frame.database)):
+                wx.MessageBox("Configure a local or cloud analysis engine before enabling live engine analysis.",
+                              "Analysis engine required", wx.OK | wx.ICON_INFORMATION, self)
                 return
         if title == "On-device intelligence":
             maia_path = self.maia_path_picker.GetPath().strip()
@@ -14982,6 +15181,8 @@ class SettingsCenterDialog(AccessibleDialog):
             with self.frame.database.settings_transaction():
                 for form, save_callback in self._forms_by_page.get(title, []):
                     save_callback(form)
+                if title == "Engine & analysis":
+                    self.frame.database.set_setting("engine.analysis_backend", selected_analysis_backend)
                 if title == "Lichess & live":
                     database = self.frame.database
                     database.set_setting("engine.own_game_analysis", str(self.own_game_analysis.GetValue()).lower())
@@ -15018,6 +15219,7 @@ class SettingsCenterDialog(AccessibleDialog):
         if title == "Engine & analysis":
             configured = bool(self.frame.database.get_setting("engine.path", ""))
             self.frame._engine_probe_item.Enable(configured)
+            configured = _analysis_engine_configured(self.frame.database)
             self.frame._spectator_analysis_item.Enable(configured)
             self.frame._own_game_analysis_item.Enable(configured)
         if start_auto_learning:
@@ -15035,6 +15237,126 @@ class SettingsCenterDialog(AccessibleDialog):
             wx.MessageBox(message, "No engine selected", wx.OK | wx.ICON_INFORMATION, self)
             return
         self.frame._probe_engine_async(path, save_after_probe=True)
+
+    def _refresh_cloud_engines(self, _event=None):
+        worker = getattr(self, "_cloud_engine_refresh_thread", None)
+        if worker is not None and worker.is_alive():
+            return
+        self.refresh_cloud_engines_button.Disable()
+        self.frame.status.SetLabel("Loading registered Lichess cloud engines…")
+
+        def work():
+            try:
+                token = CredentialStore().get("lichess_api_token")
+                result = (list_lichess_external_engines(token or ""), None)
+            except Exception as exc:  # noqa: BLE001 - API, token, and credential-vault errors vary.
+                result = ([], str(exc))
+            wx.CallAfter(self._finish_cloud_engine_refresh, result)
+
+        self._cloud_engine_refresh_thread = threading.Thread(
+            target=work, name="lichess-cloud-engine-list", daemon=True,
+        )
+        self._cloud_engine_refresh_thread.start()
+        return "Loading registered Lichess cloud engines in the background."
+
+    def _finish_cloud_engine_refresh(self, result):
+        try:
+            if self.IsBeingDeleted():
+                return
+        except (AttributeError, RuntimeError, wx.wxAssertionError):
+            return
+        records, error = result
+        self.refresh_cloud_engines_button.Enable(True)
+        if error:
+            self.frame.status.SetLabel(f"Cloud engine list failed: {error}")
+            self.frame.announce_to_screen_reader(self.frame.status.GetLabel())
+            return
+        selected_id = self.frame.database.get_setting("engine.cloud.id", "")
+        self._cloud_engine_records = records
+        self.cloud_engine_choice.Clear()
+        for record in records:
+            self.cloud_engine_choice.Append(f"{record['name']} · {record['id']}")
+        selected = next((index for index, record in enumerate(records) if record["id"] == selected_id), 0)
+        if records:
+            self.cloud_engine_choice.SetSelection(selected)
+            message = f"Found {len(records)} registered cloud engine(s). Select one and choose Test and connect cloud engine."
+        else:
+            message = "No cloud engines are registered to this Lichess account. Register an external engine provider first."
+        self.frame.status.SetLabel(message)
+        self.frame.announce_to_screen_reader(message)
+
+    def _connect_cloud_engine(self, _event=None):
+        selection = self.cloud_engine_choice.GetSelection()
+        if not 0 <= selection < len(self._cloud_engine_records):
+            message = "Refresh the cloud engine list and select a registered engine first."
+            self.frame.announce_to_screen_reader(message)
+            wx.MessageBox(message, "No cloud engine selected", wx.OK | wx.ICON_INFORMATION, self)
+            return
+        record = self._cloud_engine_records[selection]
+        engine_id = str(record.get("id", ""))
+        secret = str(record.get("clientSecret", ""))
+        if not secret:
+            message = "Lichess did not return a client secret. Create an API token with engine:read and refresh the list."
+            self.frame.announce_to_screen_reader(message)
+            wx.MessageBox(message, "Cloud engine credentials unavailable", wx.OK | wx.ICON_INFORMATION, self)
+            return
+        self.connect_cloud_engine_button.Disable()
+        self.frame.status.SetLabel(f"Testing {record.get('name', 'cloud engine')}…")
+
+        def work():
+            try:
+                remote = LichessExternalEngine(engine_id, secret)
+                candidates = remote.analyse(
+                    chess.STARTING_FEN, depth=None, time_limit=1.0, multipv=1,
+                )
+                if not candidates:
+                    raise RuntimeError("The remote engine returned no legal analysis line.")
+                error = None
+            except Exception as exc:  # noqa: BLE001 - remote provider and network errors vary.
+                error = str(exc)
+            wx.CallAfter(self._finish_cloud_engine_connection, record, secret, error)
+
+        self._cloud_engine_connect_thread = threading.Thread(
+            target=work, name="lichess-cloud-engine-connect", daemon=True,
+        )
+        self._cloud_engine_connect_thread.start()
+        return "Testing the selected Lichess cloud engine in the background."
+
+    def _finish_cloud_engine_connection(self, record, secret, error):
+        try:
+            if self.IsBeingDeleted():
+                return
+        except (AttributeError, RuntimeError, wx.wxAssertionError):
+            return
+        self.connect_cloud_engine_button.Enable(True)
+        if error:
+            message = f"Cloud engine test failed: {error}"
+            self.frame.status.SetLabel(message)
+            self.frame.announce_to_screen_reader(message)
+            wx.MessageBox(message, "Cloud engine test failed", wx.OK | wx.ICON_ERROR, self)
+            return
+        engine_id = str(record.get("id", ""))
+        try:
+            credential_name = _cloud_engine_credential_name(engine_id)
+            CredentialStore().set(credential_name, secret)
+            with self.frame.database.settings_transaction():
+                self.frame.database.set_setting("engine.cloud.id", engine_id)
+                self.frame.database.set_setting("engine.cloud.name", str(record.get("name", "Lichess cloud engine")))
+                self.frame.database.set_setting("engine.analysis_backend", "lichess_external")
+            self.analysis_source_choice.SetSelection(1)
+        except Exception as exc:  # noqa: BLE001 - settings and OS credential vault failures vary.
+            message = f"Cloud engine could not be connected: {exc}"
+            self.frame.status.SetLabel(message)
+            self.frame.announce_to_screen_reader(message)
+            wx.MessageBox(message, "Cloud engine connection failed", wx.OK | wx.ICON_ERROR, self)
+            return
+        self._saved_tab_states["Engine & analysis"] = self._capture_tab_state("Engine & analysis")
+        self.frame._spectator_analysis_item.Enable(True)
+        self.frame._own_game_analysis_item.Enable(True)
+        message = f"Connected {record.get('name', 'Lichess cloud engine')} for analysis and local engine play."
+        self.frame.status.SetLabel(message)
+        self.frame.announce_to_screen_reader(message)
+        _play_ui_sound("GenericNotify")
 
     def _on_page_changed(self, event):
         self._update_save_button()

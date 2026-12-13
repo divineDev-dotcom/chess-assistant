@@ -4,12 +4,17 @@ from __future__ import annotations
 
 import subprocess
 import sys
+import json
+import uuid
 from collections.abc import Callable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from threading import Event, RLock
 from time import monotonic
+from urllib.error import HTTPError, URLError
+from urllib.parse import quote
+from urllib.request import Request, urlopen
 
 import chess
 import chess.engine
@@ -26,6 +31,212 @@ class Candidate:
     win_percent: int | None = None
     draw_percent: int | None = None
     loss_percent: int | None = None
+
+
+LICHESS_API_ROOT = "https://lichess.org"
+LICHESS_ENGINE_ROOT = "https://engine.lichess.ovh"
+
+
+def list_lichess_external_engines(access_token: str) -> list[dict]:
+    """Return engines registered to this Lichess account (requires engine:read)."""
+    token = (access_token or "").strip()
+    if not token:
+        raise ValueError("Set a Lichess API token with the engine:read scope first.")
+    request = Request(
+        f"{LICHESS_API_ROOT}/api/external-engine",
+        headers={"Authorization": f"Bearer {token}", "Accept": "application/json",
+                 "User-Agent": "Chess Assistant desktop application"},
+    )
+    try:
+        with urlopen(request, timeout=20) as response:
+            payload = json.loads(response.read(2_000_000).decode("utf-8"))
+    except HTTPError as exc:
+        if exc.code in {401, 403}:
+            raise RuntimeError("Lichess rejected the token. Create one with the engine:read scope.") from exc
+        raise RuntimeError(f"Lichess engine list request failed with HTTP {exc.code}.") from exc
+    except (URLError, TimeoutError, OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise RuntimeError(f"Could not load Lichess cloud engines: {type(exc).__name__}.") from exc
+    if not isinstance(payload, list):
+        raise RuntimeError("Lichess returned an invalid external-engine list.")
+    return [item for item in payload if isinstance(item, dict) and item.get("id") and item.get("name")]
+
+
+class _CloudAnalysisHandle:
+    def __init__(self, cancel: Event):
+        self._cancel = cancel
+
+    def stop(self):
+        self._cancel.set()
+
+
+class LichessExternalEngine:
+    """Analyze with an engine registered to the user's Lichess external-engine account."""
+
+    def __init__(self, engine_id: str, client_secret: str, *, threads: int = 1, hash_mb: int = 128,
+                 base_url: str = LICHESS_ENGINE_ROOT):
+        self.engine_id = (engine_id or "").strip()
+        self.client_secret = (client_secret or "").strip()
+        self.threads = max(1, int(threads))
+        self.hash_mb = max(16, int(hash_mb))
+        self.base_url = base_url.rstrip("/")
+        if not self.engine_id or not self.client_secret:
+            raise ValueError("Select a registered Lichess cloud engine and connect its saved credential.")
+        if self.base_url != LICHESS_ENGINE_ROOT and not self.base_url.startswith("http://localhost:"):
+            raise ValueError("Cloud engine requests must use the official HTTPS endpoint.")
+        self.identity = {"name": "Lichess cloud engine", "id": self.engine_id}
+
+    def start(self):
+        return None
+
+    def close(self):
+        return None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        self.close()
+
+    @staticmethod
+    def _candidate(board: chess.Board, item: dict, perspective: chess.Color) -> Candidate | None:
+        moves = item.get("moves")
+        if not isinstance(moves, list) or not moves:
+            return None
+        cp = item.get("cp")
+        mate = item.get("mate")
+        if cp is None and mate is None:
+            return None
+        try:
+            cp = int(cp) if cp is not None else None
+            mate = int(mate) if mate is not None else None
+        except (TypeError, ValueError, OverflowError):
+            return None
+        line_board = board.copy(stack=True)
+        san_line = []
+        uci_line = []
+        try:
+            for raw_move in moves:
+                move = line_board.parse_uci(str(raw_move))
+                san_line.append(line_board.san(move))
+                uci_line.append(move.uci())
+                line_board.push(move)
+        except (ValueError, TypeError):
+            return None
+        white_cp = cp
+        white_mate = mate
+        shown_cp = white_cp if perspective == chess.WHITE else -white_cp if white_cp is not None else None
+        shown_mate = white_mate if perspective == chess.WHITE else -white_mate if white_mate is not None else None
+        score = (f"Mate in {shown_mate}" if shown_mate is not None and shown_mate >= 0 else
+                 f"Getting mated in {abs(shown_mate)}" if shown_mate is not None else
+                 f"{shown_cp / 100:+.2f} pawns" if shown_cp is not None else "Evaluation unavailable")
+        return Candidate(san_line[0], score, shown_cp, shown_mate, " ".join(san_line),
+                         int(item.get("depth") or 0) or None)
+
+    def analyse(self, fen: str, depth: int | None = 16, multipv: int = 3,
+                perspective: chess.Color = chess.WHITE, time_limit: float | None = None,
+                cancel: Event | None = None, progress: Callable[[list[Candidate]], None] | None = None,
+                progress_interval: float = 0.75, root_moves: list[chess.Move] | None = None) -> list[Candidate]:
+        if (depth is None) == (time_limit is None):
+            raise ValueError("Choose exactly one of depth or time limit.")
+        if depth is not None and not 1 <= depth <= 99:
+            raise ValueError("Depth must be 1-99.")
+        if time_limit is not None and not 0.05 <= time_limit <= 300:
+            raise ValueError("Analysis time must be between 0.05 and 300 seconds.")
+        if not 1 <= multipv <= 5:
+            raise ValueError("Lichess cloud engines support one to five candidate lines.")
+        board = chess.Board(fen)
+        if not board.is_valid():
+            raise ValueError("Cannot analyze an invalid chess position.")
+        if root_moves is not None:
+            if any(move not in board.legal_moves for move in root_moves):
+                raise ValueError("Root move filter contains an illegal move.")
+            raise ValueError("The Lichess cloud-engine API does not accept root-move restrictions; use a local UCI engine for filtered Maia analysis.")
+        work = {
+            "sessionId": uuid.uuid4().hex,
+            "threads": self.threads,
+            "hash": self.hash_mb,
+            "multiPv": multipv,
+            "variant": "chess",
+            "initialFen": fen,
+            "moves": [],
+        }
+        if depth is not None:
+            work["depth"] = depth
+        else:
+            work["movetime"] = max(50, min(300_000, round(time_limit * 1000)))
+        payload = json.dumps({"clientSecret": self.client_secret, "work": work}).encode("utf-8")
+        request = Request(
+            f"{self.base_url}/api/external-engine/{quote(self.engine_id, safe='')}/analyse",
+            data=payload,
+            headers={"Content-Type": "application/json", "Accept": "application/x-ndjson",
+                     "User-Agent": "Chess Assistant desktop application"},
+            method="POST",
+        )
+        latest: list[Candidate] = []
+        last_progress = float("-inf")
+        try:
+            response_context = urlopen(request, timeout=max(20, min(320, (time_limit or 20) + 20)))
+            with response_context as response:
+                while True:
+                    if cancel is not None and cancel.is_set():
+                        response.close()
+                        return latest
+                    line = response.readline(1_000_000)
+                    if not line:
+                        break
+                    try:
+                        packet = json.loads(line.decode("utf-8"))
+                    except (UnicodeError, json.JSONDecodeError):
+                        continue
+                    if not isinstance(packet, dict) or not isinstance(packet.get("pvs"), list):
+                        continue
+                    candidates = []
+                    for item in packet["pvs"]:
+                        if not isinstance(item, dict):
+                            continue
+                        candidate = self._candidate(board, item, perspective)
+                        if candidate:
+                            candidates.append(candidate)
+                    if candidates:
+                        latest = candidates[:multipv]
+                        now = monotonic()
+                        if progress is not None and now - last_progress >= progress_interval:
+                            progress(latest)
+                            last_progress = now
+        except HTTPError as exc:
+            detail = "The remote engine may be offline or its client secret may be invalid."
+            if exc.code == 404:
+                detail = "The registered cloud engine was not found or its provider is offline."
+            elif exc.code in {401, 403}:
+                detail = "The cloud engine rejected its saved client secret. Reconnect it in Settings."
+            raise RuntimeError(f"Lichess cloud analysis failed (HTTP {exc.code}). {detail}") from exc
+        except (URLError, TimeoutError, OSError) as exc:
+            if cancel is not None and cancel.is_set():
+                return latest
+            raise RuntimeError(f"Lichess cloud analysis could not reach the engine provider: {type(exc).__name__}.") from exc
+        if not latest and not (cancel is not None and cancel.is_set()):
+            raise RuntimeError("The cloud engine returned no legal analysis lines. Check that its provider is online.")
+        if progress is not None and latest and (cancel is None or not cancel.is_set()):
+            progress(latest)
+        return latest
+
+    def analyse_live(self, fen: str, *, multipv: int = 3, perspective: chess.Color = chess.WHITE,
+                     cancel: Event, update_interval: float = 1.0,
+                     progress: Callable[[list[Candidate]], None] | None = None,
+                     on_started: Callable[[object], None] | None = None) -> list[Candidate]:
+        if not 0.1 <= update_interval <= 10:
+            raise ValueError("Live update interval must be between 0.1 and 10 seconds.")
+        handle = _CloudAnalysisHandle(cancel)
+        if on_started:
+            on_started(handle)
+        latest = []
+        while not cancel.is_set():
+            latest = self.analyse(
+                fen, depth=None, time_limit=max(1.0, update_interval), multipv=multipv,
+                perspective=perspective, cancel=cancel, progress=progress,
+                progress_interval=update_interval,
+            ) or latest
+        return latest
 
 
 def bundled_stockfish_path(app_root: str | Path | None = None) -> Path | None:

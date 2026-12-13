@@ -1757,6 +1757,32 @@ def test_position_board_editor_loads_fen_and_saves_position_annotations_in_pgn(t
     wx.App.GetInstance().ProcessPendingEvents()
 
 
+def test_analysis_engine_source_switches_between_cloud_and_local_without_losing_local_path(tmp_path, monkeypatch):
+    database = GameDatabase(tmp_path / "engine-source-switch.sqlite3")
+    database.set_setting("engine.path", "C:/Engines/stockfish.exe")
+    database.set_setting("engine.analysis_backend", "lichess_external")
+    database.set_setting("engine.cloud.id", "eei_remote")
+    database.set_setting("engine.cloud.name", "Remote Stockfish")
+
+    class FakeCredentials:
+        @staticmethod
+        def get(_name):
+            return "client-secret"
+
+    monkeypatch.setattr(ui_module, "CredentialStore", FakeCredentials)
+    assert ui_module._analysis_engine_configured(database)
+    cloud = ui_module._configured_analysis_engine(database, "C:/Engines/stockfish.exe")
+    assert isinstance(cloud, ui_module.LichessExternalEngine)
+    assert cloud.engine_id == "eei_remote"
+    assert database.get_setting("engine.path") == "C:/Engines/stockfish.exe"
+
+    database.set_setting("engine.analysis_backend", "local")
+    local = ui_module._configured_analysis_engine(database, "C:/Engines/stockfish.exe")
+    assert isinstance(local, ui_module.Stockfish)
+    assert local.executable.as_posix() == "C:/Engines/stockfish.exe"
+    database.close()
+
+
 def test_sound_theme_setting_persists_and_all_event_assets_exist(tmp_path):
     _app = wx.App.GetInstance() or wx.App(False)
     database = GameDatabase(tmp_path / "sound-theme.sqlite3")
@@ -2342,6 +2368,96 @@ def test_shared_board_editor_preserves_opening_line_as_pgn_context(tmp_path, mon
     frame.Destroy()
     database.close()
     wx.App.GetInstance().ProcessPendingEvents()
+
+
+def test_shared_board_editor_connects_position_to_repertoire_training_and_notes(tmp_path, monkeypatch):
+    _app = wx.App.GetInstance() or wx.App(False)
+    database = GameDatabase(tmp_path / "board-workflow-links.sqlite3")
+    frame = ChessFrame(database)
+    monkeypatch.setattr(ui_module.PlayStockfishFrame, "_start_local_position_analysis",
+                        lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(ui_module, "_queue_auto_learning_from_owner", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(ui_module, "_play_ui_sound", lambda *_args, **_kwargs: None)
+    editor = ui_module.PlayStockfishFrame(
+        frame, database, "unused-stockfish.exe", human_color=chess.WHITE,
+        position_editor=True,
+    )
+    for san in ("e4", "c5"):
+        move = editor.board_state.parse_san(san)
+        editor.board_state.push(move)
+        editor.moves.append(move)
+
+    class FakeRepertoireDialog:
+        def __init__(self, *_args):
+            pass
+
+        @staticmethod
+        def ShowModal():
+            return wx.ID_OK
+
+        @staticmethod
+        def get_values():
+            return {"name": "Local Sicilian", "color": "white", "eco": "B20"}
+
+        @staticmethod
+        def Destroy():
+            pass
+
+    class FakeTrainingDialog:
+        def __init__(self, *_args):
+            pass
+
+        @staticmethod
+        def ShowModal():
+            return wx.ID_OK
+
+        @staticmethod
+        def get_values():
+            return "Find a developing move.", ["Nf3"], "Strategy"
+
+        @staticmethod
+        def Destroy():
+            pass
+
+    class FakeJournalDialog:
+        def __init__(self, _parent, *, fen=None):
+            self.fen = fen
+
+        @staticmethod
+        def ShowModal():
+            return wx.ID_OK
+
+        def save(self, target_database):
+            target_database.save_journal_entry("note", "Board idea", "Develop with tempo.", fen=self.fen)
+
+        @staticmethod
+        def Destroy():
+            pass
+
+    monkeypatch.setattr(ui_module, "SaveRepertoireLineDialog", FakeRepertoireDialog)
+    monkeypatch.setattr(ui_module, "TrainingPositionSetupDialog", FakeTrainingDialog)
+    monkeypatch.setattr(ui_module, "CoachJournalEntryDialog", FakeJournalDialog)
+    editor._save_repertoire_line()
+    editor._save_training_position()
+    editor._add_position_journal_entry()
+
+    repertoire = database.get_repertoire_entries("Local Sicilian", "white")
+    exercises = database.get_training_positions()
+    notes = database.get_journal_entries()
+    assert len(repertoire) == 1 and repertoire[0]["moves_san"] == ["e4", "c5"]
+    assert len(exercises) == 1 and exercises[0]["fen"] == editor.board_state.fen()
+    assert exercises[0]["solution_san"] == ["Nf3"]
+    assert len(notes) == 1 and notes[0]["fen"] == editor.board_state.fen()
+
+    commands = {entry.label for entry in ui_module._board_palette_commands(editor)}
+    assert {
+        "Open Chess intelligence here", "Save position as training exercise", "Save opening line",
+        "Annotate position", "Open study tools at this position", "Save coach note or goal",
+    } <= commands
+    editor.Destroy()
+    frame.Destroy()
+    database.close()
+    wx.GetApp().ProcessPendingEvents()
 
 
 def test_tournament_workspace_opens_selected_event_page_and_palette_availability(tmp_path, monkeypatch):

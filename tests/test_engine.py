@@ -1,3 +1,5 @@
+import io
+import json
 import threading
 
 import chess
@@ -5,11 +7,14 @@ import chess.engine
 import pytest
 
 from chess_assistant.engine import (
+    LichessExternalEngine,
     Maia3Predictor,
     Stockfish,
     bundled_stockfish_path,
+    list_lichess_external_engines,
     probe_uci_engine,
 )
+import chess_assistant.engine as engine_module
 
 
 def test_bundled_stockfish_path_is_detected_in_application_layout(tmp_path):
@@ -306,3 +311,57 @@ def test_live_analysis_validates_settings_and_fen(monkeypatch, tmp_path):
             engine.analyse_live(chess.STARTING_FEN, cancel=threading.Event(), update_interval=0)
         with pytest.raises(ValueError, match="invalid chess position"):
             engine.analyse_live("8/8/8/8/8/8/8/8 w - - 0 1", cancel=threading.Event())
+
+
+def test_lichess_cloud_engine_converts_streamed_uci_variations(monkeypatch):
+    packet = {"time": 100, "depth": 15, "nodes": 1000, "pvs": [
+        {"depth": 15, "cp": 35, "moves": ["e2e4", "e7e5"]},
+        {"depth": 15, "cp": 21, "moves": ["d2d4", "d7d5"]},
+    ]}
+    response = io.BytesIO((json.dumps(packet) + "\n").encode())
+    seen = {}
+
+    def fake_urlopen(request, timeout):
+        seen["request"] = request
+        seen["timeout"] = timeout
+        return response
+
+    monkeypatch.setattr(engine_module, "urlopen", fake_urlopen)
+    remote = LichessExternalEngine("eei_example", "client-secret")
+    candidates = remote.analyse(chess.STARTING_FEN, depth=15, multipv=2, perspective=chess.BLACK)
+    assert [(item.san, item.score_cp, item.pv) for item in candidates] == [
+        ("e4", -35, "e4 e5"), ("d4", -21, "d4 d5"),
+    ]
+    body = json.loads(seen["request"].data)
+    assert body["clientSecret"] == "client-secret"
+    assert body["work"]["initialFen"] == chess.STARTING_FEN
+    assert body["work"]["moves"] == []
+    assert body["work"]["depth"] == 15
+
+
+def test_lichess_cloud_engine_rejects_unsupported_root_moves_and_checks_limits(monkeypatch):
+    monkeypatch.setattr(engine_module, "urlopen", lambda *_args, **_kwargs: pytest.fail("must validate before requesting"))
+    remote = LichessExternalEngine("eei_example", "secret")
+    only_d4 = [chess.Move.from_uci("d2d4")]
+    with pytest.raises(ValueError, match="does not accept root-move restrictions"):
+        remote.analyse(chess.STARTING_FEN, depth=8, multipv=2, root_moves=only_d4)
+    with pytest.raises(ValueError, match="one to five"):
+        remote.analyse(chess.STARTING_FEN, depth=8, multipv=6)
+
+
+def test_lichess_cloud_engine_list_requires_token_and_parses_registry(monkeypatch):
+    with pytest.raises(ValueError, match="engine:read"):
+        list_lichess_external_engines("")
+    response = io.BytesIO(json.dumps([{
+        "id": "eei_example", "name": "Remote Stockfish", "clientSecret": "secret",
+    }]).encode())
+    requests = []
+
+    def fake_urlopen(request, timeout):
+        requests.append(request)
+        return response
+
+    monkeypatch.setattr(engine_module, "urlopen", fake_urlopen)
+    result = list_lichess_external_engines("account-token")
+    assert result[0]["name"] == "Remote Stockfish"
+    assert requests[0].get_header("Authorization") == "Bearer account-token"

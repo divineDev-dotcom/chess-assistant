@@ -174,14 +174,20 @@ def _stage_documentation(app_dir: Path) -> None:
         ROOT / "docs" / "troubleshooting.md": documentation / "Troubleshooting.md",
         ROOT / "docs" / "architecture.md": documentation / "Architecture.md",
         ROOT / "docs" / "roadmap.md": documentation / "Project_Status.md",
-        app_dir / "_internal" / "Stockfish" / "STOCKFISH_COPYING.txt": documentation / "STOCKFISH_COPYING.txt",
-        app_dir / "_internal" / "Stockfish" / "STOCKFISH_AUTHORS.txt": documentation / "STOCKFISH_AUTHORS.txt",
         app_dir / "_internal" / "Accessibility" / "NVDA_CONTROLLER_CLIENT_LICENSE.txt": documentation / "NVDA_CONTROLLER_CLIENT_LICENSE.txt",
         app_dir / "_internal" / "VoiceModels" / "VOSK_COPYING.txt": documentation / "VOSK_COPYING.txt",
         app_dir / "_internal" / "VoiceModels" / "PIPER_HFC_FEMALE_MODEL_CARD.txt": documentation / "PIPER_HFC_FEMALE_MODEL_CARD.txt",
-        app_dir / "_internal" / "Maia3" / "MAIA3_LICENSE.txt": documentation / "MAIA3_LICENSE.txt",
-        app_dir / "_internal" / "Maia3" / "MAIA3_UPSTREAM.txt": documentation / "MAIA3_UPSTREAM.txt",
     }
+    stockfish_license = app_dir / "_internal" / "Stockfish" / "STOCKFISH_COPYING.txt"
+    stockfish_authors = app_dir / "_internal" / "Stockfish" / "STOCKFISH_AUTHORS.txt"
+    if stockfish_license.is_file() and stockfish_authors.is_file():
+        files[stockfish_license] = documentation / "STOCKFISH_COPYING.txt"
+        files[stockfish_authors] = documentation / "STOCKFISH_AUTHORS.txt"
+    maia_license = app_dir / "_internal" / "Maia3" / "MAIA3_LICENSE.txt"
+    maia_upstream = app_dir / "_internal" / "Maia3" / "MAIA3_UPSTREAM.txt"
+    if maia_license.is_file() and maia_upstream.is_file():
+        files[maia_license] = documentation / "MAIA3_LICENSE.txt"
+        files[maia_upstream] = documentation / "MAIA3_UPSTREAM.txt"
     attribution = app_dir / "_internal" / "VoiceModels" / "PIPER_HFC_FEMALE_ATTRIBUTION.txt"
     files[attribution] = documentation / "PIPER_HFC_FEMALE_ATTRIBUTION.txt"
     missing = [str(source) for source in files if not source.is_file()]
@@ -200,7 +206,7 @@ def _write_release_archive(app_dir: Path, archive: Path) -> None:
                 package.write(path, (Path("ChessAssistant") / path.relative_to(app_dir)).as_posix())
 
 
-def _verify_standalone_bundle(app_dir: Path) -> None:
+def _verify_standalone_bundle(app_dir: Path, *, include_stockfish: bool, include_maia: bool) -> None:
     """Fail packaging early if required runtime files were not collected."""
     required = [
         app_dir / "ChessAssistant.exe",
@@ -209,8 +215,6 @@ def _verify_standalone_bundle(app_dir: Path) -> None:
         app_dir / "_internal" / "chess_assistant" / "openings_data" / "c.tsv",
         app_dir / "_internal" / "chess_assistant" / "openings_data" / "d.tsv",
         app_dir / "_internal" / "chess_assistant" / "openings_data" / "e.tsv",
-        app_dir / "_internal" / "Stockfish" / "stockfish.exe",
-        app_dir / "_internal" / "Maia3" / "maia3-uci.exe",
         app_dir / "_internal" / "VoiceModels" / "en_US-hfc_female-medium.onnx",
         app_dir / "_internal" / "VoiceModels" / "en_US-hfc_female-medium.onnx.json",
         app_dir / "_internal" / "VoiceModels" / "vosk-model-small-en-us-0.15" / "am" / "final.mdl",
@@ -219,6 +223,10 @@ def _verify_standalone_bundle(app_dir: Path) -> None:
         app_dir / "_internal" / "chess_assistant" / "assets" / "sounds" / "bright_clicks_Move.wav",
         app_dir / "_internal" / "chess_assistant" / "assets" / "sounds" / "retro_arcade_Move.wav",
     ]
+    if include_stockfish:
+        required.append(app_dir / "_internal" / "Stockfish" / "stockfish.exe")
+    if include_maia:
+        required.append(app_dir / "_internal" / "Maia3" / "maia3-uci.exe")
     missing = [str(path.relative_to(app_dir)) for path in required if not path.is_file()]
     pydantic_extensions = list((app_dir / "_internal" / "pydantic_core").glob("_pydantic_core*.pyd"))
     if not pydantic_extensions:
@@ -257,14 +265,20 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Build the portable Chess Assistant package.")
     parser.add_argument("--output-dir", type=Path, default=ROOT / "dist",
                         help="Output folder (defaults to the repository dist folder).")
+    parser.add_argument(
+        "--variant", choices=("full", "without-maia", "without-maia-stockfish"), default="full",
+        help="Optional engine assets included in this portable installation.",
+    )
     args = parser.parse_args()
+    include_maia = args.variant == "full"
+    include_stockfish = args.variant != "without-maia-stockfish"
     release_tag = os.environ.get("GITHUB_REF_NAME", "")
     is_tag_build = os.environ.get("GITHUB_REF_TYPE") == "tag"
     if is_tag_build and release_tag.removeprefix("v") != version:
         raise SystemExit(f"Release tag {release_tag!r} does not match project version {version!r}.")
     output_dir = args.output_dir.resolve()
     app_dir = output_dir / "ChessAssistant"
-    archive = output_dir / f"ChessAssistant-{version}-windows-x64.zip"
+    archive = output_dir / f"ChessAssistant-{version}-windows-x64-{args.variant}.zip"
     output_dir.mkdir(parents=True, exist_ok=True)
     if app_dir.exists() or archive.exists():
         raise SystemExit(
@@ -275,7 +289,8 @@ def main() -> None:
         temp = Path(temporary)
         staging_dist = temp / "dist"
         staging_dist.mkdir()
-        _stage_stockfish(temp / "Stockfish")
+        if include_stockfish:
+            _stage_stockfish(temp / "Stockfish")
         _stage_voice_models(temp / "VoiceModels")
         _stage_nvda_controller_client(temp / "Accessibility")
         command = [
@@ -287,21 +302,31 @@ def main() -> None:
             "--hidden-import", "pydantic_core._pydantic_core", "--collect-all", "tzdata",
             "--hidden-import", piper_voice_module, "--collect-data", piper_package,
             "--collect-all", "vosk", "--collect-all", "sounddevice",
-            "--collect-all", "_sounddevice_data", "--add-data",
-            f"{temp / 'Stockfish'};Stockfish", "--add-data", f"{temp / 'VoiceModels'};VoiceModels",
+            "--collect-all", "_sounddevice_data", "--add-data", f"{temp / 'VoiceModels'};VoiceModels",
             "--add-binary", f"{temp / 'Accessibility' / 'nvdaControllerClient.dll'};Accessibility",
             "--add-data", f"{temp / 'Accessibility' / 'NVDA_CONTROLLER_CLIENT_LICENSE.txt'};Accessibility",
             "--add-data", f"{temp / 'Accessibility' / 'NVDA_CONTROLLER_CLIENT_SOURCE.txt'};Accessibility",
             "--add-data", f"{ROOT / 'LICENSE'};.",
             str(ROOT / "tools" / "standalone_entry.py"),
         ]
+        if include_stockfish:
+            command.extend(("--add-data", f"{temp / 'Stockfish'};Stockfish"))
         subprocess.run(command, cwd=ROOT, check=True)
         staged_app = staging_dist / "ChessAssistant"
         if not (staged_app / "ChessAssistant.exe").is_file():
             raise SystemExit("PyInstaller completed without creating ChessAssistant.exe.")
-        _stage_maia3(staged_app)
+        if include_maia:
+            _stage_maia3(staged_app)
+        (staged_app / "PACKAGE_VARIANT.txt").write_text(
+            f"Chess Assistant {version} Windows x64 package: {args.variant}.\n"
+            f"Bundled local Stockfish: {'yes' if include_stockfish else 'no'}.\n"
+            f"Bundled Maia-3 engine: {'yes' if include_maia else 'no'}.\n",
+            encoding="utf-8",
+        )
         _stage_documentation(staged_app)
-        _verify_standalone_bundle(staged_app)
+        _verify_standalone_bundle(
+            staged_app, include_stockfish=include_stockfish, include_maia=include_maia,
+        )
         staged_archive = temp / archive.name
         _write_release_archive(staged_app, staged_archive)
         # Publish only after the executable, required runtime assets, and ZIP validate.

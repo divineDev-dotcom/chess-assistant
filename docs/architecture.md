@@ -19,4 +19,6 @@ Network calls, engine searches, bulk PGN imports, and AI requests run in worker 
 
 ## Portable packaging
 
-`tools/build_standalone.py` uses PyInstaller on Windows x64. It verifies SHA-256 hashes for Stockfish, Maia-3's pinned source build, and pinned Piper/Vosk voice assets, stages the required attribution and licenses, collects the app and dependencies, then writes a versioned ZIP. CI runs the source suite and builds the portable archive. The release workflow attaches the archive to published GitHub releases.
+`tools/build_standalone.py` uses PyInstaller on Windows x64. Its `full`, `without-maia`, and `without-maia-stockfish` package variants include the shared app and voice assets, with Stockfish and Maia-3 staged only when selected. It verifies SHA-256 hashes for included assets, stages matching licenses and notices, and writes a versioned ZIP. CI runs tests and lint once, then builds all three variants. Tagged releases attach all three ZIPs to the GitHub release.
+
+Analysis uses either the configured local UCI executable or a connected Lichess external engine selected in Settings. The remote provider uses Lichess's external-engine API; the app obtains a user's registered engine list with an `engine:read` token and stores the selected client secret in Windows Credential Manager. This remote analysis adapter implements the same candidate and score interface as local Stockfish; the executable path remains saved so users can switch sources without losing local configuration.

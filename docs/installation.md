@@ -2,7 +2,19 @@
 
 ## Portable Windows app
 
-Download `ChessAssistant-<version>-windows-x64.zip` from the [latest GitHub Release](https://github.com/divineDev-dotcom/chess-assistant/releases/latest) and extract the complete folder. Run `ChessAssistant.exe`; keep the `_internal` directory beside it. The portable package targets 64-bit Windows 10 and 11 and includes Python dependencies, Stockfish, Maia-3's CPU UCI executable, offline Vosk English speech recognition, and the Piper HFC Female English (United States) medium voice. Maia downloads model weights on first use to `%APPDATA%\ChessAssistant\model-cache` (or the existing NVDA profile folder when that profile is selected). A custom `HF_HOME` environment variable is respected. The Piper model is about 63 MB. A `Documentation` folder contains the manual, shortcut guide, installation instructions, and third-party notices. The voice model is licensed CC BY-NC-SA 4.0 for non-commercial use; its model card and attribution notice are included in both `Documentation` and `_internal/VoiceModels`.
+Download one of the three Windows x64 ZIPs from the [latest GitHub Release](https://github.com/divineDev-dotcom/chess-assistant/releases/latest), then extract the complete folder and run `ChessAssistant.exe`. Keep `_internal` beside the executable. The packages differ only in bundled chess engines:
+
+| Release ZIP suffix | Bundled engines | Use this when |
+| --- | --- | --- |
+| `full` | Stockfish and Maia-3 | You want the complete offline engine set. |
+| `without-maia` | Stockfish | You want local Stockfish without Maia-3. |
+| `without-maia-stockfish` | None | You plan to connect a remote cloud engine or install your own UCI engine. |
+
+All variants include the Windows app, offline Vosk English speech recognition, Piper HFC Female English (United States) medium voice, and the same documentation. Maia weights are downloaded on first use in the variants that include Maia-3. A custom `HF_HOME` environment variable is respected. The voice model is licensed CC BY-NC-SA 4.0 for non-commercial use; its model card and attribution notice are included in `Documentation` and `_internal/VoiceModels`.
+
+## Connect a cloud engine
+
+Chess Assistant connects to engines registered through Lichess's external-engine API. The engine provider itself must already be registered and running. Create a Lichess API token with the `engine:read` scope, save it in **Settings → Lichess & live**, then open **Settings → Engine & analysis**, choose **Refresh cloud engines**, select one, and choose **Test and connect cloud engine**. The app runs a short analysis request and stores the returned client secret in Windows Credential Manager after a successful response. Select **Lichess registered cloud engine** as the analysis source and save the tab. Your local UCI path remains configured and can be selected again at any time. Lichess documents this external-engine interface as alpha and subject to change.
 
 The default data directory is `%APPDATA%\ChessAssistant`. If the existing `%APPDATA%\NVDAChessAssistant` profile contains its old database or `application.json`, the app continues using it in place. This preserves existing games, settings, and custom library paths without copying or deleting your files. New installations use the new directory. Set `CHESS_ASSISTANT_DB_PATH` to choose a library path directly, or use **Library → Change game library location**. The previous `NVDA_CHESS_DB_PATH` environment variable remains supported.
 
@@ -17,7 +29,16 @@ python -m pip install -e ".[dev,standalone]"
 chess-assistant
 ```
 
-Build the Maia-3 CPU UCI executable first with `pwsh -File tools/build_maia3_uci.ps1`, then create the portable package with `python tools/build_standalone.py`. The Maia step installs CPU-only PyTorch in its isolated `build/maia3/venv` environment and freezes the pinned official UCI source into an engine executable. It does not download Maia's model weights; the selected model is cached when Maia is first used. The app build verifies and packages the Maia engine and license, Stockfish, and voice assets. Build on Windows because wxPython and the GUI runtime are platform-specific.
+Build on Windows because wxPython and the GUI runtime are platform-specific. Build the `full` variant after `pwsh -File tools/build_maia3_uci.ps1`; build the other variants directly. Each writes a ZIP into its selected output directory:
+
+```powershell
+pwsh -File tools/build_maia3_uci.ps1
+python tools/build_standalone.py --variant full --output-dir dist/full
+python tools/build_standalone.py --variant without-maia --output-dir dist/without-maia
+python tools/build_standalone.py --variant without-maia-stockfish --output-dir dist/without-maia-stockfish
+```
+
+The Maia build uses CPU-only PyTorch in its isolated `build/maia3/venv` environment, freezes the pinned official UCI source, and does not download model weights. Voice assets are verified and included in all variants.
 
 ## Configure services
 

@@ -9,8 +9,12 @@ permissions:
   contents: write
 
 jobs:
-  build-and-release:
+  build:
     runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [full, without-maia, without-maia-stockfish]
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v7
@@ -21,18 +25,35 @@ jobs:
           path: build/voice-cache
           key: voice-models-piper-hfc-female-medium-v1-vosk-small-en-us-0.15
       - uses: actions/cache@v5
+        if: matrix.variant == 'full'
         with:
           path: |
             build/maia3/venv
             build/maia3-dist
           key: maia3-cpu-uci-v1-1e13597c42d4858b7cfd7cfdae01e297263364b2-${{ runner.os }}-py311
       - run: python -m pip install -e ".[standalone]"
-      - run: pwsh -File tools/build_maia3_uci.ps1
-      - run: python tools/build_standalone.py
+      - run: python -m pip install --upgrade "setuptools>=80"
+      - if: matrix.variant == 'full'
+        run: pwsh -File tools/build_maia3_uci.ps1
+      - run: python tools/build_standalone.py --variant ${{ matrix.variant }} --output-dir dist/${{ matrix.variant }}
+      - uses: actions/upload-artifact@v6
+        with:
+          name: chess-assistant-${{ matrix.variant }}-windows-x64
+          path: dist/${{ matrix.variant }}/ChessAssistant-*-windows-x64-${{ matrix.variant }}.zip
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v6
+        with:
+          path: dist
+          merge-multiple: true
       - uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ github.ref_name }}
           name: Chess Assistant ${{ github.ref_name }}
           generate_release_notes: true
-          files: dist/ChessAssistant-*-windows-x64.zip
+          files: dist/ChessAssistant-*-windows-x64-*.zip
           fail_on_unmatched_files: true
