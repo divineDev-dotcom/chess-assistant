@@ -121,6 +121,99 @@ def test_study_book_move_lines_are_keyboard_reachable_and_named(tmp_path):
     database.close()
 
 
+def test_study_actions_follow_loaded_data_and_failed_lookups(tmp_path, monkeypatch):
+    _app = wx.App.GetInstance() or wx.App(False)
+    database = GameDatabase(tmp_path / "study-action-readiness.sqlite3")
+    owner = wx.Frame(None)
+    dialog = StudyResourcesDialog(owner, database)
+
+    assert not dialog.hint_button.IsEnabled()
+    assert not dialog.practice_puzzle_button.IsEnabled()
+    assert not dialog.play_master_button.IsEnabled()
+    assert not dialog.open_local_move_button.IsEnabled()
+    assert not dialog.open_position_button.IsEnabled()
+    assert not dialog.review_book_line_button.IsEnabled()
+    assert not dialog.practice_book_line_button.IsEnabled()
+    assert not dialog.open_bookmark_button.IsEnabled()
+    commands = {item.label: item for item in ui_module._board_palette_commands(dialog)}
+    assert not commands["Give puzzle hint"].enabled
+    assert not commands["Open selected Masters game"].enabled
+    assert not commands["Open selected book position"].enabled
+
+    result = {
+        "fen": chess.STARTING_FEN,
+        "opening": {},
+        "white": 0,
+        "draws": 0,
+        "black": 0,
+        "moves": [{"san": "e4", "uci": "e2e4", "white": 1, "draws": 0,
+                   "black": 0, "average_rating": 1800}],
+        "local": {"stats": {"games": 0, "white_wins": 0, "draws": 0, "black_wins": 0}},
+        "local_moves": [],
+        "recent_games": [],
+    }
+    dialog._show_masters(result)
+    assert dialog.play_master_button.IsEnabled()
+    assert not dialog.open_local_move_button.IsEnabled()
+    commands = {item.label: item for item in ui_module._board_palette_commands(dialog)}
+    assert commands["Open selected Masters game"].enabled
+    assert not commands["Open selected local game"].enabled
+
+    empty_book = BookContent("Text only", "No diagrams or lines", (), ())
+    dialog._show_book(empty_book)
+    assert not dialog.open_position_button.IsEnabled()
+    assert not dialog.review_book_line_button.IsEnabled()
+    assert not dialog.practice_book_line_button.IsEnabled()
+    commands = {item.label: item for item in ui_module._board_palette_commands(dialog)}
+    assert not commands["Open selected book position"].enabled
+    assert not commands["Review selected book line"].enabled
+    assert not commands["Practice selected book line"].enabled
+
+    populated_book = BookContent(
+        "Chess openings", "1. e4", (("Starting position", chess.STARTING_FEN),),
+        (("King's Pawn", '[Event "King’s Pawn"]\n[Result "*"]\n\n1. e4 *'),),
+    )
+    dialog._show_book(populated_book)
+    assert dialog.open_position_button.IsEnabled()
+    assert dialog.review_book_line_button.IsEnabled()
+    assert dialog.practice_book_line_button.IsEnabled()
+    commands = {item.label: item for item in ui_module._board_palette_commands(dialog)}
+    assert commands["Open selected book position"].enabled
+    assert commands["Review selected book line"].enabled
+    assert commands["Practice selected book line"].enabled
+
+    puzzle = Puzzle("busy-puzzle", chess.STARTING_FEN, ("e4", "e5"), 1000, (),
+                    "https://lichess.org/training/busy-puzzle")
+    dialog._show_puzzle(puzzle)
+    puzzle_id = dialog._active_training_id
+    previous_masters_result = dialog._masters_result
+    dialog._busy = True
+    monkeypatch.setattr(ui_module.wx, "FileDialog", lambda *_args, **_kwargs: pytest.fail(
+        "Book picker must not open while another study task is running"
+    ))
+    dialog._fetch_puzzle(None)
+    dialog._lookup_masters(None)
+    dialog._open_book(None)
+    assert dialog._active_puzzle is puzzle
+    assert dialog._active_training_id == puzzle_id
+    assert dialog._masters_result is previous_masters_result
+    dialog._busy = False
+    dialog._sync_action_states()
+
+    dialog._masters_result = None
+    dialog._finish_worker(None, "The Masters service is unavailable.", lambda _value: None)
+    assert not dialog.play_master_button.IsEnabled()
+    assert "service is unavailable" in dialog.output.GetValue()
+    # A failed lookup does not disable still-loaded book actions.
+    assert dialog.open_position_button.IsEnabled()
+    assert dialog.review_book_line_button.IsEnabled()
+
+    dialog.Destroy()
+    owner.Destroy()
+    database.close()
+    _app.ProcessPendingEvents()
+
+
 def test_book_line_with_custom_fen_practices_from_position_without_repertoire_entry(tmp_path, monkeypatch):
     _app = wx.App.GetInstance() or wx.App(False)
     database = GameDatabase(tmp_path / "custom-fen-book-practice.sqlite3")

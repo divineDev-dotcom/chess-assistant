@@ -10078,6 +10078,7 @@ class StudyResourcesDialog(AccessibleDialog):
         self.close_button.Bind(wx.EVT_BUTTON, self._request_close)
         root.Add(self.close_button, 0, wx.ALL | wx.ALIGN_RIGHT, 8)
         panel.SetSizer(root)
+        self._sync_action_states()
         self.Bind(wx.EVT_CHAR_HOOK, self._shortcut)
         self.Bind(wx.EVT_CLOSE, self._close_dialog)
 
@@ -10116,14 +10117,11 @@ class StudyResourcesDialog(AccessibleDialog):
 
     def _start_worker(self, label, action, complete):
         if self._busy:
-            return
+            self.status.SetLabel("Another study task is running. Wait for it to finish before starting another.")
+            return False
         self._busy = True
         self.status.SetLabel(label)
-        for control in (self.puzzle_button, self.masters_button, self.book_button,
-                        self.open_position_button, self.play_master_button,
-                        self.open_local_move_button, self.review_book_line_button,
-                        self.practice_book_line_button, self.practice_puzzle_button, self.close_button):
-            control.Enable(False)
+        self._sync_action_states()
 
         def work():
             try:
@@ -10134,21 +10132,17 @@ class StudyResourcesDialog(AccessibleDialog):
             wx.CallAfter(self._finish_worker, value, error, complete)
 
         threading.Thread(target=work, name="study-resource-import", daemon=True).start()
+        return True
 
     def _finish_worker(self, value, error, complete):
         self._busy = False
         if self.IsBeingDeleted():
             return
-        for control in (self.puzzle_button, self.masters_button, self.book_button,
-                        self.open_position_button, self.play_master_button,
-                        self.open_local_move_button, self.review_book_line_button,
-                        self.practice_book_line_button, self.practice_puzzle_button, self.close_button):
-            control.Enable(True)
-        self.practice_puzzle_button.Enable(bool(self._active_training_id))
         if error:
             self.status.SetLabel("Study operation failed")
             self.output.SetValue(error)
             self._announce(error)
+            self._sync_action_states()
             return
         try:
             complete(value)
@@ -10157,6 +10151,36 @@ class StudyResourcesDialog(AccessibleDialog):
             self.status.SetLabel("Study resource could not be saved or displayed")
             self.output.SetValue(str(exc))
             self._announce(f"Study resource could not be saved or displayed: {exc}")
+        finally:
+            self._sync_action_states()
+
+    def _sync_action_states(self):
+        """Keep study actions enabled only when their required data is loaded."""
+        busy = self._busy
+        for control in (
+            self.puzzle_id, self.fen, self.masters_move_choice, self.local_move_choice,
+            self.position_choice, self.book_line_choice, self.book_line_color,
+            self.bookmark_choice,
+        ):
+            control.Enable(not busy)
+        self.puzzle_button.Enable(not busy)
+        self.hint_button.Enable(not busy and self._active_puzzle is not None)
+        self.practice_puzzle_button.Enable(not busy and bool(self._active_training_id))
+        self.masters_button.Enable(not busy)
+        result = getattr(self, "_masters_result", None) or {}
+        self.play_master_button.Enable(not busy and bool(result.get("moves")))
+        self.open_local_move_button.Enable(not busy and bool(result.get("local_moves")))
+        self.book_button.Enable(not busy)
+        self.open_position_button.Enable(not busy and bool(self._position_fens))
+        book_lines = getattr(self, "_book_lines", [])
+        self.review_book_line_button.Enable(not busy and bool(book_lines))
+        self.practice_book_line_button.Enable(not busy and bool(book_lines))
+        self.bookmark_button.Enable(not busy)
+        self.bookmarks_button.Enable(not busy)
+        self.open_bookmark_button.Enable(
+            not busy and bool(getattr(self, "_saved_bookmarks", []))
+        )
+        self.close_button.Enable(not busy)
 
     def _announce(self, text):
         window = self.owner
@@ -10166,10 +10190,13 @@ class StudyResourcesDialog(AccessibleDialog):
             window.announce_to_screen_reader(text)
 
     def _fetch_puzzle(self, _event):
+        if self._busy:
+            self.status.SetLabel("Another study task is running. Wait for it to finish before fetching a puzzle.")
+            return
         query = self.puzzle_id.GetValue().strip() or "daily"
         self._active_puzzle = None
         self._active_training_id = None
-        self.practice_puzzle_button.Disable()
+        self._sync_action_states()
         self._start_worker("Fetching and validating puzzle…", lambda: fetch_puzzle(query), self._show_puzzle)
 
     def _show_puzzle(self, puzzle):
@@ -10209,7 +10236,6 @@ class StudyResourcesDialog(AccessibleDialog):
             self.database.set_setting("study.lichess_puzzles", json.dumps(dict(list(imported.items())[-5000:])))
             message = f"Saved as training exercise {position_id}. Choose Practice this puzzle to solve it on the accessible board."
         self._active_training_id = position_id
-        self.practice_puzzle_button.Enable(True)
         self.output.SetValue(
             f"Lichess puzzle {puzzle.puzzle_id}\nRating: {puzzle.rating or 'not provided'}\n"
             f"Themes: {', '.join(puzzle.themes) or 'not tagged'}\n"
@@ -10219,6 +10245,7 @@ class StudyResourcesDialog(AccessibleDialog):
         )
         self.status.SetLabel("Puzzle validated and saved to your training library")
         self._announce("Lichess puzzle validated and saved to the training workspace.")
+        self._sync_action_states()
 
     def _practice_puzzle(self, _event=None):
         if not self._active_training_id:
@@ -10262,7 +10289,12 @@ class StudyResourcesDialog(AccessibleDialog):
         self._announce(hint)
 
     def _lookup_masters(self, _event):
+        if self._busy:
+            self.status.SetLabel("Another study task is running. Wait for it to finish before looking up a position.")
+            return
         fen = self.fen.GetValue().strip()
+        self._masters_result = None
+        self._sync_action_states()
         def lookup():
             try:
                 token = CredentialStore().get("lichess_api_token")
@@ -10321,6 +10353,7 @@ class StudyResourcesDialog(AccessibleDialog):
         self.local_move_choice.SetSelection(0)
         self.status.SetLabel("Masters and local database comparison ready")
         self._announce(f"Masters lookup complete. {len(result['moves'])} legal moves listed.")
+        self._sync_action_states()
 
     def _open_masters_move(self, _event):
         result = getattr(self, "_masters_result", None)
@@ -10359,12 +10392,19 @@ class StudyResourcesDialog(AccessibleDialog):
         self._open_study_position(f"Local opening tree move {san}", board.fen())
 
     def _open_book(self, _event):
+        if self._busy:
+            self.status.SetLabel("Another study task is running. Wait for it to finish before opening a book.")
+            return
         with wx.FileDialog(self, "Open an accessible chess book", wildcard=
                            "Chess books (*.epub;*.pgn;*.txt;*.html;*.htm)|*.epub;*.pgn;*.txt;*.html;*.htm|"
                            "All files|*.*", style=wx.FD_OPEN | wx.FD_FILE_MUST_EXIST) as dialog:
             if dialog.ShowModal() != wx.ID_OK:
                 return
             path = dialog.GetPath()
+        self._book = None
+        self._position_fens = []
+        self._book_lines = []
+        self._sync_action_states()
         self._start_worker("Opening and extracting book text…", lambda: read_chess_book(path), self._show_book)
 
     def _show_book(self, book):
@@ -10376,14 +10416,13 @@ class StudyResourcesDialog(AccessibleDialog):
         self.position_choice.SetSelection(0)
         self.book_line_choice.SetItems([label for label, _pgn in self._book_lines] or ["No playable move lines detected"])
         self.book_line_choice.SetSelection(0)
-        self.review_book_line_button.Enable(bool(self._book_lines))
-        self.practice_book_line_button.Enable(bool(self._book_lines))
         self.output.SetValue(f"{book.title}\n\n{book.text}\n\n"
                              f"Extracted {len(self._position_fens)} playable FEN position(s) and "
                              f"{len(self._book_lines)} legal move line(s). "
                              "EPUB diagram images are described only when the book supplies alt text; verify positions before study.")
         self.status.SetLabel(f"Book opened: {len(self._position_fens)} positions, {len(self._book_lines)} legal lines")
         self._announce(f"Book {book.title} opened. {len(self._position_fens)} positions and {len(self._book_lines)} legal move lines detected.")
+        self._sync_action_states()
 
     def _selected_book_line(self):
         lines = getattr(self, "_book_lines", [])
@@ -10515,7 +10554,7 @@ class StudyResourcesDialog(AccessibleDialog):
             valid_bookmarks.append({"label": label or "Study position", "fen": board.fen()})
 
         self._saved_bookmarks = valid_bookmarks
-        self.open_bookmark_button.Enable(bool(valid_bookmarks))
+        self._sync_action_states()
         if not valid_bookmarks:
             self.bookmark_choice.SetItems(["No valid bookmarks loaded"])
             self.bookmark_choice.SetSelection(0)
