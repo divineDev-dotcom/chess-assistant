@@ -2932,7 +2932,7 @@ def test_chess_intelligence_actions_are_grouped_by_workflow(tmp_path):
     expected = {
         "Configure Maia-3 and automatic learning", "Predict with Maia-3",
         "Predict from player model", "Create or update player model",
-        "Show personal training plan", "Create targeted exercises",
+        "Show personal training plan", "Create targeted exercises", "Practice player's exercises",
         "Prepare against selected player", "Show mistake pattern profile",
         "Show player progress trend",
     }
@@ -2941,6 +2941,76 @@ def test_chess_intelligence_actions_are_grouped_by_workflow(tmp_path):
     assert not commands["Predict with Maia-3"].enabled
     assert not commands["Create or update player model"].enabled
     dialog.Destroy()
+    database.close()
+
+
+def test_training_workspace_filters_by_side_to_move_and_generates_for_player(tmp_path, monkeypatch):
+    _app = wx.App.GetInstance() or wx.App(False)
+    database = GameDatabase(tmp_path / "training-player-filter.sqlite3")
+    game_id = database.import_game(parse_pgn(
+        '[Event "Player filter"]\n[White "Alice"]\n[Black "Bob"]\n[Result "*"]\n\n1. e4 e5 *'
+    ))
+    after_e4 = chess.Board()
+    after_e4.push_san("e4")
+    alice_id = database.save_training_position(
+        chess.STARTING_FEN, "Alice to move", ["e4"],
+        source_game_id=game_id, source_ply=0, theme="Tactics",
+    )
+    bob_id = database.save_training_position(
+        after_e4.fen(), "Bob to move", ["e5"],
+        source_game_id=game_id, source_ply=1, theme="Calculation",
+    )
+    monkeypatch.setattr(TrainingWorkspaceDialog, "_generate_from_reviews", lambda *_args: None)
+    dialog = TrainingWorkspaceDialog(None, database, player="Alice")
+
+    assert dialog._selected_player_filter() == "Alice"
+    assert [item["id"] for item in dialog.items] == [alice_id]
+    assert "Alice to move" in dialog.details.GetValue()
+
+    dialog.player_filter.SetSelection(dialog.player_filter.FindString("Bob"))
+    dialog._refresh()
+    assert [item["id"] for item in dialog.items] == [bob_id]
+
+    dialog.player_filter.SetSelection(dialog.player_filter.FindString("All players"))
+    dialog._refresh()
+    assert {item["id"] for item in dialog.items} == {alice_id, bob_id}
+    dialog.Destroy()
+    database.close()
+
+
+def test_board_command_center_opens_player_filtered_training_workspace(monkeypatch, tmp_path):
+    database = GameDatabase(tmp_path / "board-player-training-route.sqlite3")
+    database.set_setting("lichess.username", "Alice")
+    captured = {}
+
+    class TrainingWorkspace:
+        def __init__(self, parent, _database, *, player=None):
+            captured["parent"] = parent
+            captured["player"] = player
+
+        def ShowModal(self):
+            return wx.ID_OK
+
+        def Destroy(self):
+            captured["destroyed"] = True
+
+    class BoardOwner:
+        def __init__(self):
+            self.database = database
+            self.board_state = chess.Board()
+            self.human_color = chess.WHITE
+            self.opponent_name = "Bob"
+
+    monkeypatch.setattr(ui_module, "TrainingWorkspaceDialog", TrainingWorkspace)
+    board = BoardOwner()
+    command = next(item for item in ui_module._board_palette_commands(board)
+                   if item.label == "Practice this player's saved exercises")
+
+    assert command.enabled
+    assert command.shortcut == "alt+shift+x"
+    assert command.keep_open
+    command.callback()
+    assert captured == {"parent": board, "player": "Alice", "destroyed": True}
     database.close()
 
 

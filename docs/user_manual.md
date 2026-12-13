@@ -10,6 +10,8 @@ Board shortcuts include the **Ctrl+K** command finder, analysis, candidate lines
 
 On saved-game, local Stockfish, and monitored Lichess boards, Ctrl+K also lists individual Chess intelligence actions in place: Maia predictions, automatic prediction, player-style prediction and training, automatic learning, progress, training plan, targeted exercises, opponent preparation, and mistake profile. Commands remain visible when unavailable and explain the missing requirement; Maia predictions need a configured UCI executable, player-style prediction needs a current trained model for the identified player, and player-model training stays unavailable until at least 50 games with moves are imported for that player. The board command and **Chess intelligence** workspace use the same threshold and game-count message; the background learner still validates which games are usable. These commands keep the board open. The full Chess intelligence workspace remains available with Alt+I.
 
+On saved-game, local Stockfish, and monitored Lichess boards, press **Alt+Shift+X** to open the Training workspace filtered to exercises where the player to move is the player whose games you have imported. From **Chess intelligence**, choose **Practice player's exercises** to open that same filter for the selected player. The Training workspace's player filter also makes **Generate from reviewed games** create exercises for that player only.
+
 ## Library and PGN
 
 In Ctrl+K, selection-dependent library actions state their requirement: reports and deletion need exactly one selected game, comparison needs at least two, and organization/export need one or more. **Clear game filters** explains when no filters are active.

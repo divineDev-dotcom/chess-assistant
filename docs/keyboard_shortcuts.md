@@ -33,8 +33,11 @@ On every chessboard, use **Alt+K/Q/R/B/N/P** to jump to a king, queen, rook, bis
 | Alt+U | Compare a player's recent reviewed-game trend with their earlier baseline |
 | Alt+T | Read that player's review-based training plan |
 | Alt+X | Create exercises from that player's reviewed critical moves |
+| Alt+Shift+X | Open Training workspace filtered to exercises where the player to move is this player |
 | Alt+O | Read opponent preparation from imported games |
 | Alt+E | Read the player's saved mistake profile |
+
+**Alt+Shift+X** opens Training workspace filtered to exercises where the side-to-move player is the current player. From the Chess intelligence workspace, **Practice player's exercises** opens the same filtered view.
 
 These chess-intelligence shortcuts work directly from saved-game review, local Stockfish game, and live-board views. Results are announced and shown in that board's analysis output. The board's **Ctrl+K** command center provides the same intelligence actions by name, shows the configured shortcut, and explains when a player model or Maia executable is missing; the board stays open when an action runs. Player-model training becomes available on the board and in the Chess intelligence workspace when at least 50 imported games with moves are available; the learner then checks which games contain usable legal decisions. Configure Maia-3 first in **Settings → Settings center → On-device intelligence**; its automatic toggle is saved and follows the board as positions update. Player-specific commands use the player whose turn it is and the imported games/reviews in your local library. Automatic learning defaults on and incrementally refreshes models you have already trained after imports; it processes small batches in the background. **Settings → Settings center → On-device intelligence** or **Ctrl+Alt+L** turns it on or off. Use **Settings → Settings center → General & access tab → Chessboard keyboard shortcuts** to view and customize board actions. Conflicting assignments are rejected.
 

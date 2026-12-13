@@ -487,13 +487,14 @@ BOARD_SHORTCUT_DEFAULTS = {
     "player_predict": "ctrl+shift+p", "player_train": "ctrl+alt+p",
     "auto_learn": "ctrl+alt+l", "player_progress": "alt+u",
     "training_plan": "alt+t", "targeted_exercises": "alt+x",
+    "player_exercises": "alt+shift+x",
     "opponent_prep": "alt+o", "mistake_profile": "alt+e",
 }
 
 BOARD_ML_SHORTCUTS = (
     "intelligence", "maia_predict", "maia_auto", "player_predict", "player_train",
     "auto_learn", "player_progress", "training_plan", "targeted_exercises",
-    "opponent_prep", "mistake_profile",
+    "player_exercises", "opponent_prep", "mistake_profile",
 )
 
 
@@ -722,6 +723,13 @@ def _board_ml_action(owner, action):
             wx.CallAfter(_finish_board_style_training, owner, result)
 
         threading.Thread(target=train, name="board-player-style-training", daemon=True).start()
+    elif action == "player_exercises":
+        if not player:
+            _board_ml_report(owner, "No imported player matches the side to move. Open Chess intelligence with Alt+I to choose a player.")
+            return True
+        dialog = TrainingWorkspaceDialog(owner, database, player=player)
+        dialog.ShowModal()
+        dialog.Destroy()
     elif action == "auto_learn":
         enabled = database.get_setting("ml.player.auto_learn", "true").casefold() != "true"
         database.set_setting("ml.player.auto_learn", str(enabled).lower())
@@ -739,7 +747,10 @@ def _board_ml_action(owner, action):
         elif action == "targeted_exercises":
             count = database.generate_training_exercises_from_reviews(player=player, limit=100)
             report = (f"Created {count} targeted exercise(s) from {player}'s reviewed critical moves. "
-                      "Open Training workspace after the game to practice them.")
+                      f"Press Alt+Shift+X to practice exercises where {player} is to move."
+                      if count else
+                      f"No new targeted exercises created for {player}. Review some of this player's games first; "
+                      "existing exercise positions are preserved. Press Alt+Shift+X to practice saved exercises.")
         else:
             profile = database.get_player_review_profile(player)
             if action == "mistake_profile":
@@ -819,6 +830,9 @@ def _board_ml_palette_commands(owner, *, require_monitor=False, monitor_active=T
         "targeted_exercises": ("Create this player's review exercises", player_ready,
                                "Create non-duplicate exercises from this player's reviewed critical positions.",
                                "No player is identified for the side to move in this game."),
+        "player_exercises": ("Practice this player's saved exercises", player_ready,
+                             "Open Training workspace filtered to exercises where this player is to move.",
+                             "No player is identified for the side to move in this game."),
         "opponent_prep": ("Read preparation against this player", player_ready,
                           "Summarize this player's imported openings and game tendencies.",
                           "No player is identified for the side to move in this game."),
@@ -1728,6 +1742,7 @@ def _workflow_palette_commands(owner):
             ("Create or update player model", "_train_player", (None,), "Train or refresh a local move-preference model from the selected player's imported games."),
             ("Show personal training plan", "_show_training_plan", (None,), "Summarize the selected player's saved review errors and training themes."),
             ("Create targeted exercises", "_create_targeted_exercises", (None,), "Create non-duplicate exercises from the selected player's reviewed critical positions."),
+            ("Practice player's exercises", "_practice_player_exercises", (None,), "Open Training workspace filtered to exercises where the selected player is to move."),
             ("Prepare against selected player", "_prepare_opponent", (None,), "Summarize the selected player's openings and imported-game tendencies."),
             ("Show mistake pattern profile", "_show_mistake_profile", (None,), "Review error classifications and saved engine comparisons for the selected player."),
             ("Show player progress trend", "_show_player_progress", (None,), "Compare recent reviewed-game performance with the selected player's earlier baseline."),
@@ -1812,6 +1827,10 @@ def _workflow_palette_commands(owner):
             enabled = (not owner._generation_active if method_name == "_generate_from_reviews" else
                        bool(selected) if method_name in {"_practice", "_delete"} else
                        bool(selected and selected.get("source_game_id")))
+            selected_player = owner._selected_player_filter()
+            if method_name == "_generate_from_reviews" and selected_player:
+                label = f"Generate {selected_player}'s exercises from reviews"
+                description += f" The player filter is set to {selected_player}; only their reviewed moves will be used."
         elif workspace == "OpeningRepertoireDialog":
             enabled = method_name == "_add_line" or owner._selected_entry() is not None
         elif workspace == "OpponentStyleTrainingDialog":
@@ -11206,6 +11225,7 @@ class ChessIntelligenceDialog(AccessibleDialog):
                 ("Create/update player model", "Train or update the selected player's local move-preference model", self._train_player),
                 ("Personal training plan", "Summarize this player's saved review errors and recommend training themes", self._show_training_plan),
                 ("Create targeted exercises", "Create chess exercises from the selected player's reviewed critical moves", self._create_targeted_exercises),
+                ("Practice player's exercises", "Open Training workspace filtered to exercises where this player is to move", self._practice_player_exercises),
             )),
             ("Player preparation and reports", (
                 ("Prepare against player", "Show opening and game tendencies from this player's imported games", self._prepare_opponent),
@@ -11423,9 +11443,18 @@ class ChessIntelligenceDialog(AccessibleDialog):
             return
         self._show_report(
             f"Created {created} new exercises from {profile['name']}'s saved critical-move reviews. "
-            "Open the Training workspace to practice them. Existing exercises were preserved."
+            "Choose Practice player's exercises to open them filtered to this player. Existing exercises were preserved."
             if created else f"No new exercises created for {profile['name']}. Review some of that player's games first; existing positions are not duplicated."
         )
+
+    def _practice_player_exercises(self, _event):
+        profile = self._selected_profile()
+        if not profile:
+            self._show_report("Select a player from your imported games first.")
+            return
+        dialog = TrainingWorkspaceDialog(self, self.database, player=profile["name"])
+        dialog.ShowModal()
+        dialog.Destroy()
 
     def _prepare_opponent(self, _event):
         profile = self._selected_profile()
@@ -14932,11 +14961,15 @@ class LessonPracticeDialog(AccessibleDialog):
 class TrainingWorkspaceDialog(AccessibleDialog):
     """Browse saved puzzles and track success rates over practice sessions."""
 
-    def __init__(self, parent, database):
+    def __init__(self, parent, database, *, player=None):
         super().__init__(parent, title="Training workspace", size=(900, 620))
         self.database = database
         self.items = []
         self._generation_active = False
+        player_names = [item["name"] for item in database.list_opponent_profiles(1000)]
+        if player and not any(name.casefold() == player.casefold() for name in player_names):
+            player_names.insert(0, player)
+        self._player_filter_names = ["All players", *player_names]
         panel = wx.Panel(self)
         root = wx.BoxSizer(wx.VERTICAL)
         root.Add(wx.StaticText(panel,label=(
@@ -14953,11 +14986,27 @@ class TrainingWorkspaceDialog(AccessibleDialog):
         root.Add(progress_row, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
         self.list = wx.ListCtrl(panel, style=wx.LC_REPORT | wx.LC_SINGLE_SEL)
         self.list.SetName("Saved chess training exercises and practice results")
+        filter_row = wx.BoxSizer(wx.HORIZONTAL)
+        player_label = wx.StaticText(panel, label="Player to move")
+        player_label.SetName("Label for training exercise player filter")
+        filter_row.Add(player_label, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6)
+        self.player_filter = wx.Choice(panel, choices=self._player_filter_names)
+        self.player_filter.SetName("Filter exercises by player to move")
+        self.player_filter.SetSelection(
+            next((index for index, name in enumerate(self._player_filter_names)
+                  if player and name.casefold() == player.casefold()), 0)
+        )
+        self.player_filter.Bind(wx.EVT_CHOICE, lambda _event: self._refresh())
+        filter_row.Add(self.player_filter, 1, wx.RIGHT, 14)
+        theme_label = wx.StaticText(panel, label="Theme")
+        theme_label.SetName("Label for training exercise theme filter")
+        filter_row.Add(theme_label, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6)
         self.theme_filter = wx.Choice(panel, choices=["All themes", "Tactics", "Endgame", "Strategy", "Defense", "Calculation", "Other"])
         self.theme_filter.SetName("Filter training exercises by theme")
         self.theme_filter.SetSelection(0)
         self.theme_filter.Bind(wx.EVT_CHOICE,lambda _event:self._refresh())
-        root.Add(self.theme_filter,0,wx.ALL|wx.EXPAND,8)
+        filter_row.Add(self.theme_filter, 1)
+        root.Add(filter_row, 0, wx.ALL | wx.EXPAND, 8)
         for col, (title, width) in enumerate((("Exercise", 280), ("Theme", 100), ("Source game", 210),
                                                ("Attempts", 75), ("Solved", 75), ("Rate", 70))):
             self.list.InsertColumn(col, title, width=width)
@@ -14998,6 +15047,7 @@ class TrainingWorkspaceDialog(AccessibleDialog):
 
     def _refresh(self):
         selected_theme=self.theme_filter.GetStringSelection() if hasattr(self,"theme_filter") else "All themes"
+        selected_player = self._selected_player_filter()
         self.items = []
         self._invalid_exercise_count = 0
         for item in self.database.get_training_positions():
@@ -15007,12 +15057,19 @@ class TrainingWorkspaceDialog(AccessibleDialog):
                 board = chess.Board(item["fen"])
                 if not board.is_valid():
                     raise ValueError("invalid chess position")
+                exercise_color = board.turn
                 for san in item["solution_san"]:
                     board.push_san(san)
             except (ValueError, TypeError):
                 self._invalid_exercise_count += 1
                 log.error("Hiding invalid training exercise %r (position or solution is illegal)", item.get("id"))
                 continue
+            if selected_player:
+                if not item.get("source_game_id"):
+                    continue
+                mover_name = item.get("white") if exercise_color == chess.WHITE else item.get("black")
+                if not mover_name or mover_name.casefold() != selected_player.casefold():
+                    continue
             self.items.append(item)
         attempts_total = sum(item["attempts"] for item in self.items)
         successes_total = sum(item["successes"] for item in self.items)
@@ -15033,45 +15090,74 @@ class TrainingWorkspaceDialog(AccessibleDialog):
         if self.items:
             hidden = (f" {self._invalid_exercise_count} invalid saved exercise(s) were hidden."
                       if self._invalid_exercise_count else "")
-            self.details.SetValue(f"{len(self.items)} exercise(s) in this view.{hidden} Select one and press Practice selected.")
-        else:
+            filtered_by = f" for {selected_player} to move" if selected_player else ""
             self.details.SetValue(
-                "No exercises for this theme yet. The workspace is generating puzzles from saved Stockfish reviews. "
+                f"{len(self.items)} exercise(s){filtered_by} in this view.{hidden} "
+                "Select one and press Practice selected."
+            )
+        else:
+            filters = []
+            if selected_player:
+                filters.append(f"player {selected_player} to move")
+            if selected_theme != "All themes":
+                filters.append(f"theme {selected_theme}")
+            scope = " for " + " and ".join(filters) if filters else ""
+            self.details.SetValue(
+                f"No exercises match the current filters{scope}. The workspace is generating puzzles from saved Stockfish reviews. "
                 "To create source material, open a game, choose Analyze whole game, then return here. "
                 "You can also save a position from a game board with Save training exercise. "
                 + (f"{self._invalid_exercise_count} invalid saved exercise(s) were hidden."
                    if self._invalid_exercise_count else "")
             )
 
+    def _selected_player_filter(self):
+        index = self.player_filter.GetSelection() if hasattr(self, "player_filter") else 0
+        if not 0 <= index < len(self._player_filter_names):
+            return None
+        selected = self._player_filter_names[index]
+        return None if selected == "All players" else selected
+
     def _generate_from_reviews(self,_event):
         if self._generation_active:
             return
+        selected_player = self._selected_player_filter()
         self._generation_active=True
         self.generate_button.Disable()
-        self.details.SetValue("Looking for reviewed critical positions and building validated exercises…")
+        self.player_filter.Disable()
+        self.theme_filter.Disable()
+        self.details.SetValue(
+            "Looking for reviewed critical positions and building validated exercises"
+            + (f" for {selected_player}" if selected_player else "") + "…"
+        )
 
         def work():
             try:
-                created=self.database.generate_training_exercises_from_reviews(limit=250)
+                created=self.database.generate_training_exercises_from_reviews(player=selected_player, limit=250)
                 error=None
             except Exception as exc:
                 log.exception("Could not generate training exercises from saved reviews")
                 created,error=0,str(exc)
-            wx.CallAfter(self._finish_generation,created,error)
+            wx.CallAfter(self._finish_generation,created,error,selected_player)
 
         threading.Thread(target=work,name="training-exercise-generation",daemon=True).start()
 
-    def _finish_generation(self,created,error):
+    def _finish_generation(self,created,error,player=None):
         self._generation_active=False
         if self.IsBeingDeleted():
             return
         self.generate_button.Enable()
+        self.player_filter.Enable()
+        self.theme_filter.Enable()
         self._refresh()
         if error:
             self.details.SetValue(f"Exercise generation failed: {error}. You can still save an exercise from a game board.")
             return
         if created:
-            self.details.SetValue(f"Created {created} validated exercise(s) from saved Stockfish reviews. Select one and press Practice selected.")
+            player_detail = f" for {player}" if player else ""
+            self.details.SetValue(
+                f"Created {created} validated exercise(s){player_detail} from saved Stockfish reviews. "
+                "Select one and press Practice selected."
+            )
         elif not self.items:
             self.details.SetValue(
                 "No reviewed critical positions are saved yet. Open a game, choose Analyze whole game, and return here; "

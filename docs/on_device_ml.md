@@ -56,6 +56,7 @@ You can request intelligence while the saved-game review, local Stockfish game, 
 - **Ctrl+Alt+L** turns automatic updates of trained player models on or off; updates run after imports in bounded background batches.
 - **Alt+U** compares recent and earlier saved-review performance for the player whose turn it is.
 - **Alt+T** reads that player's review-based training plan; **Alt+X** creates targeted exercises from their reviewed critical positions.
+- **Alt+Shift+X** opens Training workspace filtered to exercises where the current player-to-move is to move; **Practice player's exercises** in the Chess intelligence workspace opens the same view for the selected player.
 - **Alt+O** reads opponent-preparation statistics; **Alt+E** reads their saved mistake profile.
 
 The player-specific shortcuts identify the player whose turn it is from the saved game or live game. They use only games and engine reviews already in your local library. If a matching player model is missing or stale, train it with **Ctrl+Alt+P**. You can change all bindings in **Settings → Settings center → General & access tab → Chessboard keyboard shortcuts**. The training workspace and Teach Me lesson boards continue to disable engine and live-game analysis commands.

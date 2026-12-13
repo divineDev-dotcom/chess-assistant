@@ -43,7 +43,7 @@ Reports identify the strongest engine moments, missed winning opportunities, and
 
 After **Analyze whole game** finishes, Chess Assistant automatically creates up to 25 validated exercises from that game's saved Stockfish inaccuracies, mistakes, blunders, and missed wins. It uses the engine's strongest legal line and labels positions as Tactics, Calculation, or Endgame. Open **Training workspace** to practice them. **Generate from reviewed games** also finds exercises in older saved reviews. If it reports no exercises, analyze a game first or create one manually: on a saved-game board, navigate to a position and choose **Save training exercise**, select a theme, enter a short prompt, and provide a legal SAN solution line. The first move is scored; the remaining line is revealed after a correct move.
 
-Open **Study and Train → Training workspace** to filter by theme, practice an exercise, review recent attempts, and compare total attempts, successes, and success rate. The exercise board uses the same accessible square names, arrow-key navigation, and Enter-to-move interaction as game replay.
+Open **Study and Train → Training workspace** to filter by player-to-move or theme, practice an exercise, review recent attempts, and compare total attempts, successes, and success rate. From a game board, **Alt+Shift+X** opens the player-to-move filter directly. In **Chess intelligence**, **Practice player's exercises** opens the same view for the selected player, and **Generate from reviewed games** respects the player filter. The exercise board uses the same accessible square names, arrow-key navigation, and Enter-to-move interaction as game replay.
 
 ## Guided chess course
 
