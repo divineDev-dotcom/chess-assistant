@@ -43,6 +43,8 @@ These chess-intelligence shortcuts work directly from saved-game review, local S
 
 Commands that close the current board or study workspace first dismiss Ctrl+K, then close that workspace. Other board actions keep Ctrl+K open so you can continue exploring or run another command.
 
+Boards now include a visible **Find actions (Ctrl+K)** button beside their other controls, so the application command center is discoverable without memorizing the shortcut.
+
 In local games, the selected player color is placed at the bottom when the board opens and when a new game starts. In a monitored Lichess game, the board turns to your side after the account color is identified. Press **R** to flip manually; press it again to restore the normal orientation.
 
 Arrow-key focus gives a compact square announcement: the square name, its piece when occupied, and legal moves for that piece. Empty squares are announced by square name only. The board relies on the square's native accessibility focus event so a screen reader does not receive a second copy through separate speech output; selecting a source square confirms only that square.
@@ -129,7 +131,7 @@ Open **Study and Train → Study tools: Lichess puzzles, Masters, and chess book
 
 | Shortcut | Action |
 | --- | --- |
-| Ctrl+P | Fetch the entered Lichess puzzle ID, or the daily puzzle when the field says `daily`; save it to Training |
+| Ctrl+P | Fetch the entered Lichess puzzle ID, daily puzzle (`daily`), or a fresh puzzle (`next`); save it to Training |
 | Ctrl+M | Query Lichess Masters statistics and matching games in the local database for the entered FEN |
 | Ctrl+O | Open a local EPUB, PGN, UTF-8 text, or HTML chess book |
 | Ctrl+B | Bookmark the legal FEN currently in the position field |

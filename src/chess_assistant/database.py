@@ -2545,10 +2545,12 @@ class GameDatabase:
         lessons_completed = int(self.connection.execute(
             "SELECT COUNT(*) FROM lesson_progress WHERE completed=1"
         ).fetchone()[0])
+        games = int(self.connection.execute("SELECT COUNT(*) FROM games").fetchone()[0])
         return {
-            "games": int(self.connection.execute("SELECT COUNT(*) FROM games").fetchone()[0]),
+            "games": games,
             "players": players,
             "reviewed_games": reviewed,
+            "games_needing_review": max(0, games - reviewed),
             "opening_lines": int(self.connection.execute("SELECT COUNT(*) FROM repertoire_entries").fetchone()[0]),
             "training_positions": int(self.connection.execute("SELECT COUNT(*) FROM training_positions").fetchone()[0]),
             "tournaments": int(self.connection.execute("SELECT COUNT(*) FROM tournaments").fetchone()[0]),

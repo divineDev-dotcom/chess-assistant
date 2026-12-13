@@ -33,6 +33,28 @@ def test_import_is_idempotent_for_same_game(tmp_path):
     db.close()
 
 
+def test_workspace_metrics_count_games_waiting_for_review(tmp_path):
+    db = GameDatabase(tmp_path / "workspace-metrics.sqlite3")
+    unreviewed_id = db.import_game(parse_pgn(
+        '[Event "Unreviewed"]\n[White "Alice"]\n[Black "Bob"]\n[Result "*"]\n\n1. e4 *'
+    ))
+    reviewed_id = db.import_game(parse_pgn(
+        '[Event "Reviewed"]\n[White "Carol"]\n[Black "Dave"]\n[Result "*"]\n\n1. d4 *'
+    ))
+    db.save_game_review(reviewed_id, 12, [MoveReview(
+        ply=1, san="d4", mover="white", best_move="d4", score_before="0.10",
+        score_after="0.10", loss_cp=0, classification="best", principal_variation="d4",
+    )])
+
+    metrics = db.get_workspace_metrics()
+
+    assert metrics["games"] == 2
+    assert metrics["reviewed_games"] == 1
+    assert metrics["games_needing_review"] == 1
+    assert unreviewed_id != reviewed_id
+    db.close()
+
+
 def test_batched_import_and_search_pagination_scale_past_one_thousand_games(tmp_path):
     db = GameDatabase(tmp_path / "large-library.sqlite3")
     games = [parse_pgn(

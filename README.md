@@ -23,7 +23,7 @@ The application targets 64-bit Windows 10 and 11. It is not currently packaged f
 
 | Area | Features |
 | --- | --- |
-| **Play and study** | Navigate a real chessboard with arrow keys, hear squares and pieces, make legal moves, explore saved-game variations, annotate PGN moves with comments/arrows/square marks, and play against bundled Stockfish. |
+| **Play and study** | Navigate a real chessboard with arrow keys, hear squares and pieces, make legal moves, explore saved-game variations, annotate PGN moves with comments/arrows/square marks, and play against bundled Stockfish. Open the shared position board editor from the library, dashboard, or Ctrl+K to load a legal FEN and use the same engine, coach, Maia, commentary, and shortcut controls. |
 | **Analysis and local ML** | Configure review depth and loss thresholds; compare opening, middlegame, and endgame loss-based accuracy; follow estimated win/draw/loss chances and candidate moves live; inspect critical positions, missed chances, bundled CPU Maia-3 predictions, personalized player bots, review-derived study recommendations, opponent preparation, and mistake-pattern reports. |
 | **Lichess** | Import games, studies, and broadcasts; browse authorized game history; and monitor supported live feeds. Online boards are read-only: the app does not submit moves. |
 | **Library** | Store games in indexed SQLite, import large PGNs, use FTS5 prefix search when available, search positions across saved games with outcome/rating/opening/time-control statistics, explore local next-move trees, page through results, compare players and games, filter, deduplicate, and export PGNs. SQLite builds without FTS5 use the built-in text-search fallback. |
@@ -94,6 +94,7 @@ The Maia build uses the pinned official source under `vendor/maia3` and CPU-only
 - [Installation and setup](docs/installation.md)
 - [User manual](docs/user_manual.md)
 - [Professional workflows](docs/professional_workflows.md)
+- [Feature map and connected workflows](docs/feature_map.md)
 - [On-device chess intelligence and ML](docs/on_device_ml.md)
 - [Keyboard shortcuts](docs/keyboard_shortcuts.md)
 - [Troubleshooting](docs/troubleshooting.md)

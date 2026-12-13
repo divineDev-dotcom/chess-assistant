@@ -151,6 +151,9 @@ def test_main_library_controls_are_named_and_available_from_command_center(tmp_p
     frame.SetSize((720, 560))
     frame.Layout()
     scroll_area.FitInside()
+    frame._update_main_workspace_responsive_layout()
+    assert (sum(frame.games.GetColumnWidth(index) for index in range(frame.games.GetColumnCount()))
+            <= scroll_area.GetClientSize()[0])
     assert scroll_area.GetSizer().CalcMin()[0] <= scroll_area.GetClientSize()[0]
     frame.SetSize((552, 560))
     frame.Layout()
@@ -159,6 +162,8 @@ def test_main_library_controls_are_named_and_available_from_command_center(tmp_p
     frame._update_main_workspace_responsive_layout()
     assert frame._main_library_action_grid.GetCols() <= 3
     assert frame._main_workspace_grid.GetCols() == 1
+    assert (sum(frame.games.GetColumnWidth(index) for index in range(frame.games.GetColumnCount()))
+            <= scroll_area.GetClientSize()[0])
     assert scroll_area.GetSizer().CalcMin()[0] <= scroll_area.GetClientSize()[0]
     min_width = scroll_area.GetSizer().CalcMin()[0]
     frame.status.SetLabel("Long status and error message. " * 40)
@@ -554,9 +559,10 @@ def test_lichess_puzzle_can_open_directly_in_training_board(tmp_path, monkeypatc
     captured = {}
 
     class FakeTrainingBoard:
-        def __init__(self, _parent, exercise, _database):
+        def __init__(self, _parent, exercise, _database, *, lichess_puzzle=False):
             captured["exercise_id"] = exercise["id"]
             captured["prompt"] = exercise["prompt"]
+            captured["lichess_puzzle"] = lichess_puzzle
 
         def ShowModal(self):
             return wx.ID_OK
@@ -568,6 +574,7 @@ def test_lichess_puzzle_can_open_directly_in_training_board(tmp_path, monkeypatc
     dialog._practice_puzzle()
     assert captured["exercise_id"] == dialog._active_training_id
     assert "Lichess puzzle puzzle123" in captured["prompt"]
+    assert captured["lichess_puzzle"] is True
     assert captured["closed"]
     dialog.Destroy()
     owner.Destroy()
@@ -862,36 +869,42 @@ def test_accessible_frames_and_dialogs_construct_without_showing(tmp_path, monke
     assert dashboard.command_finder_button.GetLabel() == "Find a command…"
     assert "all available application commands" in dashboard.command_finder_button.GetName()
     assert set(dashboard.workspace_action_buttons) == {
-        "Teach me", "Study tools", "Import games", "Saved repertoire", "Opening performance",
+        "Teach me", "Study tools", "Import games", "My study lines", "Opening performance",
         "Training", "Chess intelligence", "Play vs engine", "Monitor Lichess", "Tournament desk",
         "Settings", "Diagnostics", "Reviewed games", "Game library", "Review latest game",
-        "Resume recording",
+        "Games needing review", "Resume recording", "Historical statistics", "Coach notes and goals", "Board editor",
     }
     assert set(dashboard.workspace_action_groups) == {
-        "Learn and study", "Play and preparation", "Library and events", "Settings and app", "Live games",
+        "Learn and study", "Play and analyze", "Review and library", "Prepare and improve", "Settings and app",
     }
     grouped_buttons = [button for buttons in dashboard.workspace_action_groups.values()
                        for button in buttons]
     assert len(grouped_buttons) == len(dashboard.workspace_action_buttons)
     assert {button.GetLabel() for button in dashboard.workspace_action_groups["Learn and study"]} == {
-        "Teach me", "Study tools", "Saved repertoire", "Opening performance", "Training",
+        "Teach me", "Study tools", "My study lines", "Opening performance", "Training",
     }
     assert {button.GetLabel() for button in dashboard.workspace_action_groups["Settings and app"]} == {
         "Settings", "Diagnostics",
     }
     assert "Reviewed games" in {
-        button.GetLabel() for button in dashboard.workspace_action_groups["Library and events"]
+        button.GetLabel() for button in dashboard.workspace_action_groups["Review and library"]
+    }
+    assert "Games needing review" in {
+        button.GetLabel() for button in dashboard.workspace_action_groups["Review and library"]
     }
     assert "Review latest game" in {
-        button.GetLabel() for button in dashboard.workspace_action_groups["Library and events"]
+        button.GetLabel() for button in dashboard.workspace_action_groups["Review and library"]
     }
     assert not dashboard.workspace_action_buttons["Review latest game"].IsEnabled()
     assert not dashboard.workspace_action_buttons["Resume recording"].IsEnabled()
     assert "Game library" in {
-        button.GetLabel() for button in dashboard.workspace_action_groups["Library and events"]
+        button.GetLabel() for button in dashboard.workspace_action_groups["Review and library"]
     }
     assert dashboard.workspace_action_buttons["Reviewed games"].GetName() == (
         "Open games with a saved Stockfish move review"
+    )
+    assert dashboard.workspace_action_buttons["Games needing review"].GetName() == (
+        "Open games without a saved Stockfish move review"
     )
     assert dashboard.workspace_action_buttons["Study tools"].GetName().startswith("Open Lichess puzzles")
     assert dashboard.workspace_action_buttons["Monitor Lichess"].GetName() == "Follow a Lichess game or broadcast"
@@ -904,6 +917,7 @@ def test_accessible_frames_and_dialogs_construct_without_showing(tmp_path, monke
     menu_names = [menu_bar.GetMenuLabel(index) for index in range(menu_bar.GetMenuCount())]
     assert menu_names == ["&File", "&Library", "&Play and Analyze", "&Study and Train", "&Live Games", "Se&ttings", "&Help"]
     assert menu_bar.GetMenu(1).FindItem("Compare selected games…") != wx.NOT_FOUND
+    assert menu_bar.GetMenu(1).FindItem("Show games needing Stockfish review") != wx.NOT_FOUND
     assert menu_bar.GetMenu(3).FindItem("Teach me: guided chess lessons…") != wx.NOT_FOUND
     assert menu_bar.GetMenu(4).FindItem("Monitor Lichess public game moves…") != wx.NOT_FOUND
     assert menu_bar.GetMenu(6).FindItem("Find a command…") != wx.NOT_FOUND
@@ -1584,6 +1598,102 @@ def test_puzzle_practice_board_hints_solution_and_palette_stay_on_board(tmp_path
     wx.App.GetInstance().ProcessPendingEvents()
 
 
+def test_imported_pgn_comments_and_board_marks_are_spoken_on_review(tmp_path, monkeypatch):
+    _app = wx.App.GetInstance() or wx.App(False)
+    database = GameDatabase(tmp_path / "annotated-review.sqlite3")
+    game_id = database.import_game(parse_pgn(
+        '[Event "Annotated"]\n[White "Alice"]\n[Black "Bob"]\n[Result "*"]\n\n'
+        '1. e4 {Central control. [%cal Ge2e4] [%csl Rd5]} e5 *'
+    ))
+    frame = ChessFrame(database)
+    announcements = []
+    monkeypatch.setattr(frame, "announce_to_screen_reader", lambda text, **_kwargs: announcements.append(text))
+    replay = GameViewerDialog(frame, database.get_game(game_id), database.get_game_moves(game_id), database)
+    replay._announce_position(1)
+    assert any("Move comment: Central control." in text for text in announcements)
+    assert replay.board._annotation_arrows == [(chess.E2, chess.E4, "green")]
+    assert replay.board._annotation_squares == [(chess.D5, "red")]
+    replay.Destroy()
+    frame.Destroy()
+    database.close()
+    wx.App.GetInstance().ProcessPendingEvents()
+
+
+def test_opening_performance_saves_selected_theory_line_to_repertoire(tmp_path):
+    _app = wx.App.GetInstance() or wx.App(False)
+    database = GameDatabase(tmp_path / "performance-study-line.sqlite3")
+    frame = ChessFrame(database)
+    record = {
+        "opening": "Sicilian Defense", "eco": "B20", "color": "white",
+        "games": 4, "wins": 2, "draws": 1, "losses": 1, "unfinished": 0,
+        "score_percent": 62.5, "last_played": "2026-12-12", "average_opponent_rating": 1800,
+        "theory_line": ["e4", "c5", "Nf3", "d6"],
+    }
+    dialog = OpeningExplorerDialog(frame, [record], "Alice")
+    class Selection:
+        @staticmethod
+        def GetIndex():
+            return 0
+    dialog._select(Selection())
+    assert dialog.save_study_line_button.IsEnabled()
+    dialog.list.SetItemState(0, wx.LIST_STATE_SELECTED, wx.LIST_STATE_SELECTED)
+    dialog._save_selected_study_line()
+    saved = database.get_repertoire_entries("Sicilian", "white")
+    assert len(saved) == 1
+    assert saved[0]["moves_san"] == record["theory_line"]
+    dialog._save_selected_study_line()
+    assert len(database.get_repertoire_entries("Sicilian", "white")) == 1
+    assert "already in My study lines" in dialog.details.GetValue()
+    dialog.Destroy()
+    frame.Destroy()
+    database.close()
+    wx.App.GetInstance().ProcessPendingEvents()
+
+
+def test_position_board_editor_loads_fen_and_saves_position_annotations_in_pgn(tmp_path, monkeypatch):
+    _app = wx.App.GetInstance() or wx.App(False)
+    database = GameDatabase(tmp_path / "position-board-editor.sqlite3")
+    frame = ChessFrame(database)
+    setup = ui_module.PositionBoardSetupDialog(frame, database)
+    setup.fen.SetValue("not a FEN")
+    with pytest.raises(ValueError, match="complete standard-chess FEN"):
+        setup.get_fen()
+    initial_fen = "rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2"
+    setup.fen.SetValue(initial_fen)
+    assert chess.Board(setup.get_fen()).is_valid()
+    setup.Destroy()
+    monkeypatch.setattr(ui_module.PlayStockfishFrame, "_start_local_position_analysis", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(ui_module, "_queue_auto_learning_from_owner", lambda *_args, **_kwargs: None)
+    editor = ui_module.PlayStockfishFrame(
+        frame, database, "unused-stockfish.exe", human_color=chess.WHITE,
+        initial_fen=initial_fen, position_editor=True,
+    )
+    assert "Position board editor" in editor.GetTitle()
+    assert editor.board_state.fen() == chess.Board(initial_fen).fen()
+    commands = {entry.label for entry in ui_module._board_palette_commands(editor)}
+    assert {"Analyze this position", "Ask AI coach", "Annotate position", "Speak candidate moves"} <= commands
+    move = editor.board_state.parse_san("Nf3")
+    editor.board_state.push(move)
+    editor.moves.append(move)
+    _write = ui_module._write_board_annotation
+    _write(database, ui_module._local_annotation_key(editor.board_state.fen()), {
+        "comment": "Develop with tempo", "arrow_from": "g1", "arrow_to": "f3",
+        "mark_square": "d5", "color": "green",
+    })
+    editor._refresh("Knight developed.")
+    assert editor.annotation_output.GetValue().startswith("Develop with tempo")
+    assert editor.board._annotation_arrows == [(chess.G1, chess.F3, "green")]
+    editor._save_game(None)
+    saved_game = database.get_game(database.search_games(limit=1)[0]["id"])
+    assert saved_game["initial_fen"] == chess.Board(initial_fen).fen()
+    assert "Develop with tempo" in saved_game["pgn"]
+    assert "[%cal Gg1f3]" in saved_game["pgn"]
+    editor.Destroy()
+    frame.Destroy()
+    database.close()
+    wx.App.GetInstance().ProcessPendingEvents()
+
+
 def test_sound_theme_setting_persists_and_all_event_assets_exist(tmp_path):
     _app = wx.App.GetInstance() or wx.App(False)
     database = GameDatabase(tmp_path / "sound-theme.sqlite3")
@@ -1607,21 +1717,50 @@ def test_main_library_workspaces_are_grouped_and_all_stay_discoverable(tmp_path)
     _app = wx.App.GetInstance() or wx.App(False)
     database = GameDatabase(tmp_path / "grouped-workspaces.sqlite3")
     frame = ChessFrame(database)
-    assert set(frame.workspace_action_groups) == {"Learn and study", "Play and preparation"}
-    assert {button.GetLabel() for button in frame.workspace_action_groups["Learn and study"]} == {
-        "Teach me", "Study tools", "My saved repertoire", "Opening performance", "Training workspace",
+    assert set(frame.workspace_action_groups) == {
+        "Learn and study", "Play and analyze", "Review and library", "Prepare and improve",
     }
-    assert {button.GetLabel() for button in frame.workspace_action_groups["Play and preparation"]} == {
-        "Play vs engine", "Monitor Lichess", "Chess intelligence", "Tournament desk",
+    assert {button.GetLabel() for button in frame.workspace_action_groups["Learn and study"]} == {
+        "Teach me", "Study tools", "My study lines", "Opening performance", "Training workspace",
+    }
+    assert {button.GetLabel() for button in frame.workspace_action_groups["Play and analyze"]} == {
+        "Play vs engine", "Board editor", "Monitor Lichess",
+    }
+    assert {button.GetLabel() for button in frame.workspace_action_groups["Review and library"]} == {
+        "Reviewed games", "Games needing review",
+    }
+    assert {button.GetLabel() for button in frame.workspace_action_groups["Prepare and improve"]} == {
+        "Chess intelligence", "Tournament desk", "Historical statistics", "Coach notes and goals",
     }
     all_buttons = [button for group in frame.workspace_action_groups.values() for button in group]
-    assert len(all_buttons) == len(frame.main_workspace_action_buttons) == 9
+    assert len(all_buttons) == len(frame.main_workspace_action_buttons) == 14
     assert all(button.GetName().strip() for button in all_buttons)
     commands = ui_module._collect_command_palette_entries(frame, frame)
     monitor_command = next(item for item in commands if item.label == "Monitor Lichess — Main window")
     assert monitor_command.path == "Main window / Buttons"
     assert monitor_command.identifier.startswith("button:ChessFrame:")
     assert any(item.label == "Training workspace — Main window" for item in commands)
+    assert any(item.label == "Games needing review — Main window" for item in commands)
+    frame.Destroy()
+    database.close()
+    wx.App.GetInstance().ProcessPendingEvents()
+
+
+def test_games_needing_review_shortcut_route_filters_library_to_unreviewed_games(tmp_path):
+    _app = wx.App.GetInstance() or wx.App(False)
+    database = GameDatabase(tmp_path / "unreviewed-games-route.sqlite3")
+    game_id = database.import_game(parse_pgn(
+        '[Event "Review workflow"]\n[White "Alice"]\n[Black "Bob"]\n[Result "*"]\n\n1. e4 *'
+    ))
+    frame = ChessFrame(database)
+    frame._show_unreviewed_games()
+    assert frame._game_filters == {"reviewed": False}
+    assert frame.games.GetItemCount() == 1
+    assert frame.games.GetItemData(0) == game_id
+    assert frame.status.GetLabel().startswith("Showing games without a saved Stockfish review")
+    commands = ui_module._collect_command_palette_entries(frame, frame)
+    assert next(command for command in commands
+                if command.label == "Games needing review — Main window").enabled
     frame.Destroy()
     database.close()
     wx.App.GetInstance().ProcessPendingEvents()
@@ -1654,8 +1793,8 @@ def test_main_library_recommended_action_updates_and_runs_from_current_state(tmp
         None,
         {"id": 41, "white": "Alice", "black": "Bob"},
     )
-    assert frame.main_recommendation_button.GetLabel() == "Create training from game reviews"
-    assert frame._main_recommendation_method == "_show_training_from_reviews"
+    assert frame.main_recommendation_button.GetLabel() == "Review games without analysis"
+    assert frame._main_recommendation_method == "_show_unreviewed_games"
     frame.Destroy()
     database.close()
     wx.App.GetInstance().ProcessPendingEvents()
@@ -1674,9 +1813,17 @@ def test_dashboard_recommendations_connect_import_review_training_and_repertoire
         {"id": 9, "white": "Alice", "black": "Bob"},
     )
     assert [item[2] for item in library] == [
-        "_show_training_from_reviews", "_open_latest_game", "_show_teach_me",
+        "_show_unreviewed_games", "_show_training_from_reviews", "_open_latest_game",
     ]
-    assert "Stockfish reviews" in library[0][1]
+    assert "without a Stockfish review" in library[0][1]
+
+    course_progress = ui_module._dashboard_recommendations(
+        {"games": 34, "reviewed_games": 34, "training_positions": 12,
+         "opening_lines": 4, "lessons_completed": 2},
+        None,
+    )
+    assert course_progress[0][0] == "Continue chess lessons"
+    assert f"2 of {len(ui_module.LESSONS)} lessons are complete" in course_progress[0][1]
 
 
 def test_dashboard_recommendations_are_available_in_command_center(tmp_path):
@@ -1710,23 +1857,26 @@ def test_dashboard_metric_cards_open_related_workspaces_and_gate_empty_results(t
     }
     dashboard = DashboardDialog(frame, "Dashboard", "Ready", live_frame=frame, metrics=metrics)
     assert set(dashboard.metric_action_buttons) == {
-        "games", "players", "reviewed_games", "opening_lines",
+        "games", "players", "reviewed_games", "games_needing_review", "opening_lines",
         "training_positions", "tournaments", "lessons_completed",
     }
     assert dashboard.metric_action_buttons["games"].IsEnabled()
     assert not dashboard.metric_action_buttons["players"].IsEnabled()
     assert not dashboard.metric_action_buttons["reviewed_games"].IsEnabled()
+    assert not dashboard.metric_action_buttons["games_needing_review"].IsEnabled()
     assert dashboard.metric_action_buttons["opening_lines"].IsEnabled()
     assert dashboard.metric_action_buttons["training_positions"].IsEnabled()
     assert dashboard.metric_action_buttons["tournaments"].IsEnabled()
     assert dashboard.metric_action_buttons["lessons_completed"].IsEnabled()
+    assert dashboard.metric_count_labels["lessons_completed"].GetLabel() == f"0 / {len(ui_module.LESSONS)}"
     commands = ui_module._collect_command_palette_entries(dashboard, frame)
-    for label in ("Browse games", "Compare players", "Review games", "Open repertoire",
+    for label in ("Browse games", "Compare players", "See reviewed games", "Find games", "Open repertoire",
                   "Practice", "Events", "Lessons"):
         command = next(item for item in commands if item.label == f"{label} — Dashboard")
         assert command.path == "Dashboard / Buttons"
         assert command.category == "Workspace actions"
-    assert not next(item for item in commands if item.label == "Review games — Dashboard").enabled
+    assert not next(item for item in commands if item.label == "See reviewed games — Dashboard").enabled
+    assert not next(item for item in commands if item.label == "Find games — Dashboard").enabled
     dashboard.Destroy()
     frame.Destroy()
     database.close()
@@ -2190,6 +2340,8 @@ def test_live_dashboard_command_center_keeps_live_board_actions_in_context(monke
         frame, "Live dashboard", "Live game active.",
         fen=chess.STARTING_FEN, live_frame=frame,
     )
+    assert dashboard.live_command_finder_button.GetLabel() == "Find actions (Ctrl+K)"
+    assert "command palette" in dashboard.live_command_finder_button.GetName().casefold()
     captured = {}
 
     class FakePalette:
@@ -3202,6 +3354,7 @@ def test_all_user_dialogs_have_accessible_names_and_command_center_actions(tmp_p
         CommandPaletteDialog(frame, [CommandPaletteEntry(
             "Workspace", "Open dashboard", "dashboard", "Workspace", "Show workspace status.")]),
         ui_module.StockfishGameConfigurationDialog(frame, database),
+        ui_module.PositionBoardSetupDialog(frame, database),
         ui_module.SaveRepertoireLineDialog(frame, game, "white"),
         ui_module.ManualOpeningLineDialog(frame),
         ui_module.OpeningDatabaseDialog(frame),
@@ -3224,6 +3377,7 @@ def test_all_user_dialogs_have_accessible_names_and_command_center_actions(tmp_p
         ui_module.PlayerComparisonInputDialog(frame, "Alice"),
         ui_module.GameReportDialog(frame, "A sample game report."),
         ui_module.MoveAnnotationDialog(frame),
+        ui_module.PuzzleCompletionDialog(frame),
         PGNVariationDialog(frame, []),
         ui_module.TrainingPositionSetupDialog(frame, "e4 e5"),
         ui_module.LessonPracticeDialog(frame, ui_module.LESSONS[0], database, None),
@@ -3290,6 +3444,11 @@ def test_all_user_dialogs_have_accessible_names_and_command_center_actions(tmp_p
                         expected.add(f"{identifier_prefix}:{tab_name}:{control.GetId()}")
         return expected
 
+    board_dialog_types = (
+        GameViewerDialog, ui_module.PlayStockfishFrame, ui_module.OpeningDatabaseDialog,
+        ManualRecordingDialog, ui_module.LessonPracticeDialog, ui_module.TrainingExerciseDialog,
+        ui_module.OpeningPracticeDialog,
+    )
     for dialog in dialogs:
         ui_module._ensure_accessible_names(dialog)
         pending = [dialog]
@@ -3340,6 +3499,11 @@ def test_all_user_dialogs_have_accessible_names_and_command_center_actions(tmp_p
                 assert routed, (
                     f"{type(dialog).__name__} button {label!r} has no Ctrl+K command route"
                 )
+        if isinstance(dialog, board_dialog_types):
+            finder = getattr(dialog, "command_finder_button", None)
+            assert finder is not None, f"{type(dialog).__name__} has no visible command finder button"
+            assert finder.GetLabel() == "Find actions (Ctrl+K)"
+            assert "command palette" in finder.GetName().casefold()
         if isinstance(dialog, SettingsCenterDialog):
             expected_fields = expected_field_commands(
                 ((page, tab_name) for tab_name, page in dialog._pages.items()), "settings:field"

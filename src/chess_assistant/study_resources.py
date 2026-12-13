@@ -83,9 +83,9 @@ def _request_json(url: str, timeout: float = 12.0, token: str | None = None) -> 
 def fetch_puzzle(puzzle_id: str = "daily") -> Puzzle:
     """Fetch a daily or identified puzzle and verify every solution ply."""
     ident = puzzle_id.strip()
-    if ident != "daily" and not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", ident):
-        raise StudyResourceError("Enter 'daily' or a valid Lichess puzzle ID.")
-    endpoint = "https://lichess.org/api/puzzle/daily" if ident == "daily" else f"https://lichess.org/api/puzzle/{ident}"
+    if ident not in {"daily", "next"} and not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", ident):
+        raise StudyResourceError("Enter 'daily', 'next', or a valid Lichess puzzle ID.")
+    endpoint = f"https://lichess.org/api/puzzle/{ident}"
     data = _request_json(endpoint)
     puzzle = data.get("puzzle") or {}
     game = data.get("game") or {}
@@ -116,7 +116,7 @@ def fetch_puzzle(puzzle_id: str = "daily") -> Puzzle:
             board.push(move)
     except (ValueError, TypeError) as exc:
         raise StudyResourceError("The puzzle has an invalid FEN or illegal solution line.") from exc
-    source_id = puzzle.get("id") or (ident if ident != "daily" else "daily")
+    source_id = puzzle.get("id") or ident
     rating = puzzle.get("rating")
     if rating is not None:
         try:

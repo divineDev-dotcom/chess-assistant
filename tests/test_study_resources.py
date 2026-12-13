@@ -32,6 +32,19 @@ def test_lichess_puzzle_advances_setup_move_before_presenting_position(monkeypat
     ).fen()
 
 
+def test_lichess_next_puzzle_uses_next_endpoint(monkeypatch):
+    requested = []
+    def request(url, *_args, **_kwargs):
+        requested.append(url)
+        return {"puzzle": {"id": "fresh1", "fen": chess.STARTING_FEN,
+                           "solution": ["e2e4", "e7e5"]}, "game": {}}
+    monkeypatch.setattr(study_resources, "_request_json", request)
+    puzzle = study_resources.fetch_puzzle("next")
+    assert requested == ["https://lichess.org/api/puzzle/next"]
+    assert puzzle.puzzle_id == "fresh1"
+    assert puzzle.solution_san == ("e5",)
+
+
 def test_text_book_parses_move_numbered_and_unicode_figurine_lines(tmp_path):
     book_path = tmp_path / "openings.txt"
     book_path.write_text(
