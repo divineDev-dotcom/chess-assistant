@@ -796,52 +796,54 @@ class LichessClient:
             return game
 
         try:
+            # Serialize only connection setup. Never keep the process-wide
+            # request lock while waiting for a live stream's next event.
             with _REQUEST_LOCK:
                 response = self._opener.open(request, timeout=self.timeout)
+            with self._stream_guard:
+                self._stream_response = response
+            try:
+                while not stop_event.is_set():
+                    raw = response.readline(1_048_577)
+                    if not raw:
+                        if lines:
+                            game = parse_buffer()
+                            if game is not None:
+                                yield game
+                        return
+                    if len(raw) > 1_048_576:
+                        raise LichessError("Lichess sent an oversized line in the broadcast stream.")
+                    try:
+                        line = raw.decode("utf-8")
+                    except UnicodeDecodeError as exc:
+                        raise LichessError("Lichess sent invalid UTF-8 in its broadcast stream.") from exc
+                    starts_game = line.startswith("[Event ") and lines and any(
+                        _PGN_RESULT.search(item.rstrip()) for item in reversed(lines) if item.strip()
+                    )
+                    if starts_game:
+                        game = parse_buffer()
+                        if game is not None:
+                            yield game
+                        lines = []
+                        byte_count = 0
+                    if not line.strip() and lines and any(
+                        _PGN_RESULT.search(item.rstrip()) for item in reversed(lines) if item.strip()
+                    ):
+                        game = parse_buffer()
+                        if game is not None:
+                            yield game
+                        lines = []
+                        byte_count = 0
+                        continue
+                    lines.append(line)
+                    byte_count += len(raw)
+                    if byte_count > 5 * 1024 * 1024:
+                        raise LichessError("Lichess sent a broadcast PGN update larger than 5 MB.")
+            finally:
+                response.close()
                 with self._stream_guard:
-                    self._stream_response = response
-                try:
-                    while not stop_event.is_set():
-                        raw = response.readline(1_048_577)
-                        if not raw:
-                            if lines:
-                                game = parse_buffer()
-                                if game is not None:
-                                    yield game
-                            return
-                        if len(raw) > 1_048_576:
-                            raise LichessError("Lichess sent an oversized line in the broadcast stream.")
-                        try:
-                            line = raw.decode("utf-8")
-                        except UnicodeDecodeError as exc:
-                            raise LichessError("Lichess sent invalid UTF-8 in its broadcast stream.") from exc
-                        starts_game = line.startswith("[Event ") and lines and any(
-                            _PGN_RESULT.search(item.rstrip()) for item in reversed(lines) if item.strip()
-                        )
-                        if starts_game:
-                            game = parse_buffer()
-                            if game is not None:
-                                yield game
-                            lines = []
-                            byte_count = 0
-                        if not line.strip() and lines and any(
-                            _PGN_RESULT.search(item.rstrip()) for item in reversed(lines) if item.strip()
-                        ):
-                            game = parse_buffer()
-                            if game is not None:
-                                yield game
-                            lines = []
-                            byte_count = 0
-                            continue
-                        lines.append(line)
-                        byte_count += len(raw)
-                        if byte_count > 5 * 1024 * 1024:
-                            raise LichessError("Lichess sent a broadcast PGN update larger than 5 MB.")
-                finally:
-                    response.close()
-                    with self._stream_guard:
-                        if self._stream_response is response:
-                            self._stream_response = None
+                    if self._stream_response is response:
+                        self._stream_response = None
         except HTTPError as exc:
             if exc.code in {401, 403}:
                 raise LichessError(
@@ -859,29 +861,29 @@ class LichessClient:
         try:
             with _REQUEST_LOCK:
                 response = self._opener.open(request, timeout=self.timeout)
+            with self._stream_guard:
+                self._stream_response = response
+            try:
+                while not stop_event.is_set():
+                    raw = response.readline(1_048_577)
+                    if not raw:
+                        return
+                    if len(raw) > 1_048_576:
+                        raise LichessError("Lichess sent a game-stream event larger than 1 MB.")
+                    if not raw.strip():
+                        continue
+                    try:
+                        event = json.loads(raw)
+                    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+                        raise LichessError("Lichess sent invalid JSON in the game stream.") from exc
+                    if not isinstance(event, dict):
+                        raise LichessError("Lichess sent an invalid game-stream event.")
+                    yield event
+            finally:
+                response.close()
                 with self._stream_guard:
-                    self._stream_response = response
-                try:
-                    while not stop_event.is_set():
-                        raw = response.readline(1_048_577)
-                        if not raw:
-                            return
-                        if len(raw) > 1_048_576:
-                            raise LichessError("Lichess sent a game-stream event larger than 1 MB.")
-                        if not raw.strip():
-                            continue
-                        try:
-                            event = json.loads(raw)
-                        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
-                            raise LichessError("Lichess sent invalid JSON in the game stream.") from exc
-                        if not isinstance(event, dict):
-                            raise LichessError("Lichess sent an invalid game-stream event.")
-                        yield event
-                finally:
-                    response.close()
-                    with self._stream_guard:
-                        if self._stream_response is response:
-                            self._stream_response = None
+                    if self._stream_response is response:
+                        self._stream_response = None
         except HTTPError as exc:
             if board_scope and exc.code in {401, 403}:
                 raise LichessError(

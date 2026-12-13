@@ -9,6 +9,7 @@ import pytest
 
 from chess_assistant.chess_data import parse_pgns
 from chess_assistant.lichess import (
+    _REQUEST_LOCK,
     BoardStreamNormalizer,
     BroadcastGameRecorder,
     BroadcastStreamNormalizer,
@@ -282,6 +283,51 @@ def test_public_game_stream_is_read_only_ndjson(monkeypatch):
     assert len(events) == 2
     result = validate_game_stream_event(events[1], chess.STARTING_FEN)
     assert (result["mover"], result["san"]) == ("White", "e4")
+
+
+@pytest.mark.parametrize("stream_kind", ["game", "broadcast"])
+def test_live_stream_does_not_hold_global_lichess_request_lock(monkeypatch, stream_kind):
+    reading = threading.Event()
+    allow_read_to_finish = threading.Event()
+
+    class BlockingResponse:
+        def readline(self, _limit):
+            reading.set()
+            allow_read_to_finish.wait(timeout=3)
+            return b""
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(OpenerDirector, "open", lambda *_args, **_kwargs: BlockingResponse())
+    client = LichessClient(token="study-read-token")
+    stop = threading.Event()
+    if stream_kind == "game":
+        stream = client._stream_ndjson("https://lichess.org/api/stream/game/abcd1234", stop, "game")
+    else:
+        stream = client.stream_broadcast_games("abcd1234", stop)
+    errors = []
+
+    def consume_stream():
+        try:
+            list(stream)
+        except Exception as exc:  # Capture worker failures for the main test thread.
+            errors.append(exc)
+
+    worker = threading.Thread(target=consume_stream, daemon=True)
+    worker.start()
+    try:
+        assert reading.wait(timeout=2), "stream did not begin reading its response"
+        lock_available = _REQUEST_LOCK.acquire(timeout=1)
+        if lock_available:
+            _REQUEST_LOCK.release()
+        assert lock_available, "live stream blocked unrelated Lichess requests"
+    finally:
+        allow_read_to_finish.set()
+        worker.join(timeout=3)
+        client.close()
+    assert not worker.is_alive(), "stream reader did not stop after its response ended"
+    assert not errors
 
 
 def test_authenticated_board_stream_uses_scoped_get_only_endpoint(monkeypatch):

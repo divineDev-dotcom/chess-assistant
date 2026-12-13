@@ -105,6 +105,7 @@ The Maia build uses the pinned official source under `vendor/maia3` and CPU-only
 - [Keyboard shortcuts](docs/keyboard_shortcuts.md)
 - [Troubleshooting](docs/troubleshooting.md)
 - [Architecture](docs/architecture.md)
+- [Reliability audit](docs/reliability_audit.md)
 - [Project status and roadmap](docs/roadmap.md)
 - [Contributing](CONTRIBUTING.md)
 - [Security reporting](SECURITY.md)

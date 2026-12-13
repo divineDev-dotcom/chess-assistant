@@ -2,6 +2,11 @@
 
 Notable changes to Chess Assistant are recorded here.
 
+## Unreleased
+
+- Release the shared Lichess HTTP request lock while live game and broadcast streams wait for updates, so other Lichess integrations remain responsive; add concurrent-request regression coverage.
+- Add the integrations and reliability audit with live-service, packaged-runtime, and large-library verification results and remaining validation limits.
+
 ## 0.4.9 - 2026-12-13
 
 - Add selectable local UCI and Lichess registered cloud-engine analysis. The app tests remote engines before connecting and stores their client secret in Windows Credential Manager.
