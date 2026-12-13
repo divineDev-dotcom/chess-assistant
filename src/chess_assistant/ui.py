@@ -769,6 +769,11 @@ def _board_ml_palette_commands(owner, *, require_monitor=False, monitor_active=T
     except (AttributeError, RuntimeError, sqlite3.Error):
         model_ready = False
     try:
+        training_game_count = (database.player_style_training_game_count(player)
+                               if player_ready else 0)
+    except (AttributeError, RuntimeError, sqlite3.Error):
+        training_game_count = 0
+    try:
         maia_path = _maia3_executable(database) if database is not None else ""
         maia_ready = bool(maia_path and Path(maia_path).is_file())
     except (AttributeError, OSError, TypeError, ValueError):
@@ -791,10 +796,16 @@ def _board_ml_palette_commands(owner, *, require_monitor=False, monitor_active=T
                            "Rank legal moves using the trained local model for the player to move.",
                            (f"Train a model for {player} first with Ctrl+Alt+P." if player_ready
                             else "No player is identified for the side to move in this game.")),
-        "player_train": ("Train or update this player's model", player_ready and not training,
-                         "Build the local style model from this player's imported games in the background.",
+        "player_train": ("Train or update this player's model",
+                         player_ready and training_game_count >= MIN_GAMES_FOR_STYLE_MODEL and not training,
+                         (f"Build the local style model for {player} from imported games in the background. "
+                          f"{training_game_count} games with moves are available; the learner needs "
+                          f"at least {MIN_GAMES_FOR_STYLE_MODEL} usable games."),
                          (f"Model training for {player} is already running." if training
-                          else "No player is identified for the side to move in this game.")),
+                          else ("No player is identified for the side to move in this game." if not player_ready
+                                else f"Import at least {MIN_GAMES_FOR_STYLE_MODEL - training_game_count} more "
+                                     f"game(s) with moves for {player}. The learner needs "
+                                     f"{MIN_GAMES_FOR_STYLE_MODEL} usable games."))),
         "auto_learn": (("Turn automatic player learning off" if auto_learn
                         else "Turn automatic player learning on"), has_board,
                        "Update trained player models when matching games are imported.",

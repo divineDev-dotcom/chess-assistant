@@ -1025,12 +1025,22 @@ def test_board_command_center_lists_intelligence_actions_with_readiness_and_shor
     assert "board:ml:player_predict" in commands
     assert not commands["board:ml:player_predict"].enabled
     assert "Train a model for Alice" in commands["board:ml:player_predict"].description
-    assert commands["board:ml:player_train"].enabled
+    assert not commands["board:ml:player_train"].enabled
+    assert "Import at least 50 more game(s)" in commands["board:ml:player_train"].description
     assert commands["board:ml:player_train"].shortcut == "ctrl+alt+t"
     assert not commands["board:ml:maia_predict"].enabled
     assert "Configure an existing Maia-3" in commands["board:ml:maia_predict"].description
     assert "board:ml:training_plan" in commands
     assert commands["board:ml:training_plan"].enabled
+
+    for index in range(50):
+        database.import_game(parse_pgn(
+            f'[Event "Style sample {index}"]\n[White "Alice"]\n[Black "Bob"]\n'
+            f'[Date "2026.12.{(index % 28) + 1:02d}"]\n[Result "*"]\n\n1. e4 e5 *'
+        ))
+    commands = {item.identifier: item for item in ui_module._board_palette_commands(board)}
+    assert commands["board:ml:player_train"].enabled
+    assert "50 games with moves are available" in commands["board:ml:player_train"].description
 
     executable = tmp_path / "maia3.exe"
     executable.write_bytes(b"placeholder")

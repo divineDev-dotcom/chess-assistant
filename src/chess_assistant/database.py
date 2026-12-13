@@ -2299,6 +2299,23 @@ class GameDatabase:
             return None
 
     @_database_locked
+    def player_style_training_game_count(self, player: str) -> int:
+        """Count imported games with moves available for local style training.
+
+        The learner validates each stored SAN sequence and only counts games
+        that contain a legal player decision, so this is a readiness estimate;
+        the worker remains authoritative about the number of usable games.
+        """
+        name = player.strip()
+        if not name:
+            return 0
+        row = self.connection.execute("""
+            SELECT COUNT(*) FROM games
+            WHERE move_count >= 2 AND (white=? COLLATE NOCASE OR black=? COLLATE NOCASE)
+        """, (name, name)).fetchone()
+        return int(row[0])
+
+    @_database_locked
     def player_style_signature(self, player: str) -> str:
         """Snapshot the imported-game set so background training cannot bless stale data."""
         name = player.strip()
