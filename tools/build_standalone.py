@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import argparse
+import importlib.util
 import os
 import re
 import shutil
@@ -213,6 +214,18 @@ def main() -> None:
             "wxPython is required in the build environment; install the standalone extra before packaging. "
             "The build is stopped to prevent publishing an app that cannot open its interface."
         ) from exc
+    required_modules = ("openai", "vosk", "sounddevice")
+    missing_modules = [name for name in required_modules if importlib.util.find_spec(name) is None]
+    piper_package = "piper_tts" if importlib.util.find_spec("piper_tts") else "piper"
+    piper_voice_module = f"{piper_package}.voice"
+    if importlib.util.find_spec(piper_voice_module) is None:
+        missing_modules.append("piper-tts voice module")
+    if missing_modules:
+        raise SystemExit(
+            "The standalone build environment is missing required feature dependencies: "
+            + ", ".join(missing_modules)
+            + ". Install them with `python -m pip install -e '.[standalone]'` before packaging."
+        )
     version = _version()
     parser = argparse.ArgumentParser(description="Build the portable Chess Assistant package.")
     parser.add_argument("--output-dir", type=Path, default=ROOT / "dist",
@@ -236,8 +249,8 @@ def main() -> None:
             "--name", "ChessAssistant", "--distpath", str(output_dir),
             "--workpath", str(temp / "work"), "--specpath", str(temp),
             "--paths", str(ROOT / "src"), "--collect-data", "chess_assistant",
-            "--collect-submodules", "openai", "--collect-all", "wx", "--collect-all", "tzdata",
-            "--collect-all", "piper", "--collect-all", "piper_tts",
+            "--collect-submodules", "openai", "--collect-all", "tzdata",
+            "--hidden-import", piper_voice_module, "--collect-data", piper_package,
             "--collect-all", "vosk", "--collect-all", "sounddevice",
             "--collect-all", "_sounddevice_data", "--add-data",
             f"{temp / 'Stockfish'};Stockfish", "--add-data", f"{temp / 'VoiceModels'};VoiceModels",

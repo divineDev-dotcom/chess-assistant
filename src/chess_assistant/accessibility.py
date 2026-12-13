@@ -201,8 +201,14 @@ class WindowsAccessibilityOutput:
                 if engine == "piper" and voice_model and Path(voice_model).is_file():
                     try:
                         if piper_voice is None:
-                            from piper.voice import PiperVoice
-                            from piper.config import SynthesisConfig
+                            try:
+                                from piper_tts.voice import PiperVoice
+                                from piper_tts.config import SynthesisConfig
+                            except ImportError:
+                                # Compatibility with earlier piper-tts releases that
+                                # exposed the implementation under the old package name.
+                                from piper.voice import PiperVoice
+                                from piper.config import SynthesisConfig
                             piper_voice = PiperVoice.load(voice_model)
                             piper_synthesis_config = SynthesisConfig()
                         import winsound

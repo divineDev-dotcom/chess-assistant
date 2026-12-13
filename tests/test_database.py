@@ -1,3 +1,4 @@
+import chess
 import pytest
 
 from chess_assistant.chess_data import parse_pgn
@@ -32,6 +33,30 @@ def test_import_is_idempotent_for_same_game(tmp_path):
     db.close()
 
 
+def test_batched_import_and_search_pagination_scale_past_one_thousand_games(tmp_path):
+    db = GameDatabase(tmp_path / "large-library.sqlite3")
+    games = [parse_pgn(
+        f'[Event "Batch {index}"]\n[White "Player {index:04d}"]\n'
+        f'[Black "Opponent {index:04d}"]\n[Date "2026.01.02"]\n'
+        '[Result "*"]\n\n1. e4 *'
+    ) for index in range(1050)]
+
+    imported = sum(db.import_games_batch(games[start:start + 100])
+                   for start in range(0, len(games), 100))
+
+    assert imported == 1050
+    assert db.connection.execute("SELECT COUNT(*) FROM games").fetchone()[0] == 1050
+    first_page = db.search_games(limit=200, offset=0)
+    second_page = db.search_games(limit=200, offset=200)
+    assert len(first_page) == len(second_page) == 200
+    assert {game["id"] for game in first_page}.isdisjoint(game["id"] for game in second_page)
+    assert len(db.search_games("Player 0017", limit=20)) == 1
+    move_tree = db.position_move_tree(chess.STARTING_FEN)
+    assert move_tree[0]["san"] == "e4"
+    assert move_tree[0]["games"] == 1050
+    db.close()
+
+
 def test_game_library_filters_and_sorting(tmp_path):
     db = GameDatabase(tmp_path / "games.sqlite3")
     older = parse_pgn('[Event "Older"]\n[White "divine-9552"]\n[Black "Bob"]\n[WhiteElo "1600"]\n[BlackElo "1800"]\n[Date "2026.01.02"]\n[Result "1-0"]\n[TimeControl "300+0"]\n[Opening "Sicilian Defense"]\n\n1. e4 e5 1-0')
@@ -59,6 +84,40 @@ def test_game_library_filters_and_sorting(tmp_path):
         db.search_games(date_from="2026-03-01", date_to="2026-02-01")
     with pytest.raises(ValueError, match="sort order"):
         db.search_games(sort_by="date DESC; DROP TABLE games")
+    reviewed_game_id = db.import_game(parse_pgn(
+        '[Event "Reviewed"]\n[White "Reviewed Player"]\n[Black "Guest"]\n'
+        '[Result "1-0"]\n\n1. e4 1-0'
+    ))
+    db.save_game_review(reviewed_game_id, 12, [MoveReview(
+        ply=1, san="e4", mover="white", best_move="e4", score_before="0.10",
+        score_after="0.10", loss_cp=0, classification="best", principal_variation="e4",
+    )])
+    assert [row["id"] for row in db.search_games(reviewed=True)] == [reviewed_game_id]
+    assert reviewed_game_id not in {row["id"] for row in db.search_games(reviewed=False)}
+    with pytest.raises(ValueError, match="reviewed"):
+        db.search_games(reviewed="yes")
+    db.close()
+
+
+def test_full_text_game_search_tracks_updates_and_deletes(tmp_path):
+    db = GameDatabase(tmp_path / "full-text.sqlite3")
+    game_id = db.import_game(parse_pgn(
+        '[Event "Test"]\n[White "Alice Smith"]\n[Black "Boris"]\n'
+        '[Opening "Sicilian Defense"]\n[Result "1-0"]\n\n1. e4 c5 1-0'
+    ))
+    if db._fts_enabled:
+        assert [row["id"] for row in db.search_games("alice sicil")] == [game_id]
+        with db.connection:
+            db.connection.execute("UPDATE games SET white='Alicia Smith' WHERE id=?", (game_id,))
+        assert [row["id"] for row in db.search_games("alicia")] == [game_id]
+        db._fts_enabled = False
+        assert [row["id"] for row in db.search_games("licia")] == [game_id]
+        db._fts_enabled = True
+        db.delete_games([game_id])
+        assert db.search_games("alicia") == []
+    else:
+        # SQLite builds without FTS5 use the parameterized LIKE fallback.
+        assert [row["id"] for row in db.search_games("Alice")] == [game_id]
     db.close()
 
 
@@ -108,6 +167,92 @@ def test_settings_round_trip(tmp_path):
     assert db.get_setting("missing", "fallback") == "fallback"
     with pytest.raises(ValueError, match="credential store"):
         db.set_setting("lichess.api_token", "secret")
+
+
+def test_settings_transaction_commits_or_rolls_back_the_entire_group(tmp_path):
+    db = GameDatabase(tmp_path / "settings-transaction.sqlite3")
+    db.set_setting("engine.depth", "16")
+    db.set_setting("engine.game_depth", "14")
+
+    with pytest.raises(RuntimeError, match="validation failed"):
+        with db.settings_transaction():
+            db.set_setting("engine.depth", "18")
+            db.set_setting("engine.game_depth", "20")
+            raise RuntimeError("validation failed")
+
+    assert db.get_setting("engine.depth") == "16"
+    assert db.get_setting("engine.game_depth") == "14"
+
+    with db.settings_transaction():
+        db.set_setting("engine.depth", "18")
+        with db.settings_transaction():
+            db.set_setting("engine.game_depth", "20")
+
+    assert db.get_setting("engine.depth") == "18"
+    assert db.get_setting("engine.game_depth") == "20"
+    db.close()
+
+
+def test_local_position_tree_aggregates_one_game_per_san_and_uses_side_to_move(tmp_path):
+    db = GameDatabase(tmp_path / "move-tree.sqlite3")
+    games = (
+        '[Event "White win"]\n[White "A"]\n[Black "B"]\n[WhiteElo "2000"]\n[BlackElo "1800"]\n[Result "1-0"]\n\n1. Nf3 Nf6 2. Ng1 Ng8 3. Nf3 1-0',
+        '[Event "Black win"]\n[White "C"]\n[Black "D"]\n[WhiteElo "1700"]\n[BlackElo "2100"]\n[Result "0-1"]\n\n1. e4 c5 0-1',
+        '[Event "Draw"]\n[White "E"]\n[Black "F"]\n[WhiteElo "1900"]\n[BlackElo "1900"]\n[Result "1/2-1/2"]\n\n1. d4 d5 1/2-1/2',
+    )
+    for pgn in games:
+        db.import_game(parse_pgn(pgn))
+
+    root = {row["san"]: row for row in db.position_move_tree(chess.STARTING_FEN)}
+    assert root["Nf3"]["games"] == 1  # The first game transposes back to the root before Nf3 again.
+    assert root["Nf3"]["wins"] == 1
+    assert root["Nf3"]["average_rating"] == 2000
+    assert root["e4"]["losses"] == 1  # White to move: a 0-1 result is a loss.
+    after_e4 = chess.Board()
+    after_e4.push_san("e4")
+    black_to_move = {row["san"]: row for row in db.position_move_tree(after_e4.fen())}
+    assert black_to_move["c5"]["wins"] == 1  # Side to move is Black here.
+    db.close()
+
+
+def test_position_indexes_match_legal_and_raw_en_passant_fen_forms(tmp_path):
+    db = GameDatabase(tmp_path / "en-passant-index.sqlite3")
+    db.import_game(parse_pgn(
+        '[Event "EP index"]\n[White "Alice"]\n[Black "Bob"]\n[Result "1-0"]\n\n1. e4 e5 1-0'
+    ))
+    board = chess.Board()
+    board.push_san("e4")
+    legal_fen = board.fen(en_passant="legal")
+    raw_fen = board.fen(en_passant="fen")
+    assert raw_fen.split()[3] == "e3" and legal_fen.split()[3] == "-"
+    with db.connection:
+        db.connection.execute("UPDATE moves SET fen=? WHERE ply=1", (raw_fen,))
+
+    position_report = db.search_position(legal_fen)
+    assert position_report["stats"]["occurrences"] == 1
+    tree = {row["san"]: row for row in db.position_move_tree(legal_fen)}
+    assert tree["e5"]["games"] == 1
+    assert db.opponent_style_move("Bob", legal_fen, "black") == {
+        "san": "e5", "frequency": 1, "games": 1,
+    }
+    db.close()
+
+
+def test_position_index_does_not_merge_a_legal_en_passant_right(tmp_path):
+    db = GameDatabase(tmp_path / "legal-en-passant-index.sqlite3")
+    db.import_game(parse_pgn(
+        '[Event "EP right"]\n[White "Alice"]\n[Black "Bob"]\n[Result "*"]\n\n'
+        '1. e4 a6 2. e5 d5 3. Nf3 *'
+    ))
+    board = chess.Board()
+    for san in ("e4", "a6", "e5", "d5"):
+        board.push_san(san)
+    assert any(board.is_en_passant(move) for move in board.legal_moves)
+    without_right = board.fen().split()
+    without_right[3] = "-"
+    report = db.search_position(" ".join(without_right))
+    assert report["stats"]["occurrences"] == 0
+    assert db.search_position(board.fen())["stats"]["occurrences"] == 1
     db.close()
 
 
@@ -245,9 +390,12 @@ def test_existing_schema_v1_migrates(tmp_path):
     """)
     connection.close()
     db = GameDatabase(path)
-    assert db.connection.execute("PRAGMA user_version").fetchone()[0] == 12
+    assert db.connection.execute("PRAGMA user_version").fetchone()[0] == 14
     columns = {row["name"] for row in db.connection.execute("PRAGMA table_info(games)")}
     assert "initial_fen" in columns
+    assert db.connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='index' AND name='games_black_players_idx'"
+    ).fetchone()
     assert db.connection.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='coaching_sessions'").fetchone()
     db.close()
 
@@ -263,7 +411,7 @@ def test_schema_v2_migrates_to_coaching_tables(tmp_path):
     """)
     connection.close()
     db = GameDatabase(path)
-    assert db.connection.execute("PRAGMA user_version").fetchone()[0] == 12
+    assert db.connection.execute("PRAGMA user_version").fetchone()[0] == 14
     assert db.connection.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='analysis_candidates'").fetchone()
     assert db.connection.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='move_reviews'").fetchone()
     db.close()
@@ -279,7 +427,7 @@ def test_schema_v3_migrates_to_move_reviews(tmp_path):
     db.connection.execute("PRAGMA user_version=3")
     db.close()
     upgraded = GameDatabase(path)
-    assert upgraded.connection.execute("PRAGMA user_version").fetchone()[0] == 12
+    assert upgraded.connection.execute("PRAGMA user_version").fetchone()[0] == 14
     assert upgraded.connection.execute(
         "SELECT name FROM sqlite_master WHERE type='table' AND name='move_reviews'"
     ).fetchone()
@@ -295,7 +443,7 @@ def test_schema_v4_migrates_to_recording_sessions(tmp_path):
     db.connection.execute("PRAGMA user_version=4")
     db.close()
     upgraded = GameDatabase(path)
-    assert upgraded.connection.execute("PRAGMA user_version").fetchone()[0] == 12
+    assert upgraded.connection.execute("PRAGMA user_version").fetchone()[0] == 14
     assert upgraded.get_open_recordings() == []
     upgraded.close()
 
@@ -307,7 +455,7 @@ def test_schema_v5_migrates_to_repertoire_storage(tmp_path):
     db.connection.execute("PRAGMA user_version=5")
     db.close()
     upgraded = GameDatabase(path)
-    assert upgraded.connection.execute("PRAGMA user_version").fetchone()[0] == 12
+    assert upgraded.connection.execute("PRAGMA user_version").fetchone()[0] == 14
     assert upgraded.connection.execute(
         "SELECT name FROM sqlite_master WHERE type='table' AND name='repertoire_entries'"
     ).fetchone()
@@ -471,4 +619,50 @@ def test_database_maintenance_checks_integrity_and_preserves_games(tmp_path):
     assert result == {"integrity": "ok", "game_count": 1}
     assert db.get_game(game_id)["id"] == game_id
     assert db.connection.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+    db.close()
+
+
+def test_tournament_rounds_match_only_unique_player_opponent_date_color_and_result(tmp_path):
+    db = GameDatabase(tmp_path / "tournament-matching.sqlite3")
+    tournament_id = db.create_tournament(
+        "Spring Open", player="Alice", start_date="2026-05-01", end_date="2026-05-31"
+    )
+    games = [
+        ('[Event "Spring Open"]\n[White "Alice"]\n[Black "Bob"]\n[Date "2026.05.06"]\n[Result "1-0"]\n\n1. e4 1-0'),
+        ('[Event "Spring Open"]\n[White "Alice"]\n[Black "Bob"]\n[Date "2026.05.20"]\n[Result "1-0"]\n\n1. d4 1-0'),
+        ('[Event "Spring Open"]\n[White "Carol"]\n[Black "Alice"]\n[Date "2026.05.12"]\n[Result "1/2-1/2"]\n\n1. d4 1/2-1/2'),
+        ('[Event "Earlier event"]\n[White "Alice"]\n[Black "Dan"]\n[Date "2026.04.12"]\n[Result "0-1"]\n\n1. c4 0-1'),
+    ]
+    for pgn in games:
+        db.import_game(parse_pgn(pgn))
+    db.save_tournament_rounds(tournament_id, [
+        {"round_label": "Round 1", "opponent": "Bob", "color": "white", "result": "1-0", "status": "played"},
+        {"round_label": "Round 2", "opponent": "Carol", "color": "black", "result": "1/2-1/2", "status": "reviewed"},
+        {"round_label": "Round 3", "opponent": "Dan", "color": "black", "result": "0-1", "status": "played"},
+        {"round_label": "Round 4", "opponent": "Eve", "color": "white", "result": "*", "status": "scheduled"},
+    ])
+
+    result = db.match_tournament_round_games(tournament_id)
+
+    assert result == {"matched": 1, "ambiguous": 1, "unmatched": 1, "scheduled": 1}
+    rounds = {item["round_label"]: item for item in db.get_tournament_rounds(tournament_id)}
+    assert rounds["Round 1"]["game_id"] is None
+    assert rounds["Round 2"]["game_id"] is not None
+    assert rounds["Round 3"]["game_id"] is None
+    assert rounds["Round 4"]["game_id"] is None
+    linked = db.connection.execute(
+        "SELECT round_label,opponent FROM tournament_games WHERE tournament_id=?", (tournament_id,)
+    ).fetchall()
+    assert [(row["round_label"], row["opponent"]) for row in linked] == [("Round 2", "Carol")]
+    db.close()
+
+
+def test_tournament_matching_requires_configured_event_player(tmp_path):
+    db = GameDatabase(tmp_path / "tournament-player-required.sqlite3")
+    tournament_id = db.create_tournament("Event without player")
+    db.save_tournament_rounds(tournament_id, [
+        {"round_label": "Round 1", "opponent": "Opponent", "status": "played", "result": "1-0"},
+    ])
+    with pytest.raises(ValueError, match="player name"):
+        db.match_tournament_round_games(tournament_id)
     db.close()

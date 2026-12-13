@@ -23,14 +23,15 @@ The application targets 64-bit Windows 10 and 11. It is not currently packaged f
 
 | Area | Features |
 | --- | --- |
-| **Play and study** | Navigate a real chessboard with arrow keys, hear squares and pieces, make legal moves, explore saved-game variations, and play against bundled Stockfish. |
+| **Play and study** | Navigate a real chessboard with arrow keys, hear squares and pieces, make legal moves, explore saved-game variations, annotate PGN moves with comments/arrows/square marks, and play against bundled Stockfish. |
 | **Analysis and local ML** | Configure review depth and loss thresholds; compare opening, middlegame, and endgame loss-based accuracy; follow estimated win/draw/loss chances and candidate moves live; inspect critical positions, missed chances, bundled CPU Maia-3 predictions, personalized player bots, review-derived study recommendations, opponent preparation, and mistake-pattern reports. |
 | **Lichess** | Import games, studies, and broadcasts; browse authorized game history; and monitor supported live feeds. Online boards are read-only: the app does not submit moves. |
-| **Library** | Store games in indexed SQLite, import large PGNs, search a FEN across saved games with outcome, rating, opening, and time-control statistics, page through results, compare players and selected games, filter by rated status/tags/collections/events, find duplicates, and export PGNs. |
+| **Library** | Store games in indexed SQLite, import large PGNs, use FTS5 prefix search when available, search positions across saved games with outcome/rating/opening/time-control statistics, explore local next-move trees, page through results, compare players and games, filter, deduplicate, and export PGNs. SQLite builds without FTS5 use the built-in text-search fallback. |
 | **Opening preparation** | Maintain White and Black repertoires, add validated lines from a game or SAN, save preparation notes, review imported opponent tendencies, train a local player-style bot from at least 50 imported games, inspect its learned tendencies, and rehearse lines on the accessible board. |
 | **Training** | Save tactics, endgames, strategy, defense, and calculation exercises from game positions. Practice legal moves on the board and track attempts and success over time. |
+| **Study resources** | Fetch and save Lichess puzzles with staged hints, compare a legal position with the Lichess Masters Explorer and your local library, read EPUB/text/HTML/PGN books, parse legal SAN and figurine lines, review PGN branches, practice a line as either color, open validated positions, and bookmark them. |
 | **Learn chess** | Follow 31 detailed lessons covering board coordinates, rules, opening main lines, middlegame plans, tactics, and endgames. Retry accessible board challenges and save lesson progress locally; finishing a lecture unlocks the next in its subject. |
-| **Tournament desk** | Create events, plan rounds and opponents, link imported games, track results/review status, open the linked game review, and prepare from saved opponent games. |
+| **Tournament desk** | Create events, plan rounds and opponents, import CSV/XLSX pairing exports (including Chess-Results Excel exports), safely link unique imported games by player/opponent/date/color/result, track review status, open linked game reviews, and prepare from saved opponent games. |
 | **Personal coaching** | Save position-linked notes and measurable improvement goals, compare reviewed-game progress, choose response style and detail, and set custom instructions. |
 | **Speech** | Use NVDA's voice for chess and interface announcements when available, Piper HFC Female English (US) for AI commentary, and offline speech recognition for local push-to-talk moves. |
 
@@ -38,9 +39,10 @@ The application targets 64-bit Windows 10 and 11. It is not currently packaged f
 
 1. Extract the release ZIP and start `ChessAssistant.exe`.
 2. Press **F5** to configure and start a local Stockfish game, or import a game from the **File** menu.
-3. Use the arrow keys to explore the board. Press **Enter** on a source square, then on a legal destination square to move.
-4. To enable AI features, open **File → Configure AI coach** and enter an OpenAI-compatible Chat Completions base URL (or leave it blank for the SDK default), model name, and API key. The key is kept in Windows Credential Manager.
-5. Review [installation](docs/installation.md), the [user manual](docs/user_manual.md), and [keyboard shortcuts](docs/keyboard_shortcuts.md) for the complete guide.
+3. From the main window, press **Ctrl+K** to search and run a command by name; each result includes its menu location.
+4. Use the arrow keys to explore the board. Press **Enter** on a source square, then on a legal destination square to move.
+5. To enable AI features, open **Settings → Settings center → AI coach tab** and enter an OpenAI-compatible Chat Completions base URL (or leave it blank for the SDK default), model name, and API key. The key is kept in Windows Credential Manager.
+6. Review [installation](docs/installation.md), the [user manual](docs/user_manual.md), and [keyboard shortcuts](docs/keyboard_shortcuts.md) for the complete guide.
 
 ### Common board keys
 
@@ -52,15 +54,18 @@ The application targets 64-bit Windows 10 and 11. It is not currently packaged f
 | **Shift+B** | Play the engine's best move where the board allows it |
 | **P / Q / R** | Announce position / ask the coach / flip the board |
 | **Shift+L / Shift+C** | Speak the last move / toggle commentary during review |
+| **Ctrl+K** | Find and run an app command from the main window or a board |
 | **Escape** | Close the board and return to the previous view |
 
-Use **File → Board keyboard shortcuts** to review or customize board bindings. The [keyboard guide](docs/keyboard_shortcuts.md) covers global shortcuts too.
+Use **Settings → Settings center → General & access tab → Chessboard keyboard shortcuts** to review or customize board bindings. The [keyboard guide](docs/keyboard_shortcuts.md) covers global shortcuts too.
+
+Open **Study and Train → Study tools** (Ctrl+Shift+L) for puzzles, Masters Explorer, chess books, and position bookmarks. A fetched puzzle is saved as a Tactics exercise in **Study and Train → Training workspace**. Book support extracts EPUB text and image alt text, UTF-8 text/HTML, PGN variations/comments, legal move-numbered SAN/figurine lines, and valid FEN positions. Review a parsed line's branches or practice the line directly on the accessible board. It does not OCR scanned page images; diagrams without FEN or accessible image descriptions need a manually checked position.
 
 The main workspace presents library and study counts in an at-a-glance dashboard, including completed chess lessons. Choose **Teach me** to open the guided course. Choose **Chess intelligence** for local move prediction, automatically updated player models, progress trends, player-specific study recommendations, opponent preparation, and reviewed mistake patterns. See the [on-device ML guide](docs/on_device_ml.md) and [Professional workflows guide](docs/professional_workflows.md) for the full workflows.
 
 ## Your games and privacy
 
-The default data directory is `%APPDATA%\ChessAssistant`. On first launch, if the previous `%APPDATA%\NVDAChessAssistant` profile contains a database or configuration file, Chess Assistant continues using that profile so existing games, settings, and saved API/Lichess credentials remain available. Set `CHESS_ASSISTANT_DB_PATH` to override the game-library path; the legacy `NVDA_CHESS_DB_PATH` override is still recognized. You can also choose another library in the **File** menu.
+The default data directory is `%APPDATA%\ChessAssistant`. On first launch, if the previous `%APPDATA%\NVDAChessAssistant` profile contains a database or configuration file, Chess Assistant continues using that profile so existing games, settings, and saved API/Lichess credentials remain available. Set `CHESS_ASSISTANT_DB_PATH` to override the game-library path; the legacy `NVDA_CHESS_DB_PATH` override is still recognized. You can also choose another library in **Library → Change game library location**.
 
 Local chess analysis runs on your computer. Lichess integration uses its API directly and does not send moves. Live AI commentary is off by default; when enabled, the selected position, game history, and available Stockfish analysis are sent to the configured OpenAI-compatible API. Review the provider's privacy terms and usage charges before enabling it. API keys are stored in Windows Credential Manager, not in the game database.
 

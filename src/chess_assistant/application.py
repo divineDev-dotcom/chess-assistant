@@ -20,6 +20,18 @@ def application_data_directory() -> Path:
     return base / APP_DATA_DIRECTORY
 
 
+def configure_model_cache_environment() -> Path:
+    """Keep Hugging Face model downloads with the selected Chess Assistant profile.
+
+    An explicit HF_HOME remains authoritative for users who manage model caches
+    themselves. The cache directory is created lazily by the model downloader.
+    """
+    configured = os.environ.get("HF_HOME", "").strip()
+    target = Path(configured).expanduser() if configured else application_data_directory() / "model-cache"
+    os.environ["HF_HOME"] = str(target)
+    return target
+
+
 def _has_existing_profile_data(directory: Path) -> bool:
     """Recognize known profile files without creating or modifying either location."""
     if not directory.is_dir():
@@ -72,6 +84,7 @@ def main() -> None:
     from .startup_errors import install_global_exception_handlers, report_exception
 
     install_global_exception_handlers()
+    configure_model_cache_environment()
     try:
         import wx
     except ImportError as exc:
@@ -88,8 +101,6 @@ def main() -> None:
                 schedule_startup_view(self.frame)
                 return True
             except Exception as exc:
-                import sys
-
                 report_exception(type(exc), exc, exc.__traceback__, context="Chess Assistant failed to start")
                 return False
 

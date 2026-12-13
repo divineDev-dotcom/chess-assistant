@@ -8,18 +8,18 @@
 
 ## Board keys or speech do not work
 
-- Review assignments in **File → Board keyboard shortcuts**.
+- Review assignments in **Settings → Settings center → General & access tab → Chessboard keyboard shortcuts**.
 - Every chess square exposes its current square, piece, and legal-move information through the Windows accessibility API. The portable app includes the x64 NVDA speech client for direct announcements.
-- If a global shortcut cannot be registered, another application may own it. Change or clear the binding under **File → Windows global shortcuts**.
+- If a global shortcut cannot be registered, another application may own it. Change or clear the binding under **Settings → Settings center → General & access tab → Windows global shortcuts**.
 - The portable app bundles NV Access's x64 NVDA Controller Client and uses it for announcements when NVDA is running. If NVDA is not running, the app uses Piper; inspect the log if Piper reports a model error.
 - On each chessboard, arrow keys announce the square, piece color and type, and legal destinations. Enter selects a source or destination square. If a screen reader does not announce focused square names, update the app to a build with the chessboard accessibility fix.
-- AI commentary requires an API endpoint, model, and key saved in **File → Configure AI coach**. Live/local commentary is toggled with **File → AI commentary for every live move** or Ctrl+Alt+Shift+J. Saved-game review commentary is toggled with Shift+C. Responses are spoken with the bundled Piper voice and shown in the live dashboard or commentary text field. Provider errors are written to the status line and spoken.
+- AI commentary requires an API endpoint, model, and key saved in **Settings → Settings center → AI coach tab**. Live/local commentary is toggled with **Live Games → AI commentary for every live move** or Ctrl+Alt+Shift+J. Saved-game review commentary is toggled with Shift+C. Responses are spoken with the bundled Piper voice and shown in the live dashboard or commentary text field. Provider errors are written to the status line and spoken.
 - Voice input needs a microphone and Windows microphone permission. Hold Ctrl+Alt+Shift+V while speaking a legal move such as “e two to e four”; release to process it.
 
 ## Stockfish is unavailable
 
 - The portable package includes `Stockfish/stockfish.exe` inside `_internal` and launches it as a hidden child process. Do not open it separately.
-- Use **File → Set Stockfish executable** to select another compatible UCI engine. Check whether Windows security software quarantined the bundled file.
+- Use **Settings → Settings center → Engine & analysis tab**, then **Play and Analyze → Test configured UCI engine**. The test checks the UCI handshake and records the engine's advertised options. **Settings → Settings center → Engine & analysis tab** shows supported engine-specific options and accepts a JSON object for custom values; unsupported option names and invalid value types are rejected. Check whether Windows security software quarantined the bundled engine if the bundled path is missing.
 
 ## Lichess import or live feed fails
 
@@ -32,9 +32,9 @@
 - Check that an API key, model ID, and OpenAI-compatible Chat Completions base URL are configured. Leave the URL blank only when your provider uses the SDK default.
 - On Windows the key is stored in Credential Manager; re-enter it if that credential was removed.
 - Model capabilities and request parameters vary by provider. Use the provider's documented model ID and endpoint.
-- Live commentary is disabled by default. Enable **File → AI commentary for every live move**; each local or monitored move request sends its FEN and PGN history to the selected provider.
+- Live commentary is disabled by default. Enable **Live Games → AI commentary for every live move**; each local or monitored move request sends its FEN and PGN history to the selected provider.
 
 ## Library issues
 
-- Use **File → Check and maintain game library** to inspect database health. Back up before restoration or repair.
+- Use **Library → Check and maintain game library** to inspect database health. Back up before restoration or repair.
 - Confirm the selected path is writable and has disk space for large PGN imports.

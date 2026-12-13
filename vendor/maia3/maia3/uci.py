@@ -503,7 +503,10 @@ class Maia3UCIEngine:
             if line == "uci":
                 self.cmd_uci()
             elif line == "isready":
-                self.ensure_model_loaded()
+                # UCI's readiness probe follows the option handshake. Loading a
+                # checkpoint here makes ordinary engine configuration download
+                # hundreds of megabytes before the user asks Maia to predict.
+                # Resolve and load the model lazily when the first `go` arrives.
                 print("readyok", flush=True)
             elif line == "ucinewgame":
                 self.cmd_ucinewgame()

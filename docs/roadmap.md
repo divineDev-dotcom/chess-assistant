@@ -6,6 +6,7 @@
 - Bundled Stockfish subprocess, local play, analysis, candidate lines, and game review.
 - Direct Lichess game, study, broadcast, history, and live feed integration.
 - SQLite game library, large PGN imports, filters, backups, openings, and historical summaries.
+- Lichess study center with puzzle-to-training integration, Masters Explorer versus local position statistics, accessible text/EPUB/PGN book reading, validated board positions, and FEN bookmarks.
 - Tournament event/round tracking, opponent preparation, game tags/collections, and duplicate review/merge.
 - Searchable White/Black repertoire lines with notes, board-based line rehearsal, and recorded practice progress.
 - Themed tactics/endgame training exercises with saved FEN/solution lines and attempt history.
@@ -21,6 +22,8 @@ The standalone application uses standard Windows-accessible controls and native 
 ## Follow-up work
 
 - Validate portable builds and keyboard/screen-reader behavior on supported Windows configurations.
+- Extend book support with image-diagram recognition/manual correction tools, PDF extraction, and chapter/page bookmarks; add richer variation editing and visible/screen-reader-equivalent board arrows and square marks.
+- Pursue a supported Chess-Results data interface before adding direct fetching; current tournament pairings integrate through downloaded CSV/XLSX exports and conservative game matching.
 - Measure launch time, memory, bulk import throughput, and live feed responsiveness in packaged builds.
 - Consider signed installer and update delivery after portable distribution is established.
 - Continue improving database and engine responsiveness without blocking the UI.

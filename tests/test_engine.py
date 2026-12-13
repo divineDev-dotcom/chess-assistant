@@ -4,7 +4,12 @@ import chess
 import chess.engine
 import pytest
 
-from chess_assistant.engine import Maia3Predictor, Stockfish, bundled_stockfish_path
+from chess_assistant.engine import (
+    Maia3Predictor,
+    Stockfish,
+    bundled_stockfish_path,
+    probe_uci_engine,
+)
 
 
 def test_bundled_stockfish_path_is_detected_in_application_layout(tmp_path):
@@ -54,6 +59,75 @@ def test_analysis_formats_legal_candidate_and_orients_score(monkeypatch, tmp_pat
     assert fake.multipv_values == [1]
     assert fake.limits[0].depth == 10
     assert candidate.depth == 8
+
+
+def test_configures_only_supported_custom_uci_options_and_clamps_spin_values(monkeypatch, tmp_path):
+    binary = tmp_path / "custom-engine.exe"
+    binary.write_bytes(b"fake executable")
+
+    class ConfigurableEngine(FakeEngine):
+        def __init__(self):
+            super().__init__()
+            self.configured_options = []
+            self.options = {
+                "Threads": chess.engine.Option("Threads", "spin", 1, 1, 8, None),
+                "Hash": chess.engine.Option("Hash", "spin", 16, 16, 4096, None),
+                "MultiPV": chess.engine.Option("MultiPV", "spin", 1, 1, 5, None),
+                "Skill Level": chess.engine.Option("Skill Level", "spin", 5, 0, 20, None),
+                "UCI_LimitStrength": chess.engine.Option("UCI_LimitStrength", "check", False, None, None, None),
+                "Style": chess.engine.Option("Style", "combo", "Normal", None, None, ["Normal", "Aggressive"]),
+                "Book File": chess.engine.Option("Book File", "string", "<empty>", None, None, None),
+            }
+
+        def configure(self, options):
+            self.configured_options.append(options)
+
+    fake = ConfigurableEngine()
+    monkeypatch.setattr(chess.engine.SimpleEngine, "popen_uci", lambda *_args, **_kwargs: fake)
+    custom = {
+        "Skill Level": 30,
+        "UCI_LimitStrength": True,
+        "Style": "Aggressive",
+        "Book File": "openings.bin",
+        "Not advertised": True,
+    }
+    with Stockfish(binary, threads=4, hash_mb=512, options=custom) as engine:
+        engine.analyse(chess.STARTING_FEN, depth=8, multipv=3)
+    assert fake.configured_options[0] == {
+        "Threads": 4,
+        "Hash": 512,
+        "Skill Level": 20,
+        "UCI_LimitStrength": True,
+        "Style": "Aggressive",
+        "Book File": "openings.bin",
+    }
+    assert fake.multipv_values == [3]
+
+
+def test_uci_probe_reports_combo_values_and_always_quits(monkeypatch, tmp_path):
+    binary = tmp_path / "uci-engine.exe"
+    binary.write_bytes(b"fake executable")
+
+    class ProbeEngine:
+        def __init__(self):
+            self.id = {"name": "Test Engine", "author": "Example"}
+            self.options = {
+                "Style": chess.engine.Option("Style", "combo", "Normal", None, None, ["Normal", "Aggressive"]),
+            }
+            self.closed = False
+
+        def ping(self):
+            return None
+
+        def quit(self):
+            self.closed = True
+
+    fake = ProbeEngine()
+    monkeypatch.setattr(chess.engine.SimpleEngine, "popen_uci", lambda *_args, **_kwargs: fake)
+    result = probe_uci_engine(binary)
+    assert result["identity"]["name"] == "Test Engine"
+    assert result["options"]["Style"]["choices"] == ["Normal", "Aggressive"]
+    assert fake.closed
 
 
 def test_maia_startup_quits_process_when_option_configuration_fails(monkeypatch, tmp_path):

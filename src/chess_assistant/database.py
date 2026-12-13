@@ -8,6 +8,7 @@ import re
 import sqlite3
 import tempfile
 import threading
+from contextlib import contextmanager
 from collections import Counter
 from collections.abc import Callable, Iterator
 from datetime import date
@@ -20,7 +21,7 @@ import chess
 from .chess_data import ParsedGame
 from .player_style import validate_player_style_model
 
-SCHEMA_VERSION = 12
+SCHEMA_VERSION = 14
 STANDARD_FEN = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
 _T = TypeVar("_T")
 
@@ -34,6 +35,36 @@ def _position_key(fen: str) -> str:
     if not board.is_valid():
         raise ValueError("The FEN describes an illegal chess position.")
     return " ".join(board.fen(en_passant="legal").split()[:4])
+
+
+def _position_key_variants(fen: str) -> tuple[str, ...]:
+    """Return equivalent indexed keys across legacy/raw en-passant FEN forms.
+
+    When no legal en-passant capture exists, a FEN's raw target square has no
+    effect on the legal position. Older/newer python-chess versions serialize
+    that target differently, so include valid, uncapturable target aliases.
+    """
+    try:
+        board = chess.Board(fen)
+    except (ValueError, TypeError) as exc:
+        raise ValueError("Enter a valid standard-chess FEN.") from exc
+    if not board.is_valid():
+        raise ValueError("The FEN describes an illegal chess position.")
+    legal_ep = any(board.is_en_passant(move) for move in board.legal_moves)
+    keys = {" ".join(board.fen(en_passant="legal").split()[:4])}
+    if board.ep_square is not None:
+        keys.add(" ".join(board.fen(en_passant="fen").split()[:4]))
+    if not legal_ep:
+        ep_rank = "6" if board.turn == chess.WHITE else "3"
+        for file_name in "abcdefgh":
+            alias = board.copy(stack=False)
+            alias.ep_square = chess.parse_square(file_name + ep_rank)
+            if not alias.is_valid():
+                continue
+            if any(alias.is_en_passant(move) for move in alias.legal_moves):
+                continue
+            keys.add(" ".join(alias.fen(en_passant="fen").split()[:4]))
+    return tuple(sorted(keys))
 
 
 def _normalize_rating_filter(label: str, value: int | None) -> int | None:
@@ -74,6 +105,9 @@ class GameDatabase:
         self.connection.execute("PRAGMA foreign_keys = ON")
         self.connection.execute("PRAGMA journal_mode = WAL")
         self._migrate()
+        self._fts_enabled = bool(self.connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='games_fts'"
+        ).fetchone())
 
     @_database_locked
     def _migrate(self) -> None:
@@ -406,6 +440,77 @@ class GameDatabase:
                 PRAGMA user_version = 12;
                 COMMIT;
             """)
+            version = 12
+        if version == 12:
+            # Cover the library's most common filter/sort paths, including its
+            # normalized PGN date expression. These remain useful without FTS5.
+            game_columns = {row["name"] for row in self.connection.execute("PRAGMA table_info(games)")}
+            with self.connection:
+                if "date" in game_columns:
+                    self.connection.execute(
+                        "CREATE INDEX IF NOT EXISTS games_date_normalized_idx "
+                        "ON games(date(replace(date, '.', '-')))"
+                    )
+                if {"result", "date"} <= game_columns:
+                    self.connection.execute(
+                        "CREATE INDEX IF NOT EXISTS games_result_date_idx ON games(result, date DESC, id DESC)"
+                    )
+                for color in ("white", "black"):
+                    rating_column = f"{color}_elo"
+                    if {rating_column, "date"} <= game_columns:
+                        self.connection.execute(
+                            f"CREATE INDEX IF NOT EXISTS games_{color}_elo_date_idx "
+                            f"ON games({rating_column}, date DESC, id DESC)"
+                        )
+            try:
+                if {"white", "black", "opening", "eco"} <= game_columns:
+                    with self.connection:
+                        existing_fts = self.connection.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='games_fts'"
+                        ).fetchone() is not None
+                        if not existing_fts:
+                            self.connection.execute(
+                            "CREATE VIRTUAL TABLE games_fts USING fts5(white,black,opening,eco, "
+                            "content='games',content_rowid='id',tokenize='unicode61 remove_diacritics 2')"
+                            )
+                        self.connection.execute("""
+                        CREATE TRIGGER IF NOT EXISTS games_fts_insert AFTER INSERT ON games BEGIN
+                            INSERT INTO games_fts(rowid,white,black,opening,eco)
+                            VALUES (new.id,new.white,new.black,new.opening,new.eco);
+                        END
+                    """)
+                        self.connection.execute("""
+                        CREATE TRIGGER IF NOT EXISTS games_fts_delete AFTER DELETE ON games BEGIN
+                            INSERT INTO games_fts(games_fts,rowid,white,black,opening,eco)
+                            VALUES ('delete',old.id,old.white,old.black,old.opening,old.eco);
+                        END
+                    """)
+                        self.connection.execute("""
+                        CREATE TRIGGER IF NOT EXISTS games_fts_update AFTER UPDATE OF white,black,opening,eco ON games BEGIN
+                            INSERT INTO games_fts(games_fts,rowid,white,black,opening,eco)
+                            VALUES ('delete',old.id,old.white,old.black,old.opening,old.eco);
+                            INSERT INTO games_fts(rowid,white,black,opening,eco)
+                            VALUES (new.id,new.white,new.black,new.opening,new.eco);
+                        END
+                    """)
+                        if not existing_fts:
+                            self.connection.execute("INSERT INTO games_fts(games_fts) VALUES ('rebuild')")
+            except sqlite3.OperationalError as exc:
+                # Some embedders compile SQLite without FTS5; regular searches
+                # remain available using the parameterized LIKE fallback.
+                if "no such module: fts5" not in str(exc).casefold():
+                    raise
+            with self.connection:
+                self.connection.execute("PRAGMA user_version = 13")
+            version = 13
+        if version == 13:
+            # Tournament matching starts with the player's Black games too;
+            # keep that lookup indexed for large local libraries.
+            with self.connection:
+                self.connection.execute(
+                    "CREATE INDEX IF NOT EXISTS games_black_players_idx ON games(black,white)"
+                )
+                self.connection.execute("PRAGMA user_version = 14")
 
     @staticmethod
     def _int_or_none(value: str | None) -> int | None:
@@ -479,6 +584,7 @@ class GameDatabase:
         collection_id: int | None = None,
         tournament_id: int | None = None,
         rated: bool | str | None = None,
+        reviewed: bool | None = None,
         sort_by: str = "date_desc",
     ) -> list[dict[str, Any]]:
         if not 1 <= limit <= 2000:
@@ -491,6 +597,8 @@ class GameDatabase:
             raise ValueError("Choose white or black for the player-color filter.")
         if rated not in {None, True, False, "unknown"}:
             raise ValueError("Choose rated, unrated, unknown, or all game statuses.")
+        if reviewed is not None and not isinstance(reviewed, bool):
+            raise ValueError("Choose reviewed, not reviewed, or all games.")
         sort_sql = {
             "date_desc": "date DESC, id DESC",
             "date_asc": "date ASC, id ASC",
@@ -532,8 +640,17 @@ class GameDatabase:
             parameters.append(int(tournament_id))
         term = query.strip()
         if term:
-            clauses.append("(white LIKE ? OR black LIKE ? OR opening LIKE ? OR eco LIKE ?)")
-            parameters.extend([f"%{term}%"] * 4)
+            fts_terms = re.findall(r"[\w]+", term, flags=re.UNICODE)
+            if self._fts_enabled and fts_terms:
+                # Quoting each token prevents FTS operators or punctuation from
+                # being interpreted as user-supplied query syntax. Prefix
+                # matching keeps player/opening lookup quick as the library grows.
+                fts_query = " AND ".join(f'"{token.replace(chr(34), chr(34) * 2)}"*' for token in fts_terms)
+                clauses.append("games.id IN (SELECT rowid FROM games_fts WHERE games_fts MATCH ?)")
+                parameters.append(fts_query)
+            else:
+                clauses.append("(white LIKE ? OR black LIKE ? OR opening LIKE ? OR eco LIKE ?)")
+                parameters.extend([f"%{term}%"] * 4)
         if result is not None:
             clauses.append("result=?")
             parameters.append(result)
@@ -542,6 +659,10 @@ class GameDatabase:
         elif rated is not None:
             clauses.append("rated=?")
             parameters.append(int(rated))
+        if reviewed is True:
+            clauses.append("EXISTS (SELECT 1 FROM move_reviews mr WHERE mr.game_id=games.id)")
+        elif reviewed is False:
+            clauses.append("NOT EXISTS (SELECT 1 FROM move_reviews mr WHERE mr.game_id=games.id)")
         if time_control and time_control.strip():
             clauses.append("time_control LIKE ? ESCAPE '\\'")
             escaped_time_control = time_control.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
@@ -592,6 +713,7 @@ class GameDatabase:
         """
         if not 1 <= limit <= 1000 or not isinstance(offset, int) or offset < 0:
             raise ValueError("Position search page size must be 1–1,000 with a non-negative offset.")
+        keys = _position_key_variants(fen)
         key = _position_key(fen)
         if result not in {None, "1-0", "0-1", "1/2-1/2", "*"}:
             raise ValueError("Choose a valid game result filter.")
@@ -602,7 +724,8 @@ class GameDatabase:
         if min_rating is not None and max_rating is not None and min_rating > max_rating:
             raise ValueError("Minimum rating must not exceed maximum rating.")
         clauses = []
-        params: list[Any] = [f"{key} *", f"{key} *"]
+        patterns = [f"{item} *" for item in keys]
+        params: list[Any] = [*patterns, *patterns]
         if result is not None:
             clauses.append("g.result=?")
             params.append(result)
@@ -628,11 +751,14 @@ class GameDatabase:
             clauses.append("((g.white_elo BETWEEN 0 AND ?) OR (g.black_elo BETWEEN 0 AND ?))")
             params.extend((max_rating, max_rating))
         where = " AND ".join(clauses) or "1=1"
-        cte = """
+        game_position_match = " OR ".join("initial_fen GLOB ?" for _ in patterns)
+        move_position_match = " OR ".join("fen GLOB ?" for _ in patterns)
+        cte = f"""
             WITH positions AS (
-                SELECT id AS game_id, 0 AS ply, initial_fen AS fen FROM games WHERE initial_fen GLOB ?
+                SELECT id AS game_id, 0 AS ply, initial_fen AS fen FROM games
+                WHERE ({game_position_match})
                 UNION ALL
-                SELECT game_id, ply, fen FROM moves WHERE fen GLOB ?
+                SELECT game_id, ply, fen FROM moves WHERE ({move_position_match})
             ), matched AS (
                 SELECT p.game_id,p.ply,p.fen,g.white,g.black,g.white_elo,g.black_elo,g.date,
                        g.result,g.opening,g.eco,g.time_control,g.rated
@@ -680,6 +806,42 @@ class GameDatabase:
         return {"position_key": key, "stats": stats, "occurrences": [dict(row) for row in page],
                 "time_controls": [dict(row) for row in time_controls],
                 "openings": [dict(row) for row in openings], "limit": limit, "offset": offset}
+
+    @_database_locked
+    def position_move_tree(self, fen: str, *, limit: int = 30) -> list[dict[str, Any]]:
+        """Aggregate next moves and side-to-move outcomes across indexed local games."""
+        if not 1 <= limit <= 100:
+            raise ValueError("Choose between 1 and 100 local moves for the position tree.")
+        keys = _position_key_variants(fen)
+        board = chess.Board(fen)
+        white_to_move = board.turn == chess.WHITE
+        patterns = [f"{item} *" for item in keys]
+        position_match = " OR ".join("fen GLOB ?" for _ in patterns)
+        rows = self.connection.execute(f"""
+            WITH positions AS (
+                SELECT id AS game_id,0 AS ply,initial_fen AS fen FROM games
+                UNION ALL SELECT game_id,ply,fen FROM moves
+            ), matches AS (
+                SELECT DISTINCT game_id,ply FROM positions WHERE ({position_match})
+            ), matched_moves AS (
+                SELECT DISTINCT p.game_id,m.san,g.result,
+                       CASE WHEN ?=1 THEN g.white_elo ELSE g.black_elo END AS player_rating
+                FROM matches p JOIN moves m ON m.game_id=p.game_id AND m.ply=p.ply+1
+                JOIN games g ON g.id=p.game_id
+            )
+            SELECT san,COUNT(*) AS games,
+                   SUM(CASE WHEN result='1/2-1/2' THEN 1 ELSE 0 END) AS draws,
+                   SUM(CASE WHEN result IN ('1-0','0-1') AND ((result='1-0')=?) THEN 1 ELSE 0 END) AS wins,
+                   SUM(CASE WHEN result IN ('1-0','0-1') AND ((result='1-0')!=?) THEN 1 ELSE 0 END) AS losses,
+                   SUM(CASE WHEN result='*' THEN 1 ELSE 0 END) AS unknown,
+                   ROUND(AVG(player_rating)) AS average_rating
+            FROM matched_moves GROUP BY san ORDER BY games DESC,san LIMIT ?
+        """, (*patterns, int(white_to_move),
+               int(white_to_move), int(white_to_move), limit)).fetchall()
+        return [{key_name: (int(row[key_name] or 0) if key_name != "san" and key_name != "average_rating"
+                            else row[key_name])
+                 for key_name in ("san", "games", "wins", "draws", "losses", "unknown", "average_rating")}
+                for row in rows]
 
     @_database_locked
     def get_game_pgn(self, game_id: int) -> str:
@@ -1831,6 +1993,148 @@ class GameDatabase:
                 """, (tournament_id,game_id,round_label,opponent,status))
 
     @_database_locked
+    def save_tournament_rounds(self, tournament_id: int, rounds: list[dict[str, Any]]) -> int:
+        """Validate and import a bounded round sheet in one SQLite transaction."""
+        if not 1 <= len(rounds) <= 5000:
+            raise ValueError("Import between 1 and 5,000 tournament round records.")
+        normalized = []
+        seen = set()
+        for item in rounds:
+            label = str(item.get("round_label", "")).strip()
+            opponent = str(item.get("opponent", "")).strip()
+            color = item.get("color")
+            result = item.get("result", "*")
+            status = item.get("status", "scheduled")
+            notes = str(item.get("notes", ""))
+            if not label or len(label) > 40 or not opponent or len(opponent) > 100:
+                raise ValueError("Round labels must be 1–40 characters and opponent names 1–100 characters.")
+            folded = label.casefold()
+            if folded in seen:
+                raise ValueError(f"Round sheet repeats round label {label!r}.")
+            seen.add(folded)
+            if color not in {None, "white", "black"} or result not in {"1-0", "0-1", "1/2-1/2", "*"}:
+                raise ValueError(f"Round {label} has an invalid color or result.")
+            if status not in {"scheduled", "played", "reviewed"} or len(notes) > 12000:
+                raise ValueError(f"Round {label} has invalid status or oversized notes.")
+            normalized.append((int(tournament_id), label, opponent, color, result, status, notes))
+        with self.connection:
+            for tournament_id, label, opponent, color, result, status, notes in normalized:
+                existing = self.connection.execute(
+                    "SELECT round_label FROM tournament_rounds WHERE tournament_id=? AND round_label=? COLLATE NOCASE",
+                    (tournament_id, label),
+                ).fetchone()
+                stored_label = existing["round_label"] if existing else label
+                self.connection.execute("""
+                    INSERT INTO tournament_rounds(tournament_id,round_label,opponent,color,result,status,game_id,notes)
+                    VALUES (?,?,?,?,?,?,NULL,?)
+                    ON CONFLICT(tournament_id,round_label) DO UPDATE SET opponent=excluded.opponent,
+                        color=excluded.color,result=excluded.result,status=excluded.status,notes=excluded.notes
+                """, (tournament_id, stored_label, opponent, color, result, status, notes))
+        return len(normalized)
+
+    @_database_locked
+    def match_tournament_round_games(self, tournament_id: int) -> dict[str, int]:
+        """Link only unambiguous imported games to completed tournament rounds.
+
+        A match requires the event player, exact opponent names, compatible
+        color/result, and a game date within the event's known date bounds.
+        Ambiguous and incomplete records stay unlinked for manual review.
+        """
+        event = self.connection.execute(
+            "SELECT player,start_date,end_date FROM tournaments WHERE id=?", (int(tournament_id),)
+        ).fetchone()
+        if event is None:
+            raise ValueError("Select a saved tournament before matching games.")
+        player = str(event["player"] or "").strip()
+        if not player:
+            raise ValueError("Set the event's player name before matching saved games to rounds.")
+        pending = [dict(row) for row in self.connection.execute("""
+            SELECT id,round_label,opponent,color,result,status FROM tournament_rounds
+            WHERE tournament_id=? AND game_id IS NULL ORDER BY id
+        """, (int(tournament_id),))]
+        completed = [item for item in pending if item["status"] in {"played", "reviewed"}]
+        scheduled = len(pending) - len(completed)
+        if not completed:
+            return {"matched": 0, "ambiguous": 0, "unmatched": 0, "scheduled": scheduled}
+
+        def norm(value):
+            return str(value or "").strip().casefold()
+
+        opponents = {norm(item["opponent"]) for item in completed}
+        if not opponents:
+            return {"matched": 0, "ambiguous": 0, "unmatched": len(completed), "scheduled": scheduled}
+        start = date.fromisoformat(event["start_date"]) if event["start_date"] else None
+        end = date.fromisoformat(event["end_date"]) if event["end_date"] else None
+        linked_game_ids = {int(row[0]) for row in self.connection.execute(
+            "SELECT game_id FROM tournament_games WHERE tournament_id=?", (int(tournament_id),)
+        )}
+        candidates: dict[int, list[int]] = {int(item["id"]): [] for item in completed}
+        round_by_opponent: dict[str, list[dict[str, Any]]] = {}
+        for item in completed:
+            round_by_opponent.setdefault(norm(item["opponent"]), []).append(item)
+        rows = self.connection.execute("""
+            SELECT id,white,black,result,date FROM games
+            WHERE white=? COLLATE NOCASE OR black=? COLLATE NOCASE
+        """, (player, player))
+        for game in rows:
+            game_id = int(game["id"])
+            if game_id in linked_game_ids:
+                continue
+            white = norm(game["white"])
+            black = norm(game["black"])
+            if white == norm(player):
+                game_color, opponent = "white", black
+            elif black == norm(player):
+                game_color, opponent = "black", white
+            else:
+                continue
+            if opponent not in opponents:
+                continue
+            if start or end:
+                raw_date = str(game["date"] or "").replace(".", "-")
+                try:
+                    game_date = date.fromisoformat(raw_date)
+                except ValueError:
+                    continue
+                if start and game_date < start or end and game_date > end:
+                    continue
+            for item in round_by_opponent[opponent]:
+                if item["color"] and item["color"] != game_color:
+                    continue
+                if item["result"] != "*" and item["result"] != game["result"]:
+                    continue
+                matches = candidates[int(item["id"])]
+                if len(matches) < 2:
+                    matches.append(game_id)
+
+        reverse: dict[int, list[int]] = {}
+        for round_id, game_ids in candidates.items():
+            for game_id in game_ids:
+                reverse.setdefault(game_id, []).append(round_id)
+        unique = {round_id: game_ids[0] for round_id, game_ids in candidates.items()
+                  if len(game_ids) == 1 and len(reverse.get(game_ids[0], ())) == 1}
+        with self.connection:
+            for item in completed:
+                round_id = int(item["id"])
+                game_id = unique.get(round_id)
+                if game_id is None:
+                    continue
+                self.connection.execute(
+                    "UPDATE tournament_rounds SET game_id=? WHERE id=? AND game_id IS NULL",
+                    (game_id, round_id),
+                )
+                self.connection.execute("""
+                    INSERT INTO tournament_games(tournament_id,game_id,round_label,opponent,status)
+                    VALUES (?,?,?,?,?)
+                """, (int(tournament_id), game_id, item["round_label"], item["opponent"], item["status"]))
+        ambiguous = sum(
+            1 for round_id, game_ids in candidates.items()
+            if len(game_ids) > 1 or (len(game_ids) == 1 and len(reverse.get(game_ids[0], ())) > 1)
+        )
+        return {"matched": len(unique), "ambiguous": ambiguous,
+                "unmatched": len(completed) - len(unique) - ambiguous, "scheduled": scheduled}
+
+    @_database_locked
     def delete_tournament(self, tournament_id: int) -> None:
         with self.connection:
             self.connection.execute("DELETE FROM tournaments WHERE id=?", (tournament_id,))
@@ -1863,15 +2167,20 @@ class GameDatabase:
             opening=row["opening"] or row["eco"] or "Unknown opening"
             group=openings.setdefault(opening,{"games":0,"wins":0,"draws":0,"losses":0})
             group["games"]+=1
-            if outcome == "win": group["wins"] += 1
-            elif outcome == "draw": group["draws"] += 1
-            elif outcome == "loss": group["losses"] += 1
+            if outcome == "win":
+                group["wins"] += 1
+            elif outcome == "draw":
+                group["draws"] += 1
+            elif outcome == "loss":
+                group["losses"] += 1
             rating=row["white_elo"] if color=="white" else row["black_elo"]
-            if rating: ratings.append(int(rating))
+            if rating:
+                ratings.append(int(rating))
         top=sorted(openings.items(),key=lambda pair:(-pair[1]["games"],pair[0].casefold()))[:10]
         lines=[f"Opponent preparation: {name}.",f"Based on {len(rows)} imported games; {colors['white']} as White and {colors['black']} as Black.",
                f"Recorded outcomes: {outcomes['win']} wins, {outcomes['draw']} draws, {outcomes['loss']} losses, {outcomes['unfinished']} unfinished."]
-        if ratings: lines.append(f"Average recorded rating: {round(sum(ratings)/len(ratings))} across {len(ratings)} games with ratings.")
+        if ratings:
+            lines.append(f"Average recorded rating: {round(sum(ratings)/len(ratings))} across {len(ratings)} games with ratings.")
         lines.append("Most common recorded openings:")
         lines.extend(f"{title}: {stats['games']} games, {stats['wins']} wins, {stats['draws']} draws, {stats['losses']} losses." for title,stats in top)
         ids = [int(row["id"]) for row in rows]
@@ -2160,9 +2469,10 @@ class GameDatabase:
         name = opponent.strip()
         if not name or mover_color not in {"white", "black"}:
             raise ValueError("Choose a player and a valid bot color for style preparation.")
-        key = _position_key(fen)
-        pattern = f"{key} *"
-        rows = self.connection.execute("""
+        patterns = [f"{item} *" for item in _position_key_variants(fen)]
+        initial_match = " OR ".join("g.initial_fen GLOB ?" for _ in patterns)
+        prior_match = " OR ".join("prior.fen GLOB ?" for _ in patterns)
+        rows = self.connection.execute(f"""
             SELECT m.san,COUNT(*) AS frequency,COUNT(DISTINCT m.game_id) AS games
             FROM games g JOIN moves m ON m.game_id=g.id
             WHERE ((?='white' AND g.white=? COLLATE NOCASE AND (
@@ -2171,12 +2481,12 @@ class GameDatabase:
                    (?='black' AND g.black=? COLLATE NOCASE AND (
                        (g.initial_fen LIKE '% w %' AND m.ply%2=0) OR
                        (g.initial_fen LIKE '% b %' AND m.ply%2=1)))) AND (
-                (m.ply=1 AND g.initial_fen GLOB ?) OR
+                (m.ply=1 AND ({initial_match})) OR
                 EXISTS (SELECT 1 FROM moves prior WHERE prior.game_id=m.game_id
-                        AND prior.ply=m.ply-1 AND prior.fen GLOB ?)
+                        AND prior.ply=m.ply-1 AND ({prior_match}))
             )
             GROUP BY m.san ORDER BY frequency DESC,m.san LIMIT 1
-        """, (mover_color, name, mover_color, name, pattern, pattern)).fetchone()
+        """, (mover_color, name, mover_color, name, *patterns, *patterns)).fetchone()
         if not rows:
             return None
         return {"san": rows["san"], "frequency": int(rows["frequency"]),
@@ -2186,7 +2496,8 @@ class GameDatabase:
     def delete_duplicate_games(self, groups: list[list[int]]) -> int:
         deleted=0
         for group in groups:
-            if len(group)<2: continue
+            if len(group) < 2:
+                continue
             deleted += self.merge_duplicate_games(group[0],group[1:])
         return deleted
 
@@ -2334,6 +2645,8 @@ class GameDatabase:
             raise sqlite3.DatabaseError(f"Game library integrity check failed: {integrity}")
         with self.connection:
             self.connection.execute("REINDEX")
+            if self._fts_enabled:
+                self.connection.execute("INSERT INTO games_fts(games_fts) VALUES ('optimize')")
         self.connection.execute("PRAGMA optimize")
         game_count = int(self.connection.execute("SELECT COUNT(*) FROM games").fetchone()[0])
         return {"integrity": integrity, "game_count": game_count}
@@ -2345,8 +2658,32 @@ class GameDatabase:
         names = set(normalized.replace("_", ".").split("."))
         if set(normalized.split(".")) & sensitive_names or names & {"secret", "password", "token"} or ("api" in names and "key" in names):
             raise ValueError("Credentials must be stored in the Windows credential store, not SQLite.")
-        with self.connection:
-            self.connection.execute("INSERT INTO settings(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, value))
+        statement = (
+            "INSERT INTO settings(key,value) VALUES (?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value"
+        )
+        if self.connection.in_transaction:
+            self.connection.execute(statement, (key, value))
+        else:
+            with self.connection:
+                self.connection.execute(statement, (key, value))
+
+    @contextmanager
+    def settings_transaction(self) -> Iterator[None]:
+        """Atomically apply a group of setting writes, including nested callers."""
+        with self._lock:
+            counter = getattr(self, "_settings_transaction_counter", 0) + 1
+            self._settings_transaction_counter = counter
+            savepoint = f"chess_settings_{threading.get_ident()}_{counter}"
+            self.connection.execute(f"SAVEPOINT {savepoint}")
+            try:
+                yield
+            except BaseException:
+                self.connection.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
+                self.connection.execute(f"RELEASE SAVEPOINT {savepoint}")
+                raise
+            else:
+                self.connection.execute(f"RELEASE SAVEPOINT {savepoint}")
 
     @_database_locked
     def close(self) -> None:

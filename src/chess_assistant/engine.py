@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import subprocess
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -59,12 +59,101 @@ def bundled_maia3_path(app_root: str | Path | None = None) -> Path | None:
     return None
 
 
+def probe_uci_engine(executable: str | Path, *, timeout: float = 10.0) -> dict:
+    """Start a UCI executable, complete the handshake, and return its advertised options."""
+    path = Path(executable).expanduser()
+    if not path.is_file():
+        raise FileNotFoundError(f"UCI engine executable not found: {path}")
+    popen_args = {}
+    if hasattr(subprocess, "CREATE_NO_WINDOW"):
+        popen_args["creationflags"] = subprocess.CREATE_NO_WINDOW
+    engine = None
+    try:
+        engine = chess.engine.SimpleEngine.popen_uci(str(path.resolve()), timeout=timeout, **popen_args)
+        engine.ping()
+        descriptions = {}
+        for name, option in engine.options.items():
+            descriptions[name] = {
+                "type": str(option.type),
+                "default": option.default,
+                "min": option.min,
+                "max": option.max,
+                "choices": list(getattr(option, "var", None) or ()),
+            }
+        return {"path": str(path.resolve()), "identity": dict(engine.id or {}), "options": descriptions}
+    except (chess.engine.EngineError, OSError, TimeoutError) as exc:
+        raise RuntimeError(f"The selected file did not complete a UCI handshake: {exc}") from exc
+    finally:
+        if engine is not None:
+            with suppress(chess.engine.EngineError, OSError):
+                engine.quit()
+
+
 class Stockfish:
-    def __init__(self, executable: str | Path, threads: int = 1, hash_mb: int = 128):
+    def __init__(self, executable: str | Path, threads: int = 1, hash_mb: int = 128,
+                 options: Mapping[str, object] | None = None):
         self.executable = Path(executable)
         self.threads = max(1, threads)
         self.hash_mb = max(16, hash_mb)
         self._engine: chess.engine.SimpleEngine | None = None
+        self.custom_options = dict(options or {})
+        self.identity: dict[str, str] = {}
+        self.supported_options: frozenset[str] = frozenset()
+
+    @staticmethod
+    def _bounded_spin(option, value):
+        minimum = getattr(option, "min", None)
+        maximum = getattr(option, "max", None)
+        if isinstance(minimum, int):
+            value = max(minimum, value)
+        if isinstance(maximum, int):
+            value = min(maximum, value)
+        return value
+
+    def _startup_options(self) -> dict[str, object]:
+        """Apply compatible saved options and common resource limits only when supported."""
+        options = self._engine.options if self._engine is not None else {}
+        if not isinstance(options, Mapping):
+            # A small compatibility path for older test doubles and wrappers
+            # which don't expose UCI option metadata.
+            return {"Threads": self.threads, "Hash": self.hash_mb}
+        configured: dict[str, object] = {}
+        for name, requested in (("Threads", self.threads), ("Hash", self.hash_mb)):
+            option = options.get(name)
+            if option is None or getattr(option, "type", None) != "spin":
+                continue
+            configured[name] = self._bounded_spin(option, requested)
+        for name, requested in self.custom_options.items():
+            option = options.get(name)
+            if option is None:
+                continue
+            kind = getattr(option, "type", None)
+            if kind == "spin":
+                try:
+                    configured[name] = self._bounded_spin(option, int(requested))
+                except (TypeError, ValueError, OverflowError):
+                    continue
+            elif kind == "check":
+                if isinstance(requested, bool):
+                    configured[name] = requested
+                elif str(requested).casefold() in {"true", "false"}:
+                    configured[name] = str(requested).casefold() == "true"
+            elif kind == "combo":
+                choices = getattr(option, "var", ()) or ()
+                if requested in choices:
+                    configured[name] = requested
+            elif kind == "string" and isinstance(requested, str) and len(requested) <= 2048:
+                configured[name] = requested
+        return configured
+
+    def _multipv(self, requested: int) -> int:
+        options = self._engine.options if self._engine is not None else {}
+        if not isinstance(options, Mapping):
+            return requested
+        option = options.get("MultiPV")
+        if option is None or getattr(option, "type", None) != "spin":
+            return 1
+        return self._bounded_spin(option, requested)
 
     def start(self) -> None:
         if not self.executable.is_file():
@@ -78,7 +167,13 @@ class Stockfish:
             str(self.executable), timeout=10, **popen_args
         )
         try:
-            self._engine.configure({"Threads": self.threads, "Hash": self.hash_mb})
+            identity = getattr(self._engine, "id", None) or {}
+            self.identity = {str(key): str(value) for key, value in identity.items()} if isinstance(identity, Mapping) else {}
+            advertised = getattr(self._engine, "options", {})
+            self.supported_options = frozenset(advertised) if isinstance(advertised, Mapping) else frozenset()
+            options = self._startup_options()
+            if options:
+                self._engine.configure(options)
         except Exception:
             engine, self._engine = self._engine, None
             with suppress(chess.engine.EngineError, OSError):
@@ -115,7 +210,7 @@ class Stockfish:
         if root_moves is not None and any(move not in board.legal_moves for move in root_moves):
             raise ValueError("Root move filter contains an illegal move.")
         limit = chess.engine.Limit(depth=depth) if depth is not None else chess.engine.Limit(time=time_limit)
-        engine_options = {"multipv": multipv}
+        engine_options = {"multipv": self._multipv(multipv)}
         if root_moves is not None:
             engine_options["root_moves"] = root_moves
         try:
@@ -176,7 +271,7 @@ class Stockfish:
         board = chess.Board(fen)
         if not board.is_valid():
             raise ValueError("Cannot analyze an invalid chess position.")
-        analysis = self._engine.analysis(board, chess.engine.Limit(), multipv=multipv)
+        analysis = self._engine.analysis(board, chess.engine.Limit(), multipv=self._multipv(multipv))
         if on_started:
             on_started(analysis)
         latest: list[Candidate] = []

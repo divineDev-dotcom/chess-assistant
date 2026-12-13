@@ -52,4 +52,11 @@ if (-not (Test-Path (Join-Path $dist "maia3-uci\maia3-uci.exe"))) {
     throw "PyInstaller did not create the Maia-3 UCI executable."
 }
 
-Write-Output (Join-Path $dist "maia3-uci\maia3-uci.exe")
+$executable = Join-Path $dist "maia3-uci\maia3-uci.exe"
+$handshakeOutput = "uci`nisready`nquit`n" | & $executable --model maia3-5m --local-files-only 2>&1
+$handshakeText = $handshakeOutput -join "`n"
+if ($LASTEXITCODE -ne 0 -or $handshakeText -notmatch "(?m)^uciok$" -or $handshakeText -notmatch "(?m)^readyok$") {
+    throw "The bundled Maia-3 executable failed its offline UCI handshake: $($handshakeOutput -join ' | ')"
+}
+
+Write-Output $executable
