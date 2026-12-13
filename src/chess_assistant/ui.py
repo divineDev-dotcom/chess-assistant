@@ -546,7 +546,13 @@ def _board_ml_context(owner):
 
 def _board_ml_report(owner, text, *, fen=None):
     """Put board intelligence results beside the board and announce them without stealing focus."""
-    if owner is None or (hasattr(owner, "IsBeingDeleted") and owner.IsBeingDeleted()):
+    if owner is None:
+        return
+    try:
+        if hasattr(owner, "IsBeingDeleted") and owner.IsBeingDeleted():
+            return
+    except RuntimeError:
+        # wx.CallAfter may run after a game window's native wrapper was destroyed.
         return
     context = _board_ml_context(owner)
     if fen is not None and context is not None and context[1].fen() != fen:
@@ -561,7 +567,10 @@ def _board_ml_report(owner, text, *, fen=None):
     else:
         live_status = getattr(owner, "_live_status", None)
         if live_status is not None:
-            live_status.SetLabel(str(text))
+            if hasattr(live_status, "ChangeValue"):
+                live_status.ChangeValue(str(text))
+            else:
+                live_status.SetLabel(str(text))
     reporter = context[4] if context else None
     if reporter:
         reporter(str(text))
@@ -13859,6 +13868,18 @@ class DashboardDialog(AccessibleDialog):
         unit = max(1, int(pixels_per_unit))
         return max(1, int(client_height) // unit - 1)
 
+    def _viewport_width(self):
+        panel_width = self.content_panel.GetClientSize().width
+        if panel_width <= 1:
+            return max(1, self.GetClientSize().width)
+        try:
+            if not self.IsShownOnScreen():
+                return max(panel_width, self.GetClientSize().width)
+        except RuntimeError:
+            return max(panel_width, self.GetClientSize().width)
+        width = panel_width
+        return max(1, width)
+
     def __init__(self, parent, title, report, *, fen=None, live_frame=None, metrics=None,
                  recent_game=None, has_open_recordings=False):
         self._watch_live = bool(fen or (live_frame and live_frame._lichess_monitor_stop is not None))
@@ -14107,8 +14128,13 @@ class DashboardDialog(AccessibleDialog):
                 self.live_command_finder_button = _add_board_command_finder(
                     panel, self, root, border=3
                 )
-            self._live_status = wx.StaticText(panel, label="Live position is updating…")
+            self._live_status = wx.TextCtrl(
+                panel,
+                value="Live position is updating…",
+                style=wx.TE_MULTILINE | wx.TE_READONLY | wx.TE_WORDWRAP | wx.BORDER_NONE,
+            )
             self._live_status.SetName("Live game dashboard status, clocks, and engine analysis")
+            self._live_status.SetMinSize((260, 96))
             root.Add(self._live_status, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
             self._last_live_fen = fen
         else:
@@ -14149,7 +14175,7 @@ class DashboardDialog(AccessibleDialog):
             return
         # The scrolled panel can still report zero width until the dialog is
         # shown. Use the native dialog client size as an initialization fallback.
-        width = max(1, self.content_panel.GetClientSize().width, self.GetClientSize().width)
+        width = self._viewport_width()
         self.workflow_guide.Wrap(max(260, width - 40))
         cell_width = max(1, self._metric_card_min_width)
         columns = max(1, min(4, (width + 8) // (cell_width + 8)))
@@ -14206,7 +14232,7 @@ class DashboardDialog(AccessibleDialog):
             return
         snapshot = frame._live_game_snapshot if frame._lichess_monitor_stop is not None else None
         if not snapshot or not snapshot.get("fen"):
-            self._live_status.SetLabel("Waiting for a verified live chess position.")
+            self._live_status.ChangeValue("Waiting for a verified live chess position.")
             return
         if snapshot.get("is_account_player") is True:
             player_color = snapshot.get("player_color")
@@ -14249,7 +14275,7 @@ class DashboardDialog(AccessibleDialog):
             ))
         else:
             pieces.append("Stockfish evaluation pending or disabled")
-        self._live_status.SetLabel(". ".join(pieces) + ".")
+        self._live_status.ChangeValue(". ".join(pieces) + ".")
 
     def _on_live_shortcut(self, event):
         if self._dispatch_live_shortcut(event):

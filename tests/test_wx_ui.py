@@ -1398,6 +1398,69 @@ def test_dashboard_shows_only_current_spectator_analysis():
     ]
 
 
+def test_live_dashboard_long_analysis_wraps_to_available_width(tmp_path):
+    app = wx.App.GetInstance() or wx.App(False)
+    database = GameDatabase(tmp_path / "live-dashboard-wrap.sqlite3")
+    frame = ChessFrame(database)
+    frame._lichess_monitor_stop = threading.Event()
+    fen = chess.STARTING_FEN
+    frame._live_game_snapshot = {
+        "fen": fen,
+        "white": "White player",
+        "black": "Black player",
+        "status": "In progress",
+        "move_count": 24,
+        "spectator_analysis": {
+            "fen": fen,
+            "white_eval": "+0.25",
+            "black_eval": "-0.25",
+            "best_move": "Nf3",
+            "candidate_lines": "; ".join(
+                f"line {index}: Nf3 d5 g3 Nf6 Bg2 e6 O-O Be7 c4 O-O"
+                for index in range(24)
+            ),
+        },
+    }
+    dashboard = DashboardDialog(
+        frame, "Live dashboard", "Ready", fen=fen, live_frame=frame,
+    )
+    dashboard.Show()
+    dashboard.SetSize((920, 650))
+    app.Yield()
+    dashboard._refresh_live_position(None)
+    dashboard.content_panel.Layout()
+    dashboard.content_panel.FitInside()
+    assert dashboard._live_status.GetBestSize().width <= dashboard.content_panel.GetClientSize().width
+    assert dashboard.content_panel.GetVirtualSize().width <= dashboard.content_panel.GetClientSize().width
+
+    dashboard.Destroy()
+    frame._lichess_monitor_stop = None
+    frame.Destroy()
+    database.close()
+    app.ProcessPendingEvents()
+
+
+def test_late_board_intelligence_result_ignores_destroyed_game_window(tmp_path):
+    app = wx.App.GetInstance() or wx.App(False)
+    database = GameDatabase(tmp_path / "late-board-result.sqlite3")
+    frame = ChessFrame(database)
+    game = {
+        "id": 1,
+        "white": "Alice",
+        "black": "Bob",
+        "pgn": '[Event "Late callback"]\n[White "Alice"]\n[Black "Bob"]\n[Result "*"]\n\n*',
+    }
+    dialog = GameViewerDialog(frame, game, [], database)
+    dialog.Destroy()
+    app.ProcessPendingEvents()
+
+    ui_module._board_ml_report(dialog, "Late player report")
+
+    frame.Destroy()
+    database.close()
+    app.ProcessPendingEvents()
+
+
 def test_board_shortcuts_are_persisted_and_must_be_unique(tmp_path):
     app = wx.App.GetInstance() or wx.App(False)
     database = GameDatabase(tmp_path / "board-shortcuts.sqlite3")

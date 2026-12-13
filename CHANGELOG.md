@@ -4,6 +4,7 @@ Notable changes to Chess Assistant are recorded here.
 
 ## Unreleased
 
+- Prevent delayed Chess intelligence reports from touching a destroyed game window, and wrap live engine status inside the dashboard viewport.
 - Add a CI check for unused and undefined Python names, clean its existing findings, and fix the nested My study lines analysis route.
 - Make the main library and dashboard reflow their metric cards and workspace actions for compact displays; keep long status/errors readable in a wrapping output and Ctrl+K, and audit main-window control labels and command coverage.
 - Synchronize Chess intelligence's player-specific buttons with the profile/model readiness shown in Ctrl+K, and run targeted exercise generation asynchronously with matching busy state.
