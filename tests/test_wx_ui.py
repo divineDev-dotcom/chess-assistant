@@ -1448,6 +1448,30 @@ def test_dashboard_command_center_includes_all_workspace_quick_actions(tmp_path)
     wx.App.GetInstance().ProcessPendingEvents()
 
 
+def test_main_library_workspaces_are_grouped_and_all_stay_discoverable(tmp_path):
+    _app = wx.App.GetInstance() or wx.App(False)
+    database = GameDatabase(tmp_path / "grouped-workspaces.sqlite3")
+    frame = ChessFrame(database)
+    assert set(frame.workspace_action_groups) == {"Learn and study", "Play and preparation"}
+    assert {button.GetLabel() for button in frame.workspace_action_groups["Learn and study"]} == {
+        "Teach me", "Study tools", "My saved repertoire", "Opening performance", "Training workspace",
+    }
+    assert {button.GetLabel() for button in frame.workspace_action_groups["Play and preparation"]} == {
+        "Play vs engine", "Monitor Lichess", "Chess intelligence", "Tournament desk",
+    }
+    all_buttons = [button for group in frame.workspace_action_groups.values() for button in group]
+    assert len(all_buttons) == len(frame.main_workspace_action_buttons) == 9
+    assert all(button.GetName().strip() for button in all_buttons)
+    commands = ui_module._collect_command_palette_entries(frame, frame)
+    monitor_command = next(item for item in commands if item.label == "Monitor Lichess — Main window")
+    assert monitor_command.path == "Main window / Buttons"
+    assert monitor_command.identifier.startswith("button:ChessFrame:")
+    assert any(item.label == "Training workspace — Main window" for item in commands)
+    frame.Destroy()
+    database.close()
+    wx.App.GetInstance().ProcessPendingEvents()
+
+
 def test_dashboard_recommendations_connect_import_review_training_and_repertoire():
     empty = ui_module._dashboard_recommendations(
         {"games": 0, "reviewed_games": 0, "training_positions": 0,

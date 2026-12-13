@@ -1955,7 +1955,8 @@ def _unlisted_button_palette_commands(owner, existing_commands):
         if isinstance(item, CommandPaletteEntry)
     }
     standard_ids = {wx.ID_OK, wx.ID_CANCEL, wx.ID_CLOSE, wx.ID_HELP}
-    workspace = type(owner).__name__.removesuffix("Dialog").removesuffix("Frame") or "Workspace"
+    workspace = ("Main window" if type(owner).__name__ == "ChessFrame" else
+                 type(owner).__name__.removesuffix("Dialog").removesuffix("Frame") or "Workspace")
     entries = []
     used_labels = set(existing_labels)
     stack = [owner]
@@ -2917,25 +2918,44 @@ class ChessFrame(AccessibleFrame):
         self.filter_summary = wx.StaticText(panel, label="Active filters: none.")
         self.filter_summary.SetName("Current saved-game filters and search summary")
         root.Add(self.filter_summary, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 10)
-        workspace_heading = wx.StaticText(panel, label="CHOOSE A WORKSPACE")
-        workspace_heading.SetName("Chess workspace quick access section heading")
+        workspace_heading = wx.StaticText(panel, label="WORKSPACES")
+        workspace_heading.SetName("Chess workspaces grouped by learning, play, and preparation")
         root.Add(workspace_heading, 0, wx.LEFT | wx.RIGHT | wx.TOP, 8)
-        quick_actions = wx.WrapSizer(wx.HORIZONTAL)
-        for label, accessible_name, handler in (
-            ("Teach me", "Learn chess through guided lessons and accessible practice", self._show_teach_me),
-            ("Study tools", "Open Lichess puzzles, the Masters database, and chess books", self._show_study_resources),
-            ("My saved repertoire", "Open saved opening lines and practice them", self._show_saved_repertoire),
-            ("Opening performance", "Explore opening performance in imported games", self._show_opening_explorer),
-            ("Training workspace", "Practice saved chess exercises", self._show_training_workspace),
-            ("Play vs engine", "Start a chess game against the configured UCI engine", self._play_stockfish_game),
-            ("Chess intelligence", "Open on-device move prediction, player models, training insights, and opponent preparation", self._show_local_chess_intelligence),
-            ("Tournament desk", "Prepare for opponents and track tournament rounds", self._show_tournament_workspace),
+        workspace_grid = wx.FlexGridSizer(rows=1, cols=2, vgap=8, hgap=8)
+        workspace_grid.AddGrowableCol(0, 1)
+        workspace_grid.AddGrowableCol(1, 1)
+        self.main_workspace_action_buttons = {}
+        self.workspace_action_groups = {}
+        for group_name, items in (
+            ("Learn and study", (
+                ("Teach me", "Learn chess through guided lessons and accessible practice", self._show_teach_me),
+                ("Study tools", "Open Lichess puzzles, the Masters database, and chess books", self._show_study_resources),
+                ("My saved repertoire", "Open saved opening lines and practice them", self._show_saved_repertoire),
+                ("Opening performance", "Explore opening performance in imported games", self._show_opening_explorer),
+                ("Training workspace", "Practice saved chess exercises", self._show_training_workspace),
+            )),
+            ("Play and preparation", (
+                ("Play vs engine", "Start a chess game against the configured UCI engine", self._play_stockfish_game),
+                ("Monitor Lichess", "Monitor a Lichess game or broadcast and review its verified live position", self._start_lichess_monitor),
+                ("Chess intelligence", "Open on-device move prediction, player models, training insights, and opponent preparation", self._show_local_chess_intelligence),
+                ("Tournament desk", "Prepare for opponents and track tournament rounds", self._show_tournament_workspace),
+            )),
         ):
-            button = wx.Button(panel, label=label)
-            button.SetName(accessible_name)
-            button.Bind(wx.EVT_BUTTON, handler)
-            quick_actions.Add(button, 0, wx.RIGHT, 8)
-        root.Add(quick_actions, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
+            group = wx.StaticBoxSizer(wx.VERTICAL, panel, group_name)
+            group.GetStaticBox().SetName(f"Main-window workspace group: {group_name}")
+            actions = wx.WrapSizer(wx.HORIZONTAL)
+            group_buttons = []
+            for label, accessible_name, handler in items:
+                button = wx.Button(group.GetStaticBox(), label=label)
+                button.SetName(accessible_name)
+                button.Bind(wx.EVT_BUTTON, handler)
+                actions.Add(button, 0, wx.RIGHT | wx.BOTTOM, 6)
+                self.main_workspace_action_buttons[label] = button
+                group_buttons.append(button)
+            group.Add(actions, 0, wx.ALL | wx.EXPAND, 5)
+            workspace_grid.Add(group, 1, wx.EXPAND)
+            self.workspace_action_groups[group_name] = tuple(group_buttons)
+        root.Add(workspace_grid, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
         games_heading = wx.StaticText(panel, label="YOUR GAMES")
         games_heading.SetName("Your saved games section heading")
         root.Add(games_heading, 0, wx.LEFT | wx.RIGHT | wx.TOP, 8)
