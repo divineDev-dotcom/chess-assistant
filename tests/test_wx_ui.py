@@ -3301,6 +3301,87 @@ def test_chess_intelligence_actions_are_grouped_by_workflow(tmp_path):
     assert commands["Configure Maia-3 and automatic learning"].enabled
     assert not commands["Predict with Maia-3"].enabled
     assert not commands["Create or update player model"].enabled
+    for method_name, (button, _accessible) in dialog._profile_action_buttons.items():
+        assert not button.IsEnabled(), method_name
+        assert "unavailable until a player" in button.GetName()
+    for label in ("Predict from player model", "Create or update player model",
+                  "Show personal training plan", "Create targeted exercises",
+                  "Practice player's exercises", "Prepare against selected player",
+                  "Show mistake pattern profile", "Show player progress trend"):
+        assert not commands[label].enabled
+    dialog.Destroy()
+    database.close()
+
+
+def test_chess_intelligence_buttons_and_command_center_share_profile_readiness(tmp_path):
+    _app = wx.App.GetInstance() or wx.App(False)
+    database = GameDatabase(tmp_path / "intelligence-profile-readiness.sqlite3")
+    database.import_game(parse_pgn(
+        '[Event "Readiness sample"]\n[White "Alice"]\n[Black "Bob"]\n'
+        '[Date "2026.12.10"]\n[Result "*"]\n\n1. e4 e5 *'
+    ))
+    dialog = ChessIntelligenceDialog(None, database)
+    assert dialog._selected_profile() is not None
+    commands = {command.label: command
+                for command in ui_module._workflow_palette_commands(dialog)}
+    for method_name, (button, _accessible) in dialog._profile_action_buttons.items():
+        command_label = {
+            "_predict_player": "Predict from player model",
+            "_train_player": "Create or update player model",
+            "_show_training_plan": "Show personal training plan",
+            "_create_targeted_exercises": "Create targeted exercises",
+            "_practice_player_exercises": "Practice player's exercises",
+            "_prepare_opponent": "Prepare against selected player",
+            "_show_mistake_profile": "Show mistake pattern profile",
+            "_show_player_progress": "Show player progress trend",
+        }[method_name]
+        assert button.IsEnabled() == commands[command_label].enabled, method_name
+    assert not dialog._profile_action_buttons["_train_player"][0].IsEnabled()
+    assert "49 more games" in dialog._profile_action_buttons["_train_player"][0].GetName()
+    assert not dialog._profile_action_buttons["_predict_player"][0].IsEnabled()
+    assert "current player-style model" in dialog._profile_action_buttons["_predict_player"][0].GetName()
+    dialog.Destroy()
+    database.close()
+
+
+def test_targeted_exercise_generation_runs_in_background_and_syncs_controls(tmp_path, monkeypatch):
+    app = wx.App.GetInstance() or wx.App(False)
+    database = GameDatabase(tmp_path / "targeted-exercise-background.sqlite3")
+    database.import_game(parse_pgn(
+        '[Event "Exercise generation"]\n[White "Alice"]\n[Black "Bob"]\n'
+        '[Date "2026.12.11"]\n[Result "*"]\n\n1. d4 d5 *'
+    ))
+    dialog = ChessIntelligenceDialog(None, database)
+    captured = {}
+
+    class DeferredThread:
+        def __init__(self, *, target, **kwargs):
+            captured["target"] = target
+            captured["name"] = kwargs.get("name")
+
+        def start(self):
+            captured["started"] = True
+
+    monkeypatch.setattr(ui_module.threading, "Thread", DeferredThread)
+    generated = []
+    monkeypatch.setattr(database, "generate_training_exercises_from_reviews",
+                        lambda **kwargs: generated.append(kwargs) or 2)
+    button = dialog._profile_action_buttons["_create_targeted_exercises"][0]
+    assert button.IsEnabled()
+    dialog._create_targeted_exercises(None)
+    assert captured["started"]
+    assert captured["name"] == "targeted-exercise-generation"
+    assert dialog._targeted_exercise_generation_active
+    assert not button.IsEnabled()
+    command = next(item for item in ui_module._workflow_palette_commands(dialog)
+                   if item.label == "Create targeted exercises")
+    assert not command.enabled
+    captured["target"]()
+    app.Yield()
+    assert generated == [{"player": "Alice", "limit": 100}]
+    assert not dialog._targeted_exercise_generation_active
+    assert button.IsEnabled()
+    assert "Created 2 new exercises" in dialog.report.GetValue()
     dialog.Destroy()
     database.close()
 

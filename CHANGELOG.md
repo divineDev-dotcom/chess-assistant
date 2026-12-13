@@ -4,6 +4,7 @@ Notable changes to Chess Assistant are recorded here.
 
 ## Unreleased
 
+- Synchronize Chess intelligence's player-specific buttons with the profile/model readiness shown in Ctrl+K, and run targeted exercise generation asynchronously with matching busy state.
 - Make dashboard library metrics actionable: browse games, compare players, inspect engine-reviewed games, open repertoire and training, and reach events or lessons directly from their cards.
 - Add a non-blocking, library-aware next-step action to the main window and reuse the cached recent-game/recording summary in the dashboard.
 - Group the main library's launch buttons under **Learn and study** and **Play and preparation**, add direct Lichess monitoring access, and keep every button reachable through Ctrl+K's main-window route.

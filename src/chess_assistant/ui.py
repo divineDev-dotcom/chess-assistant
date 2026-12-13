@@ -1895,6 +1895,10 @@ def _workflow_palette_commands(owner):
                         f"import {MIN_GAMES_FOR_STYLE_MODEL - games_with_moves} more. The learner requires "
                         f"at least {MIN_GAMES_FOR_STYLE_MODEL} usable games."
                     )
+            elif method_name == "_create_targeted_exercises":
+                enabled = bool(profile and not owner._targeted_exercise_generation_active)
+                if owner._targeted_exercise_generation_active:
+                    description += " Targeted exercise generation is already running."
             else:
                 enabled = (method_name == "_open_model_settings" or profile is not None)
         elif workspace == "StockfishGameConfigurationDialog":
@@ -11301,6 +11305,7 @@ class ChessIntelligenceDialog(AccessibleDialog):
         self.fen = fen or (position_board.fen() if position_board else chess.STARTING_FEN)
         self.position_board = position_board.copy(stack=True) if position_board else chess.Board(self.fen)
         self._prediction_busy = False
+        self._targeted_exercise_generation_active = False
         panel = wx.Panel(self)
         root = wx.BoxSizer(wx.VERTICAL)
         intro = wx.StaticText(panel, label=(
@@ -11364,6 +11369,7 @@ class ChessIntelligenceDialog(AccessibleDialog):
         actions = wx.FlexGridSizer(rows=1, cols=3, vgap=4, hgap=8)
         for column in range(3):
             actions.AddGrowableCol(column, 1)
+        self._profile_action_buttons = {}
         action_groups = (
             ("Predict moves", (
                 ("Configure Maia-3 model…", "Open shared settings for Maia-3 and automatic model learning", self._open_model_settings),
@@ -11389,6 +11395,12 @@ class ChessIntelligenceDialog(AccessibleDialog):
                 button = wx.Button(panel, label=title)
                 button.SetName(accessible)
                 button.Bind(wx.EVT_BUTTON, handler)
+                if handler.__name__ in {
+                    "_predict_player", "_train_player", "_show_training_plan",
+                    "_create_targeted_exercises", "_practice_player_exercises",
+                    "_prepare_opponent", "_show_mistake_profile", "_show_player_progress",
+                }:
+                    self._profile_action_buttons[handler.__name__] = (button, accessible)
                 if title == "Predict with Maia-3":
                     self.maia_button = button
                 elif title == "Create/update player model":
@@ -11424,12 +11436,35 @@ class ChessIntelligenceDialog(AccessibleDialog):
         profile = self._selected_profile()
         if profile is None:
             self.model_status.SetLabel("Import player games to enable personalized models and reports.")
-            self.player_train_button.Disable()
+            for button, accessible in self._profile_action_buttons.values():
+                button.SetName(f"{accessible}; unavailable until a player from imported games is selected")
+                button.Disable()
             return
         training_game_count = self.database.player_style_training_game_count(profile["name"])
         can_train = training_game_count >= MIN_GAMES_FOR_STYLE_MODEL
-        self.player_train_button.Enable(can_train)
         model = self.database.get_player_style_model(profile["name"])
+        player_to_move = self._selected_player_is_to_move(profile)
+        for method_name, (button, accessible) in self._profile_action_buttons.items():
+            enabled = True
+            reason = ""
+            if method_name == "_train_player" and not can_train:
+                enabled = False
+                reason = (
+                    f"Import {MIN_GAMES_FOR_STYLE_MODEL - training_game_count} more games with moves; "
+                    f"training requires at least {MIN_GAMES_FOR_STYLE_MODEL} usable games"
+                )
+            elif method_name == "_predict_player":
+                if model is None:
+                    enabled = False
+                    reason = "create a current player-style model first; training requires at least 50 usable games"
+                elif not player_to_move:
+                    enabled = False
+                    reason = "the selected player is not the player to move in this position"
+            elif method_name == "_create_targeted_exercises" and self._targeted_exercise_generation_active:
+                enabled = False
+                reason = "targeted exercise generation is already running"
+            button.SetName(accessible if enabled else f"{accessible}; unavailable because {reason}")
+            button.Enable(enabled)
         if model:
             style = classify_player_style(model)
             state = "Current local model"
@@ -11585,16 +11620,43 @@ class ChessIntelligenceDialog(AccessibleDialog):
         if not profile:
             self._show_report("Select a player from your imported games first.")
             return
-        try:
-            created = self.database.generate_training_exercises_from_reviews(player=profile["name"], limit=100)
-        except (ValueError, sqlite3.Error) as exc:
-            self._show_report(f"Could not create player-specific exercises: {exc}")
+        if self._targeted_exercise_generation_active:
             return
-        self._show_report(
-            f"Created {created} new exercises from {profile['name']}'s saved critical-move reviews. "
-            "Choose Practice player's exercises to open them filtered to this player. Existing exercises were preserved."
-            if created else f"No new exercises created for {profile['name']}. Review some of that player's games first; existing positions are not duplicated."
-        )
+        player_name = profile["name"]
+        self._targeted_exercise_generation_active = True
+        button, accessible = self._profile_action_buttons["_create_targeted_exercises"]
+        button.Disable()
+        button.SetName(f"{accessible}; generating targeted exercises in the background")
+        self._show_report(f"Creating validated exercises from {player_name}'s saved critical-move reviews…")
+
+        def work():
+            try:
+                result = (self.database.generate_training_exercises_from_reviews(player=player_name, limit=100), None)
+            except Exception as exc:
+                log.exception("Could not create targeted training exercises for %s", player_name)
+                result = (None, str(exc))
+            wx.CallAfter(self._finish_targeted_exercises, player_name, result)
+
+        threading.Thread(target=work, name="targeted-exercise-generation", daemon=True).start()
+
+    def _finish_targeted_exercises(self, player_name, result):
+        if self.IsBeingDeleted():
+            return
+        self._targeted_exercise_generation_active = False
+        self._update_model_status(None)
+        created, error = result
+        if error:
+            self._show_report(f"Could not create player-specific exercises: {error}")
+        elif created:
+            self._show_report(
+                f"Created {created} new exercises from {player_name}'s saved critical-move reviews. "
+                "Choose Practice player's exercises to open them filtered to this player. Existing exercises were preserved."
+            )
+        else:
+            self._show_report(
+                f"No new exercises created for {player_name}. Review some of that player's games first; "
+                "existing positions were not duplicated."
+            )
 
     def _practice_player_exercises(self, _event):
         profile = self._selected_profile()
