@@ -3220,6 +3220,29 @@ def test_all_user_dialogs_have_accessible_names_and_command_center_actions(tmp_p
             palette_commands += ui_module._main_window_palette_commands(frame)
         palette_commands += ui_module._unlisted_button_palette_commands(dialog, palette_commands)
         palette_commands += ui_module._workspace_field_palette_commands(dialog, palette_commands)
+        palette_labels = {command.label.casefold().strip() for command in palette_commands
+                          if isinstance(command, CommandPaletteEntry)}
+        palette_ids = {command.identifier for command in palette_commands
+                       if isinstance(command, CommandPaletteEntry)}
+        standard_button_ids = {wx.ID_OK, wx.ID_CANCEL, wx.ID_CLOSE, wx.ID_HELP}
+        pending_buttons = [dialog]
+        while pending_buttons:
+            parent = pending_buttons.pop()
+            children = parent.GetChildren()
+            pending_buttons.extend(children)
+            for button in children:
+                if not isinstance(button, wx.Button) or button.GetId() in standard_button_ids:
+                    continue
+                if type(button.GetParent()).__name__ in {"ChessBoardPanel", "FilePickerCtrl", "DirPickerCtrl"}:
+                    continue
+                label = button.GetLabel().split("\t", 1)[0].replace("&", "").strip()
+                if not label or label.casefold() in {"ok", "cancel", "close", "help", "browse..."}:
+                    continue
+                routed = (label.casefold() in palette_labels
+                          or f"button:{type(dialog).__name__}:{button.GetId()}" in palette_ids)
+                assert routed, (
+                    f"{type(dialog).__name__} button {label!r} has no Ctrl+K command route"
+                )
         if isinstance(dialog, SettingsCenterDialog):
             expected_fields = expected_field_commands(
                 ((page, tab_name) for tab_name, page in dialog._pages.items()), "settings:field"
