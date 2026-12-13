@@ -2261,12 +2261,18 @@ def test_shared_board_editor_preserves_opening_line_as_pgn_context(tmp_path, mon
         replay_san.append(replay.san(move))
         replay.push(move)
     assert replay_san == ["e4", "c5", "Nf3"]
+    editor._new_game(None)
+    assert editor.board_state.fen() == expected.fen()
+    assert len(editor.moves) == 3
 
     payloads = []
     monkeypatch.setattr(frame, "_ask_ai_about_live_position",
                         lambda payload, _board: payloads.append(payload))
     editor._ask_coach_about_position()
     assert "1. e4 c5 2. Nf3" in payloads[0]["pgn"]
+    editor._save_game(None)
+    saved = database.search_games(limit=1)[0]
+    assert [move["san"] for move in database.get_game_moves(saved["id"])] == ["e4", "c5", "Nf3"]
     editor.Destroy()
     frame.Destroy()
     database.close()
