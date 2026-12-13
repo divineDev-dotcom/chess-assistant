@@ -10157,29 +10157,33 @@ class StudyResourcesDialog(AccessibleDialog):
     def _sync_action_states(self):
         """Keep study actions enabled only when their required data is loaded."""
         busy = self._busy
-        for control in (
-            self.puzzle_id, self.fen, self.masters_move_choice, self.local_move_choice,
-            self.position_choice, self.book_line_choice, self.book_line_color,
-            self.bookmark_choice,
-        ):
+        for control in (self.puzzle_id, self.fen):
             control.Enable(not busy)
         self.puzzle_button.Enable(not busy)
         self.hint_button.Enable(not busy and self._active_puzzle is not None)
         self.practice_puzzle_button.Enable(not busy and bool(self._active_training_id))
         self.masters_button.Enable(not busy)
         result = getattr(self, "_masters_result", None) or {}
-        self.play_master_button.Enable(not busy and bool(result.get("moves")))
-        self.open_local_move_button.Enable(not busy and bool(result.get("local_moves")))
+        master_moves = bool(result.get("moves"))
+        local_moves = bool(result.get("local_moves"))
+        self.masters_move_choice.Enable(not busy and master_moves)
+        self.local_move_choice.Enable(not busy and local_moves)
+        self.play_master_button.Enable(not busy and master_moves)
+        self.open_local_move_button.Enable(not busy and local_moves)
         self.book_button.Enable(not busy)
-        self.open_position_button.Enable(not busy and bool(self._position_fens))
+        book_positions = bool(self._position_fens)
+        self.position_choice.Enable(not busy and book_positions)
+        self.open_position_button.Enable(not busy and book_positions)
         book_lines = getattr(self, "_book_lines", [])
+        self.book_line_choice.Enable(not busy and bool(book_lines))
+        self.book_line_color.Enable(not busy and bool(book_lines))
         self.review_book_line_button.Enable(not busy and bool(book_lines))
         self.practice_book_line_button.Enable(not busy and bool(book_lines))
         self.bookmark_button.Enable(not busy)
         self.bookmarks_button.Enable(not busy)
-        self.open_bookmark_button.Enable(
-            not busy and bool(getattr(self, "_saved_bookmarks", []))
-        )
+        bookmarks = bool(getattr(self, "_saved_bookmarks", []))
+        self.bookmark_choice.Enable(not busy and bookmarks)
+        self.open_bookmark_button.Enable(not busy and bookmarks)
         self.close_button.Enable(not busy)
 
     def _announce(self, text):

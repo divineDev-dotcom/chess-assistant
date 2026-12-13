@@ -114,6 +114,9 @@ def test_study_book_move_lines_are_keyboard_reachable_and_named(tmp_path):
     assert {"Lichess puzzles", "Explore a position", "Chess books", "Bookmarks"} <= section_names
     assert dialog.book_line_choice.GetCount() == 1
     assert dialog.book_line_choice.GetStringSelection() == "Ruy Lopez sample"
+    assert dialog.position_choice.IsEnabled()
+    assert dialog.book_line_choice.IsEnabled()
+    assert dialog.book_line_color.IsEnabled()
     assert dialog.practice_book_line_button.GetName() == "Practice the selected book move line on the board"
     assert dialog.review_book_line_button.GetName().startswith("Open the selected book move line")
     dialog.Destroy()
@@ -135,6 +138,12 @@ def test_study_actions_follow_loaded_data_and_failed_lookups(tmp_path, monkeypat
     assert not dialog.review_book_line_button.IsEnabled()
     assert not dialog.practice_book_line_button.IsEnabled()
     assert not dialog.open_bookmark_button.IsEnabled()
+    assert not dialog.masters_move_choice.IsEnabled()
+    assert not dialog.local_move_choice.IsEnabled()
+    assert not dialog.position_choice.IsEnabled()
+    assert not dialog.book_line_choice.IsEnabled()
+    assert not dialog.book_line_color.IsEnabled()
+    assert not dialog.bookmark_choice.IsEnabled()
     commands = {item.label: item for item in ui_module._board_palette_commands(dialog)}
     assert not commands["Give puzzle hint"].enabled
     assert not commands["Open selected Masters game"].enabled
@@ -155,6 +164,8 @@ def test_study_actions_follow_loaded_data_and_failed_lookups(tmp_path, monkeypat
     dialog._show_masters(result)
     assert dialog.play_master_button.IsEnabled()
     assert not dialog.open_local_move_button.IsEnabled()
+    assert dialog.masters_move_choice.IsEnabled()
+    assert not dialog.local_move_choice.IsEnabled()
     commands = {item.label: item for item in ui_module._board_palette_commands(dialog)}
     assert commands["Open selected Masters game"].enabled
     assert not commands["Open selected local game"].enabled
@@ -164,6 +175,9 @@ def test_study_actions_follow_loaded_data_and_failed_lookups(tmp_path, monkeypat
     assert not dialog.open_position_button.IsEnabled()
     assert not dialog.review_book_line_button.IsEnabled()
     assert not dialog.practice_book_line_button.IsEnabled()
+    assert not dialog.position_choice.IsEnabled()
+    assert not dialog.book_line_choice.IsEnabled()
+    assert not dialog.book_line_color.IsEnabled()
     commands = {item.label: item for item in ui_module._board_palette_commands(dialog)}
     assert not commands["Open selected book position"].enabled
     assert not commands["Review selected book line"].enabled
@@ -177,6 +191,9 @@ def test_study_actions_follow_loaded_data_and_failed_lookups(tmp_path, monkeypat
     assert dialog.open_position_button.IsEnabled()
     assert dialog.review_book_line_button.IsEnabled()
     assert dialog.practice_book_line_button.IsEnabled()
+    assert dialog.position_choice.IsEnabled()
+    assert dialog.book_line_choice.IsEnabled()
+    assert dialog.book_line_color.IsEnabled()
     commands = {item.label: item for item in ui_module._board_palette_commands(dialog)}
     assert commands["Open selected book position"].enabled
     assert commands["Review selected book line"].enabled
@@ -188,6 +205,12 @@ def test_study_actions_follow_loaded_data_and_failed_lookups(tmp_path, monkeypat
     puzzle_id = dialog._active_training_id
     previous_masters_result = dialog._masters_result
     dialog._busy = True
+    dialog._sync_action_states()
+    assert not dialog.puzzle_id.IsEnabled()
+    assert not dialog.fen.IsEnabled()
+    assert not dialog.position_choice.IsEnabled()
+    assert not dialog.book_line_choice.IsEnabled()
+    assert not dialog.close_button.IsEnabled()
     monkeypatch.setattr(ui_module.wx, "FileDialog", lambda *_args, **_kwargs: pytest.fail(
         "Book picker must not open while another study task is running"
     ))
@@ -349,6 +372,7 @@ def test_study_bookmarks_skip_invalid_fen_and_handle_stale_selection(tmp_path):
 
     assert dialog.bookmark_choice.GetCount() == 1
     assert dialog._saved_bookmarks == [{"label": "Opening position", "fen": chess.STARTING_FEN}]
+    assert dialog.bookmark_choice.IsEnabled()
     assert dialog.open_bookmark_button.IsEnabled()
     assert "Skipped 2 invalid record(s)" in dialog.status.GetLabel()
     assert json.loads(database.get_setting("study.bookmarks")) == bookmarks
@@ -359,6 +383,7 @@ def test_study_bookmarks_skip_invalid_fen_and_handle_stale_selection(tmp_path):
 
     database.set_setting("study.bookmarks", json.dumps([{"label": "Broken", "fen": invalid_fen}]))
     dialog._read_bookmarks(None)
+    assert not dialog.bookmark_choice.IsEnabled()
     assert not dialog.open_bookmark_button.IsEnabled()
     assert "No valid study bookmarks" in dialog.output.GetValue()
     dialog.Destroy()
