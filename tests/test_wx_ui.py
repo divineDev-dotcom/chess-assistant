@@ -2944,6 +2944,39 @@ def test_chess_intelligence_actions_are_grouped_by_workflow(tmp_path):
     database.close()
 
 
+def test_chess_intelligence_hub_gates_style_training_at_50_games(tmp_path):
+    _app = wx.App.GetInstance() or wx.App(False)
+    database = GameDatabase(tmp_path / "intelligence-training-readiness.sqlite3")
+
+    def import_sample(index):
+        database.import_game(parse_pgn(
+            f'[Event "Readiness sample {index}"]\n[White "Alice"]\n[Black "Bob"]\n'
+            f'[Date "2026.11.{(index % 28) + 1:02d}"]\n[Result "*"]\n\n1. d4 d5 *'
+        ))
+
+    import_sample(0)
+    dialog = ChessIntelligenceDialog(None, database)
+    train_command = lambda: next(
+        command for command in ui_module._workflow_palette_commands(dialog)
+        if command.identifier.endswith("create-or-update-player-model")
+    )
+
+    assert not dialog.player_train_button.IsEnabled()
+    assert "import 49 more" in dialog.model_status.GetLabel()
+    assert not train_command().enabled
+    assert "import 49 more" in train_command().description
+
+    for index in range(1, 50):
+        import_sample(index)
+    dialog._update_model_status(None)
+    assert dialog.player_train_button.IsEnabled()
+    assert "50 games with moves" in dialog.model_status.GetLabel()
+    assert train_command().enabled
+
+    dialog.Destroy()
+    database.close()
+
+
 def test_pgn_import_runs_in_background_and_refreshes_after_completion(tmp_path, monkeypatch):
     app = wx.App.GetInstance() or wx.App(False)
     database = GameDatabase(tmp_path / "async-pgn.sqlite3")

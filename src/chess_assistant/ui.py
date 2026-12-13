@@ -1860,6 +1860,19 @@ def _workflow_palette_commands(owner):
             elif method_name == "_predict_player":
                 model = owner.database.get_player_style_model(profile["name"]) if profile else None
                 enabled = bool(profile and model and owner._selected_player_is_to_move(profile))
+            elif method_name == "_train_player":
+                games_with_moves = (owner.database.player_style_training_game_count(profile["name"])
+                                    if profile else 0)
+                enabled = bool(profile and games_with_moves >= MIN_GAMES_FOR_STYLE_MODEL
+                                and owner.player_train_button.IsEnabled())
+                if not profile:
+                    description += " Select a player from imported games first."
+                elif games_with_moves < MIN_GAMES_FOR_STYLE_MODEL:
+                    description += (
+                        f" {profile['name']} has {games_with_moves} imported games with moves; "
+                        f"import {MIN_GAMES_FOR_STYLE_MODEL - games_with_moves} more. The learner requires "
+                        f"at least {MIN_GAMES_FOR_STYLE_MODEL} usable games."
+                    )
             else:
                 enabled = (method_name == "_open_model_settings" or profile is not None)
         elif workspace == "StockfishGameConfigurationDialog":
@@ -11209,6 +11222,8 @@ class ChessIntelligenceDialog(AccessibleDialog):
                 button.Bind(wx.EVT_BUTTON, handler)
                 if title == "Predict with Maia-3":
                     self.maia_button = button
+                elif title == "Create/update player model":
+                    self.player_train_button = button
                 group_actions.Add(button, 0, wx.ALL, 4)
             group.Add(group_actions, 0, wx.EXPAND | wx.ALL, 2)
             actions.Add(group, 1, wx.EXPAND)
@@ -11240,20 +11255,35 @@ class ChessIntelligenceDialog(AccessibleDialog):
         profile = self._selected_profile()
         if profile is None:
             self.model_status.SetLabel("Import player games to enable personalized models and reports.")
+            self.player_train_button.Disable()
             return
+        training_game_count = self.database.player_style_training_game_count(profile["name"])
+        can_train = training_game_count >= MIN_GAMES_FOR_STYLE_MODEL
+        self.player_train_button.Enable(can_train)
         model = self.database.get_player_style_model(profile["name"])
         if model:
             style = classify_player_style(model)
             state = "Current local model"
-            self.model_status.SetLabel(f"{profile['name']} · {profile['games']} games · {state} · {style['title']}: {style['summary']}")
-        elif profile["model_stale"]:
-            self.model_status.SetLabel(f"{profile['name']} · {profile['games']} games · new imports detected; retrain to refresh the model.")
-        elif profile["games"] < MIN_GAMES_FOR_STYLE_MODEL:
             self.model_status.SetLabel(
-                f"{profile['name']} · {profile['games']} games · needs {MIN_GAMES_FOR_STYLE_MODEL} usable games for a player bot."
+                f"{profile['name']} · {training_game_count} games with moves · {state} "
+                f"({model['games']} usable games) · {style['title']}: {style['summary']}"
+            )
+        elif profile["model_stale"]:
+            self.model_status.SetLabel(
+                f"{profile['name']} · {training_game_count} games with moves · new imports detected; "
+                "retrain to refresh the model."
+            )
+        elif not can_train:
+            needed = MIN_GAMES_FOR_STYLE_MODEL - training_game_count
+            self.model_status.SetLabel(
+                f"{profile['name']} · {training_game_count} games with moves · import {needed} more "
+                f"game(s). The learner needs at least {MIN_GAMES_FOR_STYLE_MODEL} usable games."
             )
         else:
-            self.model_status.SetLabel(f"{profile['name']} · {profile['games']} games · no local model yet; create one when ready.")
+            self.model_status.SetLabel(
+                f"{profile['name']} · {training_game_count} games with moves · no local model yet; "
+                "create one when ready. The learner validates usable games during training."
+            )
 
     def _predict_player(self, _event):
         profile = self._selected_profile()
