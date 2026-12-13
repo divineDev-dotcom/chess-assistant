@@ -13361,8 +13361,8 @@ class DashboardDialog(AccessibleDialog):
         snapshot_heading.SetName("Workspace metrics section heading")
         root.Add(snapshot_heading, 0, wx.LEFT | wx.RIGHT | wx.TOP, 14)
         metric_values = metrics or {}
-        grid = wx.FlexGridSizer(rows=2, cols=4, vgap=8, hgap=8)
-        grid.AddGrowableCol(0, 1); grid.AddGrowableCol(1, 1); grid.AddGrowableCol(2, 1); grid.AddGrowableCol(3, 1)
+        grid = wx.GridSizer(rows=0, cols=4, vgap=8, hgap=8)
+        metric_cards = []
         action_specs = {
             "games": ("Browse games", "_show_game_library", "Open the saved-game library"),
             "players": ("Compare players", "_compare_players", "Compare players in imported games"),
@@ -13408,6 +13408,7 @@ class DashboardDialog(AccessibleDialog):
                 card.Add(reason_text, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 7)
             card.Add(action_button, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 6)
             grid.Add(card, 1, wx.EXPAND)
+            metric_cards.append(card)
             self.metric_action_buttons[key] = action_button
         root.Add(grid, 0, wx.EXPAND | wx.ALL, 10)
         self.workspace_action_buttons = {}
@@ -13437,6 +13438,7 @@ class DashboardDialog(AccessibleDialog):
         actions_heading.SetName("Workspace quick actions section heading")
         root.Add(actions_heading, 0, wx.LEFT | wx.RIGHT | wx.TOP, 12)
         self.workspace_action_groups = {}
+        self._workspace_action_grids = []
         action_groups = (
             ("Learn and study", (
                 ("Teach me", "Learn chess with guided lessons and accessible practice", "_show_teach_me"),
@@ -13475,10 +13477,12 @@ class DashboardDialog(AccessibleDialog):
             group_font.SetWeight(wx.FONTWEIGHT_BOLD)
             group_heading.SetFont(group_font)
             root.Add(group_heading, 0, wx.LEFT | wx.RIGHT | wx.TOP, 12)
-            actions = wx.WrapSizer(wx.HORIZONTAL)
+            actions = wx.GridSizer(rows=0, cols=min(4, len(group_items)), vgap=4, hgap=8)
+            action_cell_width = 1
             group_buttons = []
             for label, name, handler in group_items:
                 button = wx.Button(panel, label=label)
+                action_cell_width = max(action_cell_width, button.GetBestSize().width)
                 button.SetName(name)
                 button.Bind(wx.EVT_BUTTON, lambda _event, method=handler: self._open_workspace_tool(method))
                 if label == "Review latest game":
@@ -13499,6 +13503,12 @@ class DashboardDialog(AccessibleDialog):
                 self.workspace_action_buttons[label] = button
                 group_buttons.append(button)
             root.Add(actions, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 10)
+            initial_columns = min(4, len(group_items))
+            action_cell_width = max(
+                action_cell_width,
+                (actions.CalcMin()[0] - 8 * (initial_columns - 1)) // initial_columns,
+            )
+            self._workspace_action_grids.append((actions, action_cell_width, min(4, len(group_items))))
             self.workspace_action_groups[group_label] = tuple(group_buttons)
         self.command_finder_button = wx.Button(panel, label="Find a command…")
         self.command_finder_button.SetName(
@@ -13551,6 +13561,10 @@ class DashboardDialog(AccessibleDialog):
         panel.SetSizer(root)
         panel.FitInside()
         self.content_panel = panel
+        self._metric_grid = grid
+        self._metric_card_min_width = max((card.CalcMin()[0] for card in metric_cards), default=1)
+        self.Bind(wx.EVT_SIZE, self._on_dashboard_size)
+        self._update_dashboard_metric_grid()
         self.Bind(wx.EVT_WINDOW_DESTROY, self._on_destroy)
         self.Bind(wx.EVT_CHAR_HOOK, self._on_dashboard_key)
         if self._watch_live:
@@ -13562,6 +13576,31 @@ class DashboardDialog(AccessibleDialog):
         else:
             self.report.SetFocus()
         self.Bind(wx.EVT_CLOSE, self._on_dashboard_close)
+
+    def _update_dashboard_metric_grid(self):
+        """Fit dashboard metrics to the current viewport using up to four columns."""
+        if not hasattr(self, "_metric_grid") or not hasattr(self, "content_panel"):
+            return
+        # The scrolled panel can still report zero width until the dialog is
+        # shown. Use the native dialog client size as an initialization fallback.
+        width = max(1, self.content_panel.GetClientSize().width, self.GetClientSize().width)
+        cell_width = max(1, self._metric_card_min_width)
+        columns = max(1, min(4, (width + 8) // (cell_width + 8)))
+        changed = self._metric_grid.GetCols() != columns
+        if changed:
+            self._metric_grid.SetCols(columns)
+        for action_grid, action_cell_width, max_columns in self._workspace_action_grids:
+            action_columns = max(1, min(max_columns, (width + 8) // (action_cell_width + 8)))
+            if action_grid.GetCols() != action_columns:
+                action_grid.SetCols(action_columns)
+                changed = True
+        if changed:
+            self.content_panel.Layout()
+            self.content_panel.FitInside()
+
+    def _on_dashboard_size(self, event):
+        self._update_dashboard_metric_grid()
+        event.Skip()
 
     def _on_dashboard_close(self, event):
         _close_board_ml_predictor(self)

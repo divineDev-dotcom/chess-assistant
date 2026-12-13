@@ -1681,6 +1681,41 @@ def test_dashboard_metric_cards_open_related_workspaces_and_gate_empty_results(t
     wx.App.GetInstance().ProcessPendingEvents()
 
 
+def test_dashboard_metric_cards_reflow_to_compact_display_width(tmp_path):
+    _app = wx.App.GetInstance() or wx.App(False)
+    database = GameDatabase(tmp_path / "dashboard-compact-layout.sqlite3")
+    frame = ChessFrame(database)
+    metrics = {
+        "games": 0, "players": 0, "reviewed_games": 0, "opening_lines": 0,
+        "training_positions": 0, "tournaments": 0, "lessons_completed": 0,
+    }
+    dashboard = DashboardDialog(frame, "Dashboard", "Ready", metrics=metrics)
+    dashboard.SetSize((552, 650))
+    dashboard.Layout()
+    _app.Yield()
+    dashboard.content_panel.Layout()
+    dashboard.content_panel.FitInside()
+    assert dashboard._metric_grid.GetCols() == 2, (
+        dashboard._metric_card_min_width, dashboard.content_panel.GetClientSize().width
+    )
+    assert all(
+        grid.CalcMin()[0] <= dashboard.content_panel.GetClientSize()[0]
+        for grid, _cell_width, _max_columns in dashboard._workspace_action_grids
+    ), [(grid.CalcMin()[0], cell_width, grid.GetCols())
+        for grid, cell_width, _max_columns in dashboard._workspace_action_grids]
+    assert dashboard.content_panel.GetSizer().CalcMin()[0] <= dashboard.content_panel.GetClientSize()[0]
+
+    dashboard.SetSize((920, 650))
+    _app.Yield()
+    assert dashboard._metric_grid.GetCols() == 3
+    assert dashboard.content_panel.GetSizer().CalcMin()[0] <= dashboard.content_panel.GetClientSize()[0]
+
+    dashboard.Destroy()
+    frame.Destroy()
+    database.close()
+    wx.App.GetInstance().ProcessPendingEvents()
+
+
 def test_dashboard_training_recommendation_starts_review_generation(tmp_path, monkeypatch):
     _app = wx.App.GetInstance() or wx.App(False)
     database = GameDatabase(tmp_path / "dashboard-training-recommendation.sqlite3")
