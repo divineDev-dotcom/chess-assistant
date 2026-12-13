@@ -1432,14 +1432,89 @@ def test_dashboard_command_center_includes_all_workspace_quick_actions(tmp_path)
     )
     commands = ui_module._window_palette_commands(frame, dashboard)
     quick_actions = {command.label: command for command in commands
-                     if command.path == "Dashboard quick actions"}
-    assert set(dashboard.workspace_action_buttons) == set(quick_actions)
+                     if command.path in {"Dashboard quick actions", "Dashboard recommended next steps"}}
+    expected_labels = {label.removeprefix("Recommended: ")
+                       for label in dashboard.workspace_action_buttons}
+    expected_labels.update(dashboard.recommended_action_buttons)
+    assert expected_labels == set(quick_actions)
     assert all(command.enabled for command in quick_actions.values())
     assert all(command.category == "Workspace" for command in quick_actions.values())
     assert "Reviewed games" in quick_actions
     assert "Game library" in quick_actions
     assert "Resume recording" in quick_actions
     dashboard.Destroy()
+    frame.Destroy()
+    database.close()
+    wx.App.GetInstance().ProcessPendingEvents()
+
+
+def test_dashboard_recommendations_connect_import_review_training_and_repertoire():
+    empty = ui_module._dashboard_recommendations(
+        {"games": 0, "reviewed_games": 0, "training_positions": 0,
+         "opening_lines": 0, "lessons_completed": 0}, None,
+    )
+    assert [item[2] for item in empty] == ["_import_pgn", "_show_teach_me"]
+
+    library = ui_module._dashboard_recommendations(
+        {"games": 34, "reviewed_games": 4, "training_positions": 0,
+         "opening_lines": 0, "lessons_completed": 0},
+        {"id": 9, "white": "Alice", "black": "Bob"},
+    )
+    assert [item[2] for item in library] == [
+        "_show_training_from_reviews", "_open_latest_game", "_show_teach_me",
+    ]
+    assert "Stockfish reviews" in library[0][1]
+
+
+def test_dashboard_recommendations_are_available_in_command_center(tmp_path):
+    _app = wx.App.GetInstance() or wx.App(False)
+    database = GameDatabase(tmp_path / "dashboard-recommendations.sqlite3")
+    frame = ChessFrame(database)
+    dashboard = DashboardDialog(
+        frame, "Dashboard", "Ready", live_frame=frame,
+        metrics={"games": 0, "players": 0, "reviewed_games": 0, "opening_lines": 0,
+                 "training_positions": 0, "tournaments": 0, "lessons_completed": 0},
+    )
+    commands = ui_module._window_palette_commands(frame, dashboard)
+    suggestions = {item.label: item for item in commands
+                   if item.path == "Dashboard recommended next steps"}
+    assert set(suggestions) == {"Import games to start your library", "Start with a chess lesson"}
+    assert all(item.enabled for item in suggestions.values())
+    assert suggestions["Import games to start your library"].category == "Workspace"
+    dashboard.Destroy()
+    frame.Destroy()
+    database.close()
+    wx.App.GetInstance().ProcessPendingEvents()
+
+
+def test_dashboard_training_recommendation_starts_review_generation(tmp_path, monkeypatch):
+    _app = wx.App.GetInstance() or wx.App(False)
+    database = GameDatabase(tmp_path / "dashboard-training-recommendation.sqlite3")
+    frame = ChessFrame(database)
+    calls = []
+    scheduled = []
+
+    class FakeTrainingDialog:
+        def __init__(self, parent, selected_database):
+            assert parent is frame
+            assert selected_database is database
+
+        def _generate_from_reviews(self, event):
+            calls.append(("generate", event))
+
+        def ShowModal(self):
+            for callback, args in scheduled:
+                callback(*args)
+
+        def Destroy(self):
+            calls.append(("destroy",))
+
+    monkeypatch.setattr(ui_module, "TrainingWorkspaceDialog", FakeTrainingDialog)
+    monkeypatch.setattr(ui_module.wx, "CallAfter",
+                        lambda callback, *args: scheduled.append((callback, args)))
+    monkeypatch.setattr(frame, "_update_library_metrics", lambda: calls.append(("refresh",)))
+    frame._show_training_from_reviews(None)
+    assert calls == [("generate", None), ("destroy",), ("refresh",)]
     frame.Destroy()
     database.close()
     wx.App.GetInstance().ProcessPendingEvents()

@@ -2351,6 +2351,26 @@ def _window_palette_commands(frame, owner):
                 f"Close the dashboard and open {label.casefold()}.", open_dashboard_workspace,
                 enabled=button.IsEnabled(),
             ))
+    recommended_buttons = getattr(owner, "recommended_action_buttons", {})
+    recommended_methods = getattr(owner, "recommended_action_methods", {})
+    if isinstance(recommended_buttons, dict) and isinstance(recommended_methods, dict):
+        for label, button in recommended_buttons.items():
+            method_name = recommended_methods.get(label)
+            action = getattr(frame, method_name, None)
+            if not callable(action):
+                continue
+
+            def open_recommended_workspace(method=method_name):
+                if owner.IsModal():
+                    owner.EndModal(wx.ID_OK)
+                wx.CallAfter(getattr(frame, method), None)
+
+            commands.append(CommandPaletteEntry(
+                "Dashboard recommended next steps", label,
+                f"dashboard:recommendation:{method_name}:{label.casefold()}", "Workspace",
+                f"Follow the dashboard recommendation: {button.GetName()}.",
+                open_recommended_workspace, enabled=button.IsEnabled(),
+            ))
     # A monitor can keep running while the main library window is active. Its
     # keyboard shortcuts must remain reachable from Ctrl+K in every workspace,
     # including the library (where there is no visible board object to inspect).
@@ -5228,6 +5248,14 @@ class ChessFrame(AccessibleFrame):
 
     def _show_training_workspace(self, _event):
         dialog = TrainingWorkspaceDialog(self, self.database)
+        dialog.ShowModal()
+        dialog.Destroy()
+        self._update_library_metrics()
+
+    def _show_training_from_reviews(self, _event=None):
+        """Open Training and start the saved-review exercise generator directly."""
+        dialog = TrainingWorkspaceDialog(self, self.database)
+        wx.CallAfter(dialog._generate_from_reviews, None)
         dialog.ShowModal()
         dialog.Destroy()
         self._update_library_metrics()
@@ -13024,6 +13052,57 @@ class CoachAnswerDialog(AccessibleDialog):
         event.Skip()
 
 
+def _dashboard_recommendations(metrics, recent_game, has_open_recordings=False):
+    """Suggest a few concrete next actions that connect completed workflows."""
+    counts = metrics if isinstance(metrics, dict) else None
+    games = counts.get("games") if counts else None
+    reviewed = counts.get("reviewed_games") if counts else None
+    training = counts.get("training_positions") if counts else None
+    repertoire = counts.get("opening_lines") if counts else None
+    lessons = counts.get("lessons_completed") if counts else None
+    recommendations = []
+
+    def add(label, accessible_name, method):
+        if len(recommendations) < 3:
+            recommendations.append((label, accessible_name, method))
+
+    if has_open_recordings:
+        add("Resume game recording", "Continue an unfinished manual game recording and save it to the library",
+            "_resume_manual_recording")
+    if games == 0:
+        add("Import games to start your library",
+            "Import PGN games. Saved games become the source for review reports, training, opening preparation, and player statistics.",
+            "_import_pgn")
+        if lessons == 0:
+            add("Start with a chess lesson",
+                "Open the guided chess course. Completed lesson progress is saved and unlocks the next topic.",
+                "_show_teach_me")
+    elif games is not None:
+        if reviewed == 0:
+            add("Review a saved game",
+                "Open your newest saved game. Analyze the whole game to create engine review findings, reports, and training exercises.",
+                "_open_latest_game" if recent_game else "_show_game_library")
+        elif training == 0:
+            add("Create training from game reviews",
+                "Open Training and automatically generate exercises from saved Stockfish reviews; select an exercise to practice it on the accessible board.",
+                "_show_training_from_reviews")
+        if games > 0 and repertoire == 0:
+            add("Build an opening repertoire",
+                "Open your newest saved game and save the opening moves as a White or Black preparation line.",
+                "_open_latest_game" if recent_game else "_show_saved_repertoire")
+        if lessons == 0:
+            add("Start with a chess lesson",
+                "Open the guided chess course. Completed lesson progress is saved and unlocks the next topic.",
+                "_show_teach_me")
+    if not recommendations and counts is not None:
+        if recent_game:
+            add("Review your newest game", "Open the newest game on its review board and continue analysis.", "_open_latest_game")
+        add("Explore player preparation", "Open Chess intelligence for player models, preparation, and progress insights.",
+            "_show_local_chess_intelligence")
+        add("Practice chess", "Open the Training workspace to practice saved exercises.", "_show_training_workspace")
+    return recommendations
+
+
 class DashboardDialog(AccessibleDialog):
     """Keyboard-first snapshot of known connection, game, engine, and storage state."""
 
@@ -13091,10 +13170,32 @@ class DashboardDialog(AccessibleDialog):
             card.Add(value, 0, wx.ALL, 7)
             grid.Add(card, 1, wx.EXPAND)
         root.Add(grid, 0, wx.EXPAND | wx.ALL, 10)
+        self.workspace_action_buttons = {}
+        recommendations = _dashboard_recommendations(metrics, recent_game, has_open_recordings)
+        if recommendations:
+            next_steps_box = wx.StaticBoxSizer(wx.VERTICAL, panel, "Recommended next steps")
+            next_steps_help = wx.StaticText(
+                next_steps_box.GetStaticBox(),
+                label="These suggestions use your saved games, reviews, exercises, and lesson progress.",
+            )
+            next_steps_help.SetName("How dashboard recommendations connect saved work to the next chess workflow")
+            next_steps_box.Add(next_steps_help, 0, wx.LEFT | wx.RIGHT | wx.TOP | wx.BOTTOM | wx.EXPAND, 8)
+            next_steps_row = wx.WrapSizer(wx.HORIZONTAL)
+            self.recommended_action_buttons = {}
+            self.recommended_action_methods = {}
+            for label, accessible_name, handler in recommendations:
+                button = wx.Button(next_steps_box.GetStaticBox(), label=label)
+                button.SetName(accessible_name)
+                button.Bind(wx.EVT_BUTTON, lambda _event, method=handler: self._open_workspace_tool(method))
+                next_steps_row.Add(button, 0, wx.RIGHT | wx.BOTTOM, 8)
+                self.workspace_action_buttons[f"Recommended: {label}"] = button
+                self.recommended_action_buttons[label] = button
+                self.recommended_action_methods[label] = handler
+            next_steps_box.Add(next_steps_row, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 8)
+            root.Add(next_steps_box, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 10)
         actions_heading = wx.StaticText(panel, label="PICK UP WHERE YOU LEFT OFF")
         actions_heading.SetName("Workspace quick actions section heading")
         root.Add(actions_heading, 0, wx.LEFT | wx.RIGHT | wx.TOP, 12)
-        self.workspace_action_buttons = {}
         self.workspace_action_groups = {}
         action_groups = (
             ("Learn and study", (
