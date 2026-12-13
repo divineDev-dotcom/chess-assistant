@@ -13,6 +13,7 @@ Notable changes to Chess Assistant are recorded here.
 - Keep training practice, deletion, and source-game review actions synchronized with the filtered exercise selection.
 - Keep Study tools actions synchronized with their loaded puzzle, Masters moves, book positions/lines, and bookmarks; failed lookups no longer leave stale actions enabled.
 - Disable empty Study tools result selectors and inputs while background requests run, then restore only selectors backed by valid results.
+- Speed up board navigation by updating only changed square highlights, caching legal destinations, and using concise native accessible names instead of duplicate manual focus speech.
 - Mark **Ask AI coach** unavailable in Ctrl+K until both the configured model and saved credential are present; the command explains the missing setup without displaying secret values.
 - Keep board command availability synchronized with the underlying action buttons during active analysis, coach requests, and study selection changes.
 - Explain why Ctrl+K library actions are disabled, including the exact number of saved games required and whether filters can be cleared.

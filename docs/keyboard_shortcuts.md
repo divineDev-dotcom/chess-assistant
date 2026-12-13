@@ -45,6 +45,8 @@ Commands that close the current board or study workspace first dismiss Ctrl+K, t
 
 In local games, the selected player color is placed at the bottom when the board opens and when a new game starts. In a monitored Lichess game, the board turns to your side after the account color is identified. Press **R** to flip manually; press it again to restore the normal orientation.
 
+Arrow-key focus gives a compact square announcement: the square name, its piece when occupied, and legal moves for that piece. Empty squares are announced by square name only. The board relies on the square's native accessibility focus event so a screen reader does not receive a second copy through separate speech output; selecting a source square confirms only that square.
+
 The local move tree (T) searches only games imported in your library and gives move counts and results from the side-to-move perspective. It is read-only and does not play a move into an online or practice game. In Teach Me lessons and training exercises, general board actions remain available, including legal moves (L), position description (P), opening (O), status (G), AI coach (Q), board flip (R), last move (Shift+L), and local library tree (T). In a lesson challenge, Shift+T repeats the task; H or Shift+H gives a hint for the current move. The same actions are available as visible buttons. Engine actions (A, B, C, E, and Shift+B) are intentionally inactive there; practice positions do not start Stockfish.
 
 ## Windows global shortcuts

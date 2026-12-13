@@ -71,6 +71,35 @@ def test_chessboard_scales_squares_to_fit_small_windows():
     wx.App.GetInstance().ProcessPendingEvents()
 
 
+def test_chessboard_navigation_uses_compact_square_speech_and_avoids_full_redraw(monkeypatch):
+    _app = wx.App.GetInstance() or wx.App(False)
+    frame = wx.Frame(None)
+    announcements = []
+    board = ChessBoardPanel(frame, announce=announcements.append)
+
+    assert board._square_accessible_name(chess.E2) == "e2, White pawn, legal moves e3, e4"
+    assert board._square_accessible_name(chess.D4) == "d4"
+    assert board._square_accessible_description(chess.E2) == ""
+
+    board._focus_square(chess.E2)
+    assert board._cursor_square == chess.E2
+    assert announcements == []
+
+    def unexpected_full_redraw(*_args, **_kwargs):
+        pytest.fail("Selecting a square must not rerender all 64 board controls")
+
+    monkeypatch.setattr(board, "set_position", unexpected_full_redraw)
+    board.set_selected_square(chess.E2)
+    selected = []
+    board._square_selected = lambda square, description: selected.append((square, description))
+    board._on_square_button(chess.E2)
+    assert selected == [(chess.E2, "e2, White pawn, legal moves e3, e4")]
+    assert announcements == []
+
+    frame.Destroy()
+    _app.ProcessPendingEvents()
+
+
 def test_accessible_dialog_base_caps_fixed_windows_to_available_work_area(monkeypatch):
     _app = wx.App.GetInstance() or wx.App(False)
     frame = wx.Frame(None)

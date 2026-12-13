@@ -5914,6 +5914,7 @@ class ChessBoardPanel(wx.Panel):
         self._engine_hint_visible = False
         self._annotation_arrows: list[tuple[int, int, str]] = []
         self._annotation_squares: list[tuple[int, str]] = []
+        self._legal_destinations_by_square = {}
         self._held_keys = set()
         self._current_square_size = 30
         self._current_glyph_size = 36
@@ -6030,6 +6031,12 @@ class ChessBoardPanel(wx.Panel):
         previous_board = self._board
         previous_fen = previous_board.fen()
         self._board = chess.Board(fen)
+        legal_destinations = {}
+        for move in self._board.legal_moves:
+            legal_destinations.setdefault(move.from_square, []).append(chess.square_name(move.to_square))
+        self._legal_destinations_by_square = {
+            square: tuple(destinations) for square, destinations in legal_destinations.items()
+        }
         if (self._position_initialized and fen != previous_fen and last_move is not None
                 and last_move in previous_board.legal_moves):
             _play_chess_move_sound(
@@ -6044,25 +6051,16 @@ class ChessBoardPanel(wx.Panel):
                 square = self._square_at(row, column)
                 button = self.squares[square]
                 piece = self._board.piece_at(square)
-                square_name = chess.square_name(square)
                 if piece:
-                    color = "White" if piece.color == chess.WHITE else "Black"
-                    piece_name = f"{color} {chess.piece_name(piece.piece_type)}"
                     glyph = self._GLYPHS[(piece.color, piece.piece_type)]
                     label = glyph
                 else:
-                    piece_name = "empty"
                     label = ""
-                hint_text = self._engine_hint_description(square)
-                annotation_text = self._annotation_description(square)
                 arrow_glyph = self._annotation_arrow_glyph(square)
                 square_mark = self._annotation_square_glyph(square)
-                accessible_name = f"{square_name}, {piece_name}" + (f". {hint_text}" if hint_text else "")
-                if annotation_text:
-                    accessible_name += f". Study annotation: {annotation_text}"
+                accessible_name = self._square_accessible_name(square)
                 button.SetName(accessible_name)
                 button.SetLabel(label + arrow_glyph + square_mark)
-                button.SetToolTip(accessible_name)
                 button.SetBackgroundColour(self._square_background(square))
                 annotation_color = self._annotation_color(square)
                 if annotation_color:
@@ -6107,8 +6105,9 @@ class ChessBoardPanel(wx.Panel):
         self.position_summary.SetLabel("   ·   ".join(details))
 
     def set_selected_square(self, square):
+        previous = self._selected_recording_square
         self._selected_recording_square = square
-        self.set_position(self._board.fen(), self._last_move)
+        self._refresh_square_colors(previous, square)
 
     def _square_background(self, square):
         if self._engine_hint_move and square in {
@@ -6202,51 +6201,45 @@ class ChessBoardPanel(wx.Panel):
         self.set_position(self._board.fen(), self._last_move)
 
     def _announce_square(self, square, *, activate=False):
-        square_name = chess.square_name(square)
-        piece = self._board.piece_at(square)
-        if piece:
-            color = "White" if piece.color == chess.WHITE else "Black"
-            description = f"{square_name}: {color} {chess.piece_name(piece.piece_type)}."
-            legal_moves = [move for move in self._board.legal_moves if move.from_square == square]
-            if legal_moves:
-                destinations = [chess.square_name(move.to_square) for move in legal_moves]
-                description += " Legal destinations: " + ", ".join(destinations) + "."
-        else:
-            side = "White" if self._board.turn == chess.WHITE else "Black"
-            description = f"{square_name}: empty. {side} to move."
-        annotation = self._annotation_description(square)
-        if annotation:
-            description += " Study annotation: " + annotation + "."
-        if activate and self._square_selected:
-            self._square_selected(square, description)
-        elif self._announce:
+        description = self._square_accessible_name(square)
+        if activate:
+            if self._square_selected:
+                self._square_selected(square, description)
+            return
+        if self._announce:
             self._announce(description)
 
     def _square_accessible_name(self, square):
         piece = self._board.piece_at(square)
         square_name = chess.square_name(square)
-        base = (f"Square {square_name}, empty" if piece is None else
-                f"Square {square_name}, {'White' if piece.color == chess.WHITE else 'Black'} {chess.piece_name(piece.piece_type)}")
-        annotation = self._annotation_description(square)
-        return base + (f", study annotation: {annotation}" if annotation else "")
+        if piece is None:
+            return square_name
+        parts = [square_name, f"{'White' if piece.color == chess.WHITE else 'Black'} {chess.piece_name(piece.piece_type)}"]
+        destinations = self._legal_destinations_by_square.get(square, ())
+        if destinations:
+            parts.append("legal moves " + ", ".join(destinations))
+        return ", ".join(parts)
 
     def _square_accessible_description(self, square):
-        piece = self._board.piece_at(square)
-        square_name = chess.square_name(square)
+        details = []
+        hint = self._engine_hint_description(square)
+        if hint:
+            details.append(hint)
         annotation = self._annotation_description(square)
-        annotation_suffix = f" Study annotation: {annotation}." if annotation else ""
-        if piece is None:
-            side = "White" if self._board.turn == chess.WHITE else "Black"
-            return f"Empty square {square_name}. {side} to move.{annotation_suffix}"
-        destinations = [chess.square_name(move.to_square) for move in self._board.legal_moves
-                        if move.from_square == square]
-        if destinations:
-            return f"Legal destinations: {', '.join(destinations)}.{annotation_suffix}"
-        return "No legal moves from this square." + annotation_suffix
+        if annotation:
+            details.append("Study annotation: " + annotation)
+        return ". ".join(details)
+
+    def _refresh_square_colors(self, *squares):
+        for square in set(item for item in squares if item is not None):
+            button = self.squares[square]
+            button.SetBackgroundColour(self._square_background(square))
+            button.Refresh()
 
     def _on_square_button(self, square):
+        previous = self._cursor_square
         self._cursor_square = square
-        self.set_position(self._board.fen(), self._last_move)
+        self._refresh_square_colors(previous, square)
         self._announce_square(square, activate=True)
 
     def _move_cursor(self, key):
@@ -6270,15 +6263,8 @@ class ChessBoardPanel(wx.Panel):
     def _focus_square(self, square):
         previous = self._cursor_square
         self._cursor_square = square
-        self.squares[previous].SetBackgroundColour(self._square_background(previous))
-        self.squares[previous].Refresh()
-        self.squares[self._cursor_square].SetBackgroundColour(self._square_background(self._cursor_square))
-        self.squares[self._cursor_square].Refresh()
+        self._refresh_square_colors(previous, square)
         self.squares[self._cursor_square].SetFocus()
-        # Some wx/MSAA combinations announce a button's accessible name only
-        # inconsistently on focus changes. Speak the square contents directly
-        # so board navigation remains reliable with Windows screen readers.
-        self._announce_square(self._cursor_square)
 
     def _jump_to_piece(self, piece_type):
         preferred = [square for square in chess.SQUARES
@@ -6856,11 +6842,11 @@ class GameViewerDialog(AccessibleDialog):
         piece = board.piece_at(square)
         if self._variation_from_square is None:
             if piece is None or piece.color != board.turn:
-                self._speak_gesture_text(description + " Choose a piece belonging to the side to move.")
+                self._speak_gesture_text(description)
                 return
             self._variation_from_square = square
             self.board.set_selected_square(square)
-            self._speak_gesture_text(description + " Selected. Choose a destination and press Enter.")
+            self._speak_gesture_text(f"Selected {chess.square_name(square)}.")
             return
         moves = [move for move in board.legal_moves
                  if move.from_square == self._variation_from_square and move.to_square == square]
@@ -6868,11 +6854,11 @@ class GameViewerDialog(AccessibleDialog):
             if piece is not None and piece.color == board.turn:
                 self._variation_from_square = square
                 self.board.set_selected_square(square)
-                self._speak_gesture_text(description + " Selected as the new source square.")
+                self._speak_gesture_text(f"Selected {chess.square_name(square)}.")
             else:
                 self._variation_from_square = None
                 self.board.set_selected_square(None)
-                self._speak_gesture_text(description + " That is not a legal destination. Selection cleared.")
+                self._speak_gesture_text("Illegal destination. Selection cleared.")
             return
         move = next((candidate for candidate in moves if candidate.promotion == chess.QUEEN), moves[0])
         san = board.san(move)
@@ -9137,19 +9123,19 @@ class PlayStockfishFrame(AccessibleFrame):
         piece = self.board_state.piece_at(square)
         if self._selected_square is None:
             if piece is None or piece.color != self.human_color:
-                self._announce(f"{description} Choose one of your own pieces first.")
+                self._announce(description)
                 return
             self._selected_square = square
-            self._announce(description + " Choose a legal destination square.")
+            self._announce(f"Selected {chess.square_name(square)}.")
             return
         candidates = [move for move in self.board_state.legal_moves
                       if move.from_square == self._selected_square and move.to_square == square]
         if not candidates:
             if piece is not None and piece.color == self.human_color:
                 self._selected_square = square
-                self._announce(description + " Selected as the new source square.")
+                self._announce(f"Selected {chess.square_name(square)}.")
             else:
-                self._announce(description + " That is not a legal destination. Selection cleared.")
+                self._announce("Illegal destination. Selection cleared.")
                 self._selected_square = None
             return
         move = next((candidate for candidate in candidates if candidate.promotion == chess.QUEEN), candidates[0])
@@ -12181,7 +12167,7 @@ class ManualRecordingDialog(AccessibleDialog):
 
     def _select_board_square(self, square, description):
         if self._view_ply != len(self._session["moves"]):
-            self._announce(description + " Return to the last position before recording a move.")
+            self._announce("Return to the last position before recording a move.")
             return
         if self._session["status"] != "recording":
             self._announce("Resume recording before entering a move.")
@@ -12190,20 +12176,20 @@ class ManualRecordingDialog(AccessibleDialog):
         piece = board.piece_at(square)
         if self.board._selected_recording_square is None:
             if piece is None or piece.color != board.turn:
-                self._announce(description + " Choose a piece of the side to move first.")
+                self._announce(description)
                 return
             self.board.set_selected_square(square)
-            self._announce(description + " Choose a legal destination square.")
+            self._announce(f"Selected {chess.square_name(square)}.")
             return
         source = self.board._selected_recording_square
         choices = [move for move in board.legal_moves if move.from_square == source and move.to_square == square]
         if not choices:
             if piece is not None and piece.color == board.turn:
                 self.board.set_selected_square(square)
-                self._announce(description + " Selected as the new source square.")
+                self._announce(f"Selected {chess.square_name(square)}.")
             else:
                 self.board.set_selected_square(None)
-                self._announce(description + " That is not a legal destination. Selection cleared.")
+                self._announce("Illegal destination. Selection cleared.")
             return
         move = next((candidate for candidate in choices if candidate.promotion == chess.QUEEN), choices[0])
         try:
@@ -14951,7 +14937,7 @@ class LessonPracticeDialog(AccessibleDialog):
                 return
             self.source_square = square
             self.board.set_selected_square(square)
-            self._announce(f"Selected {chess.square_name(square)}. Select a destination square.")
+            self._announce(f"Selected {chess.square_name(square)}.")
             return
         source, self.source_square = self.source_square, None
         self.board.set_selected_square(None)
