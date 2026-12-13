@@ -13,15 +13,15 @@ jobs:
   source-and-package:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.11"
-      - uses: actions/cache@v4
+      - uses: actions/cache@v5
         with:
           path: build/voice-cache
           key: voice-models-piper-hfc-female-medium-v1-vosk-small-en-us-0.15
-      - uses: actions/cache@v4
+      - uses: actions/cache@v5
         with:
           path: |
             build/maia3/venv
@@ -32,7 +32,7 @@ jobs:
       - run: python -m compileall -q src tools
       - run: pwsh -File tools/build_maia3_uci.ps1
       - run: python tools/build_standalone.py
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: chess-assistant-windows-x64-${{ github.sha }}
           path: dist/ChessAssistant-*-windows-x64.zip
