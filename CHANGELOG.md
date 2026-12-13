@@ -7,6 +7,11 @@ Notable changes to Chess Assistant are recorded here.
 - Release the shared Lichess HTTP request lock while live game and broadcast streams wait for updates, so other Lichess integrations remain responsive; add concurrent-request regression coverage.
 - Add the integrations and reliability audit with live-service, packaged-runtime, and large-library verification results and remaining validation limits.
 
+## 0.4.10 - 2026-12-14
+
+- Expand the game library with saved and reusable filter sets, explicit player-name aliases and dossiers, local continuation-tree results, and background searches for main-line chess motifs; add a SQLite migration and regression tests.
+- Add Board Editor FEN/PGN paste support and load actions to the board and Ctrl+K palette.
+
 ## 0.4.9 - 2026-12-13
 
 - Add selectable local UCI and Lichess registered cloud-engine analysis. The app tests remote engines before connecting and stores their client secret in Windows Credential Manager.

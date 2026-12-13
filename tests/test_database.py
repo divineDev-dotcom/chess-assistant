@@ -22,6 +22,60 @@ def test_import_stores_game_moves_and_positions(tmp_path):
     db.close()
 
 
+def test_player_dossier_combines_explicit_aliases_and_reports_results(tmp_path):
+    db = GameDatabase(tmp_path / "player-dossier.sqlite3")
+    db.import_game(parse_pgn(
+        '[Event "One"]\n[White "Magnus Carlsen"]\n[Black "Alpha"]\n'
+        '[WhiteElo "2800"]\n[Date "2025.03.01"]\n[Result "1-0"]\n[Opening "Ruy Lopez"]\n\n1. e4 1-0'
+    ))
+    db.import_game(parse_pgn(
+        '[Event "Two"]\n[White "MC"]\n[Black "Beta"]\n'
+        '[WhiteElo "2810"]\n[Date "2026.02.01"]\n[Result "0-1"]\n[Opening "Sicilian Defense"]\n\n1. d4 0-1'
+    ))
+    db.set_player_aliases("Magnus Carlsen", ["MC"])
+    profile = db.get_player_dossier("Magnus Carlsen")
+    assert profile["totals"] == {"games": 2, "wins": 1, "losses": 1}
+    assert profile["score_percent"] == 50
+    assert profile["average_rating"] == 2805
+    assert {row["year"] for row in profile["years"]} == {"2025", "2026"}
+    assert {row["opponent"] for row in profile["opponents"]} == {"Alpha", "Beta"}
+    db.close()
+
+
+def test_player_aliases_reject_conflicts_and_saved_searches_validate_and_persist(tmp_path):
+    db = GameDatabase(tmp_path / "saved-searches.sqlite3")
+    db.set_player_aliases("Player A", ["A. Player"])
+    with pytest.raises(ValueError, match="already an alias"):
+        db.set_player_aliases("Player B", ["A. Player"])
+    db.import_game(parse_pgn(PGN))
+    search_id = db.save_library_search("Alice wins", {"query": "Alice", "result": "1-0"})
+    assert db.get_library_saved_searches() == [{
+        "id": search_id, "name": "Alice wins", "query": {"query": "Alice", "result": "1-0"}
+    }]
+    with pytest.raises(ValueError, match="valid chess game result"):
+        db.save_library_search("Bad filter", {"result": "1-0 OR 1=1"})
+    db.delete_library_saved_search(search_id)
+    assert db.get_library_saved_searches() == []
+    db.close()
+
+
+def test_opening_reference_tree_and_move_motif_search_use_indexed_mainlines(tmp_path):
+    db = GameDatabase(tmp_path / "library-research.sqlite3")
+    game_id = db.import_game(parse_pgn(
+        '[Event "Motif"]\n[White "Alice"]\n[Black "Bob"]\n[Date "2026.05.01"]\n'
+        '[Result "1-0"]\n\n1. e4 d5 2. exd5 Qxd5 3. Nc3 Qe5+ 1-0'
+    ))
+    tree = db.position_move_tree(chess.STARTING_FEN)
+    assert tree[0]["san"] == "e4"
+    assert tree[0]["games"] == 1
+    assert db.search_game_motifs("capture", player="Alice")[0]["san"] == "exd5"
+    checks = db.search_game_motifs("check")
+    assert [(item["san"], item["id"]) for item in checks] == [("Qe5+", game_id)]
+    assert db.search_game_motifs("promotion") == []
+    assert db.search_game_motifs("capture", player="Nobody") == []
+    db.close()
+
+
 def test_import_is_idempotent_for_same_game(tmp_path):
     db = GameDatabase(tmp_path / "games.sqlite3")
     game = parse_pgn(PGN)
@@ -412,7 +466,7 @@ def test_existing_schema_v1_migrates(tmp_path):
     """)
     connection.close()
     db = GameDatabase(path)
-    assert db.connection.execute("PRAGMA user_version").fetchone()[0] == 14
+    assert db.connection.execute("PRAGMA user_version").fetchone()[0] == 15
     columns = {row["name"] for row in db.connection.execute("PRAGMA table_info(games)")}
     assert "initial_fen" in columns
     assert db.connection.execute(
@@ -433,7 +487,7 @@ def test_schema_v2_migrates_to_coaching_tables(tmp_path):
     """)
     connection.close()
     db = GameDatabase(path)
-    assert db.connection.execute("PRAGMA user_version").fetchone()[0] == 14
+    assert db.connection.execute("PRAGMA user_version").fetchone()[0] == 15
     assert db.connection.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='analysis_candidates'").fetchone()
     assert db.connection.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='move_reviews'").fetchone()
     db.close()
@@ -449,7 +503,7 @@ def test_schema_v3_migrates_to_move_reviews(tmp_path):
     db.connection.execute("PRAGMA user_version=3")
     db.close()
     upgraded = GameDatabase(path)
-    assert upgraded.connection.execute("PRAGMA user_version").fetchone()[0] == 14
+    assert upgraded.connection.execute("PRAGMA user_version").fetchone()[0] == 15
     assert upgraded.connection.execute(
         "SELECT name FROM sqlite_master WHERE type='table' AND name='move_reviews'"
     ).fetchone()
@@ -465,7 +519,7 @@ def test_schema_v4_migrates_to_recording_sessions(tmp_path):
     db.connection.execute("PRAGMA user_version=4")
     db.close()
     upgraded = GameDatabase(path)
-    assert upgraded.connection.execute("PRAGMA user_version").fetchone()[0] == 14
+    assert upgraded.connection.execute("PRAGMA user_version").fetchone()[0] == 15
     assert upgraded.get_open_recordings() == []
     upgraded.close()
 
@@ -477,7 +531,7 @@ def test_schema_v5_migrates_to_repertoire_storage(tmp_path):
     db.connection.execute("PRAGMA user_version=5")
     db.close()
     upgraded = GameDatabase(path)
-    assert upgraded.connection.execute("PRAGMA user_version").fetchone()[0] == 14
+    assert upgraded.connection.execute("PRAGMA user_version").fetchone()[0] == 15
     assert upgraded.connection.execute(
         "SELECT name FROM sqlite_master WHERE type='table' AND name='repertoire_entries'"
     ).fetchone()

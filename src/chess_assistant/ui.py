@@ -1376,6 +1376,8 @@ def _board_palette_commands(owner, *, coach_setup=None):
         ("Cancel full-game analysis", "_cancel_whole_game_analysis", (None,), "Stop the running whole-game analysis."),
         ("Undo local move", "_undo", (None,), "Undo the last move in an editable local game."),
         ("Start a new local game", "_new_game", (None,), "Start another game against the configured engine."),
+        ("Load FEN or PGN into Board Editor", "_load_position_into_editor", (None,),
+         "Replace the current editor position with a pasted FEN or one PGN game."),
         ("Save local game", "_save_game", (None,), "Save the current local game to the game library."),
         ("Start or stop voice move", "_toggle_voice_move_listening", (None,), "Use push-to-talk to enter a legal move by voice."),
         ("Close local engine game", "_close", (None,), "Close the local game board."),
@@ -1503,6 +1505,8 @@ def _board_palette_commands(owner, *, coach_setup=None):
                     enabled = bool(shortcut_database.get_coaching_sessions(game["id"]))
                 except (AttributeError, KeyError, RuntimeError, sqlite3.Error):
                     enabled = False
+        elif method_name == "_load_position_into_editor":
+            enabled = bool(getattr(owner, "_position_editor_mode", False))
         elif method_name == "_request_close":
             enabled = not bool(getattr(owner, "_busy", False))
         elif method_name == "_cancel_whole_game_analysis":
@@ -1749,6 +1753,15 @@ def _board_palette_commands(owner, *, coach_setup=None):
             and getattr(owner, "_board", None) is not None
             and callable(getattr(live_frame, "dispatch_game_action", None))):
         live_database = live_frame.database
+        live_snapshot = live_frame._live_game_snapshot or {}
+        live_assistance = (
+            live_frame._lichess_monitor_stop is not None
+            and live_snapshot.get("is_account_player") is False
+            and live_snapshot.get("feed_mode") in {"public_delayed", "broadcast"}
+        )
+        live_engine_actions = (live_assistance
+                               and _spectator_analysis_enabled(live_database)
+                               and _analysis_engine_configured(live_database))
         live_specs = (
             ("Analyze live position", "_analyze_position", "Queue Stockfish analysis for the verified live position.", "analyze"),
             ("Speak live best move", "_gesture_announce_best_move", "Read the current live Stockfish best move and evaluation.", "best"),
@@ -1771,15 +1784,21 @@ def _board_palette_commands(owner, *, coach_setup=None):
                 "Live board", label, f"dashboard:live:{shortcut_action}", "Live games",
                 description, lambda action=action: live_frame.dispatch_game_action(action), True,
                 shortcut=shortcut,
-                enabled=live_frame._lichess_monitor_stop is not None,
+                enabled=(live_frame._lichess_monitor_stop is not None and (
+                    live_engine_actions if shortcut_action in {"analyze", "best", "candidates", "evaluation"}
+                    else live_assistance if shortcut_action == "coach"
+                    else shortcut_action in {"position", "status", "opening"}
+                )),
             ))
         for label, action, description, shortcut_action in (
             ("Read last live move", None, "Announce the most recently verified live move.", "last_move"),
             ("Browse local move tree here", "tree", "Read moves and results from your imported games at this live position.", "tree"),
             (("Turn live AI commentary off" if live_frame._live_commentary_item.IsChecked()
-              else "Turn live AI commentary on"), "commentary", "Turn commentary for verified live moves on or off.", "review_commentary"),
+              else "Turn live AI commentary on"), "commentary", "Turn commentary for verified spectator games and broadcasts on or off.", "review_commentary"),
             ("Flip live board", "flip", "Reverse the dashboard live-board orientation.", "flip"),
         ):
+            if action == "commentary" and not live_assistance:
+                continue
             configured = live_database.get_setting(
                 f"keyboard.board.{shortcut_action}", BOARD_SHORTCUT_DEFAULTS[shortcut_action]
             )
@@ -1804,6 +1823,9 @@ def _board_palette_commands(owner, *, coach_setup=None):
                         return "Opened the local move tree for the live position."
                     return "The live position is not verified yet."
                 if action == "commentary":
+                    if (snapshot.get("is_account_player") is not False
+                            or snapshot.get("feed_mode") not in {"public_delayed", "broadcast"}):
+                        return "AI commentary is available only for verified spectator games and broadcasts."
                     live_frame._live_commentary_item.Check(not live_frame._live_commentary_item.IsChecked())
                     live_frame._toggle_live_commentary(None)
                     return "Toggled live AI commentary."
@@ -2512,6 +2534,11 @@ def _window_palette_commands(frame, owner):
     # including the library (where there is no visible board object to inspect).
     if not getattr(owner, "_watch_live", False):
         active = frame._lichess_monitor_stop is not None
+        live_snapshot = frame._live_game_snapshot or {}
+        live_assistance = (active and live_snapshot.get("is_account_player") is False
+                           and live_snapshot.get("feed_mode") in {"public_delayed", "broadcast"})
+        live_engine_actions = (live_assistance and _spectator_analysis_enabled(frame.database)
+                               and _analysis_engine_configured(frame.database))
         live_specs = (
             ("Analyze monitored live position", "_analyze_position", "Queue Stockfish for the current verified monitored position.", "analyze"),
             ("Speak monitored best move", "_gesture_announce_best_move", "Read the current live Stockfish best move and evaluation.", "best"),
@@ -2533,13 +2560,22 @@ def _window_palette_commands(frame, owner):
             commands.append(CommandPaletteEntry(
                 "Monitored live game", label, f"monitor:live:{shortcut_action}", "Live games",
                 description, lambda action=action: frame.dispatch_game_action(action), True,
-                enabled=active, shortcut=shortcut,
+                enabled=(active and (
+                    live_engine_actions if shortcut_action in {"analyze", "best", "candidates", "evaluation"}
+                    else live_assistance if shortcut_action == "coach"
+                    else shortcut_action in {"position", "status", "opening"}
+                )),
+                shortcut=shortcut,
             ))
         for label, action, description, shortcut_action in (
             ("Read monitored last move", "last_move", "Announce the most recent verified live move.", "last_move"),
             ("Browse local move tree for monitor", "tree", "Read imported-game frequencies at the monitored position.", "tree"),
-            ("Toggle monitored AI commentary", "commentary", "Turn AI commentary for monitored live moves on or off.", "review_commentary"),
+            (("Turn monitored live AI commentary off" if frame._live_commentary_item.IsChecked()
+              else "Turn monitored live AI commentary on"), "commentary",
+             "Toggle commentary for a verified spectator game or broadcast.", "review_commentary"),
         ):
+            if action == "commentary" and not live_assistance:
+                continue
             configured = frame.database.get_setting(
                 f"keyboard.board.{shortcut_action}", BOARD_SHORTCUT_DEFAULTS[shortcut_action]
             )
@@ -2563,6 +2599,9 @@ def _window_palette_commands(frame, owner):
                         _show_local_move_tree(owner, frame.database, fen)
                         return "Opened the local move tree for the monitored position."
                     return "The monitored position is not verified yet."
+                if (snapshot.get("is_account_player") is not False
+                        or snapshot.get("feed_mode") not in {"public_delayed", "broadcast"}):
+                    return "AI commentary is available only for verified spectator games and broadcasts."
                 frame._live_commentary_item.Check(not frame._live_commentary_item.IsChecked())
                 frame._toggle_live_commentary(None)
                 return "Toggled monitored live AI commentary."
@@ -2679,6 +2718,11 @@ def _command_palette_context(owner, main_frame):
     if snapshot:
         rows.extend((f"Live game: {snapshot.get('white') or 'Unknown'} versus {snapshot.get('black') or 'Unknown'}",
                      f"Live status: {snapshot.get('status') or 'in progress'}"))
+        if snapshot.get("is_account_player") is True:
+            rows.append("Live assistance: Stockfish, AI coaching, and commentary are disabled for your own active online game.")
+        elif (snapshot.get("is_account_player") is False
+              and snapshot.get("feed_mode") in {"public_delayed", "broadcast"}):
+            rows.append("Live assistance: spectator analysis and commentary are available when enabled in settings.")
         player_color = snapshot.get("player_color")
         if player_color in {"white", "black"}:
             rows.append(f"Your side: {player_color.title()}" +
@@ -2847,11 +2891,9 @@ def _command_palette_context(owner, main_frame):
         live_commentary = database.get_setting("ai.live_commentary_enabled", "false").casefold() == "true"
         live_announcements = _live_announcements_enabled(database)
         spectator_engine = _spectator_analysis_enabled(database)
-        own_game_engine = _own_game_analysis_enabled(database)
         rows.append("Live AI commentary: " + ("on" if live_commentary else "off"))
         rows.append("Live move announcements: " + ("on" if live_announcements else "off"))
         rows.append("Spectator Stockfish analysis: " + ("on" if spectator_engine else "off"))
-        rows.append("Own-game Stockfish advice: " + ("on" if own_game_engine else "off"))
         selected = getattr(main_frame, "_selected_game_ids", None)
         if callable(selected):
             count = len(selected())
@@ -2867,11 +2909,6 @@ def _spectator_analysis_enabled(database: GameDatabase) -> bool:
         "engine.spectator_analysis",
         database.get_setting("lichess.spectator_engine_analysis", "false"),
     ) == "true"
-
-
-def _own_game_analysis_enabled(database: GameDatabase) -> bool:
-    """Own-game advice is a separate, explicit user opt-in."""
-    return database.get_setting("engine.own_game_analysis", "false") == "true"
 
 
 def _live_announcements_enabled(database: GameDatabase) -> bool:
@@ -3262,12 +3299,9 @@ class ChessFrame(AccessibleFrame):
         spectator_enabled = _spectator_analysis_enabled(self.database)
         self._spectator_analysis_item.Check(spectator_enabled)
         self._spectator_analysis_item.Enable(_analysis_engine_configured(self.database))
-        self._own_game_analysis_item = live_menu.AppendCheckItem(
-            wx.ID_ANY, "Stockfish advice in my verified live games (off by default)"
+        self._live_commentary_item = live_menu.AppendCheckItem(
+            wx.ID_ANY, "AI commentary for local and spectator live moves"
         )
-        self._own_game_analysis_item.Check(_own_game_analysis_enabled(self.database))
-        self._own_game_analysis_item.Enable(_analysis_engine_configured(self.database))
-        self._live_commentary_item = live_menu.AppendCheckItem(wx.ID_ANY, "AI commentary for every live move")
         self._live_commentary_item.Check(self.database.get_setting("ai.live_commentary_enabled", "false").casefold() == "true")
         self._live_announcements_item = live_menu.AppendCheckItem(wx.ID_ANY, "Announce live game updates")
         self._live_announcements_item.Check(_live_announcements_enabled(self.database))
@@ -3305,6 +3339,11 @@ class ChessFrame(AccessibleFrame):
         self._database_maintenance_item = library_menu.Append(wx.ID_ANY, "Check and maintain game library…")
         history_item = library_menu.Append(wx.ID_ANY, "Historical statistics…")
         opening_item = library_menu.Append(wx.ID_ANY, "Opening performance from saved games…")
+        dossier_item = library_menu.Append(wx.ID_ANY, "Player dossier and name aliases…")
+        save_search_item = library_menu.Append(wx.ID_ANY, "Save current library search…")
+        load_search_item = library_menu.Append(wx.ID_ANY, "Load saved library search…")
+        delete_search_item = library_menu.Append(wx.ID_ANY, "Delete saved library search…")
+        motif_item = library_menu.Append(wx.ID_ANY, "Search games by move motif…")
         board_editor_item = library_menu.Append(wx.ID_ANY, "Open position board editor…")
         teach_item = study_menu.Append(wx.ID_ANY, "Teach me: guided chess lessons…")
         study_resources_item = study_menu.Append(wx.ID_ANY, "Study tools: Lichess puzzles, Masters, and chess books…\tCtrl+Shift+L")
@@ -3336,7 +3375,6 @@ class ChessFrame(AccessibleFrame):
         self.Bind(wx.EVT_MENU, self._start_lichess_monitor, self._lichess_monitor_item)
         self.Bind(wx.EVT_MENU, self._stop_lichess_monitor, self._lichess_monitor_stop_item)
         self.Bind(wx.EVT_MENU, self._toggle_spectator_analysis, self._spectator_analysis_item)
-        self.Bind(wx.EVT_MENU, self._toggle_own_game_analysis, self._own_game_analysis_item)
         self.Bind(wx.EVT_MENU, self._toggle_live_commentary, self._live_commentary_item)
         self.Bind(wx.EVT_MENU, self._toggle_live_announcements, self._live_announcements_item)
         self.Bind(wx.EVT_MENU, self._cancel_postgame_review, self._postgame_review_stop_item)
@@ -3366,6 +3404,11 @@ class ChessFrame(AccessibleFrame):
         self._history_stats_item = history_item
         self.Bind(wx.EVT_MENU, self._show_historical_stats, history_item)
         self.Bind(wx.EVT_MENU, self._show_opening_explorer, opening_item)
+        self.Bind(wx.EVT_MENU, self._show_player_dossier, dossier_item)
+        self.Bind(wx.EVT_MENU, self._save_library_search, save_search_item)
+        self.Bind(wx.EVT_MENU, self._load_library_search, load_search_item)
+        self.Bind(wx.EVT_MENU, self._delete_library_search, delete_search_item)
+        self.Bind(wx.EVT_MENU, self._search_library_motif, motif_item)
         self.Bind(wx.EVT_MENU, self._open_board_editor, board_editor_item)
         self.Bind(wx.EVT_MENU, self._show_study_resources, study_resources_item)
         self.Bind(wx.EVT_MENU, self._show_saved_repertoire, saved_repertoire_item)
@@ -3598,11 +3641,7 @@ class ChessFrame(AccessibleFrame):
             if clocks:
                 lines.append("Last streamed clock values: " + "; ".join(clocks) + ".")
             if live_game.get("is_account_player") is True:
-                own_enabled = _own_game_analysis_enabled(self.database)
-                lines.append("Your account is a player in this game. Own-game Stockfish advice is "
-                             + ("enabled." if own_enabled else "disabled in the Live Games menu."))
-                if own_enabled:
-                    lines.extend(_dashboard_spectator_analysis(live_game, "Your game"))
+                lines.append("Your account is a player in this game. Live engine advice is unavailable during your active game.")
             elif live_game.get("is_account_player") is False:
                 enabled = _spectator_analysis_enabled(self.database)
                 lines.append("Verified spectator game. Stockfish analysis is " + ("enabled." if enabled else "disabled in Settings."))
@@ -3786,7 +3825,8 @@ class ChessFrame(AccessibleFrame):
             except (AttributeError, RuntimeError):
                 pass
         self.announce_to_screen_reader(
-            "Live AI commentary enabled for monitored and local game moves." if enabled
+            "Live AI commentary is enabled for local games and verified spectator games or broadcasts. "
+            "It is disabled for your own active online game." if enabled
             else "Live AI commentary disabled."
         )
 
@@ -4439,8 +4479,6 @@ class ChessFrame(AccessibleFrame):
             self._engine_probe_item.Enable(True)
             if hasattr(self, "_spectator_analysis_item"):
                 self._spectator_analysis_item.Enable(True)
-            if hasattr(self, "_own_game_analysis_item"):
-                self._own_game_analysis_item.Enable(True)
         self.database.set_setting("engine.identity", json.dumps(info["identity"], ensure_ascii=False))
         self.database.set_setting("engine.uci_options", json.dumps(info["options"], ensure_ascii=False))
         identity = info["identity"]
@@ -4502,7 +4540,7 @@ class ChessFrame(AccessibleFrame):
         self.announce_to_screen_reader(self.status.GetLabel())
 
     def _open_board_editor(self, _event=None, *, initial_fen=None, initial_moves_san=()):
-        """Open the shared editable engine board from the starting position or a validated FEN."""
+        """Open the shared editable engine board from a legal FEN or one PGN game."""
         engine_path = self.database.get_setting("engine.path", "") or ""
         if not _analysis_engine_configured(self.database):
             message = "Select a local UCI engine or connect a cloud engine in Settings → Engine & analysis before opening the position board."
@@ -4514,7 +4552,7 @@ class ChessFrame(AccessibleFrame):
             try:
                 if dialog.ShowModal() != wx.ID_OK:
                     return
-                initial_fen = dialog.get_fen()
+                initial_fen, initial_moves_san = dialog.get_position()
             except (ValueError, TypeError) as exc:
                 wx.MessageBox(str(exc), "Invalid board position", wx.OK | wx.ICON_ERROR, self)
                 return
@@ -4641,34 +4679,17 @@ class ChessFrame(AccessibleFrame):
         if enabled:
             self.announce_to_screen_reader(message)
 
-    def _toggle_own_game_analysis(self, _event, *, persist=True):
-        enabled = self._own_game_analysis_item.IsChecked()
-        if enabled and not _analysis_engine_configured(self.database):
-            self._own_game_analysis_item.Check(False)
-            wx.MessageBox("Set a Stockfish executable before enabling live-game advice.",
-                          "Stockfish required", wx.OK | wx.ICON_INFORMATION, self)
-            return
-        if persist:
-            self.database.set_setting("engine.own_game_analysis", str(enabled).lower())
-        if not enabled:
-            if self._spectator_analysis_active is not None:
-                self._spectator_analysis_active[1].set()
-            if self._live_game_snapshot is not None and self._live_game_snapshot.get("is_account_player") is True:
-                self._live_game_snapshot.pop("spectator_analysis", None)
-        message = ("Own-game Stockfish advice enabled for verified live positions. Turn it off from the Live Games menu whenever you like."
-                   if enabled else "Own-game Stockfish advice disabled.")
-        self._on_lichess_stream_announcement(message)
-        snapshot = self._live_game_snapshot
-        if snapshot and snapshot.get("is_account_player") is True:
-            self._queue_spectator_analysis(snapshot, force=True)
-
     def _queue_spectator_analysis(self, snapshot, *, source="lichess", force=False):
         own_game = snapshot.get("is_account_player") is True
-        enabled = _own_game_analysis_enabled(self.database) if own_game else _spectator_analysis_enabled(self.database)
+        if own_game:
+            active = self._spectator_analysis_active
+            if active is not None and active[0][0] == source:
+                active[1].set()
+            return
+        enabled = not own_game and _spectator_analysis_enabled(self.database)
         allowed = (self._lichess_monitor_stop is not None and not self._lichess_monitor_stop.is_set()
-                   and ((own_game and snapshot.get("feed_mode") == "realtime")
-                        or (not own_game and snapshot.get("is_account_player") is False
-                            and snapshot.get("feed_mode") in {"public_delayed", "broadcast"})))
+                   and not own_game and snapshot.get("is_account_player") is False
+                   and snapshot.get("feed_mode") in {"public_delayed", "broadcast"})
         if not enabled or not allowed or not snapshot.get("fen") or self._spectator_analysis_stop.is_set():
             return
         if not force:
@@ -4709,9 +4730,8 @@ class ChessFrame(AccessibleFrame):
                     except queue.Empty:
                         continue
                     snapshot = self._live_game_snapshot or {}
-                    enabled = (_own_game_analysis_enabled(self.database)
-                               if snapshot.get("is_account_player") is True
-                               else _spectator_analysis_enabled(self.database))
+                    enabled = (snapshot.get("is_account_player") is False
+                               and _spectator_analysis_enabled(self.database))
                     if not enabled:
                         continue
                     cancel = threading.Event()
@@ -4767,11 +4787,10 @@ class ChessFrame(AccessibleFrame):
     def _finish_spectator_analysis(self, source, fen, game_id, candidates):
         snapshot = self._live_game_snapshot or {}
         own_game = snapshot.get("is_account_player") is True
-        enabled = _own_game_analysis_enabled(self.database) if own_game else _spectator_analysis_enabled(self.database)
+        enabled = not own_game and _spectator_analysis_enabled(self.database)
         allowed = (self._lichess_monitor_stop is not None and not self._lichess_monitor_stop.is_set()
-                   and ((own_game and snapshot.get("feed_mode") == "realtime")
-                        or (not own_game and snapshot.get("is_account_player") is False
-                            and snapshot.get("feed_mode") in {"public_delayed", "broadcast"})))
+                   and not own_game and snapshot.get("is_account_player") is False
+                   and snapshot.get("feed_mode") in {"public_delayed", "broadcast"})
         if (self._closing or self.IsBeingDeleted() or not enabled
                 or not allowed or snapshot.get("fen") != fen or snapshot.get("game_id") != game_id or not candidates):
             return
@@ -4814,7 +4833,7 @@ class ChessFrame(AccessibleFrame):
             if self._queue_ai_commentary(pending_commentary):
                 snapshot.pop("_pending_ai_commentary", None)
                 snapshot["last_ai_commentary"] = "AI commentary is using matching Stockfish analysis."
-        source_label = "Your live game Stockfish" if own_game else "Spectator Stockfish"
+        source_label = "Spectator Stockfish"
         snapshot["analysis_label"] = source_label
         move_quality = ""
         context = snapshot.get("_move_quality_context")
@@ -4877,8 +4896,7 @@ class ChessFrame(AccessibleFrame):
         if dialog.ShowModal() != wx.ID_OK:
             dialog.Destroy()
             return
-        (game_ref, record_own_game, analyze_after_game,
-         realtime, record_broadcast_game) = dialog.get_values()
+        (game_ref, analyze_after_game, realtime) = dialog.get_values()
         dialog.Destroy()
         announcement_mode = self.database.get_setting("lichess.live_announcement_mode", "every_move")
         if realtime and not token:
@@ -4910,14 +4928,6 @@ class ChessFrame(AccessibleFrame):
             wx.MessageBox("Broadcast games use the broadcast stream. Turn off the Board API real-time option.",
                           "Lichess broadcast", wx.OK | wx.ICON_INFORMATION, self)
             return
-        if record_broadcast_game and not broadcast_ref:
-            wx.MessageBox("Enter an individual Lichess broadcast game URL to record its completed PGN.",
-                          "Broadcast recording", wx.OK | wx.ICON_INFORMATION, self)
-            return
-        if broadcast_ref and record_own_game:
-            wx.MessageBox("Choose either recording your own Lichess game or recording this broadcast game, not both.",
-                          "Broadcast recording", wx.OK | wx.ICON_INFORMATION, self)
-            return
         if not game_id and not token:
             wx.MessageBox("Enter a Lichess game URL or save an API token to detect your active game.",
                           "Lichess game required", wx.OK | wx.ICON_INFORMATION, self)
@@ -4935,7 +4945,9 @@ class ChessFrame(AccessibleFrame):
             "move_count": 0,
             "status": "Connecting",
             "feed_mode": "broadcast" if broadcast_ref else "realtime" if realtime else "public_delayed",
-            "is_account_player": False if broadcast_ref else None,
+            # Do not enable engine analysis until player identities have been
+            # checked against the configured name and authenticated token owner.
+            "is_account_player": None,
         }
         self._lichess_monitor_item.Enable(False)
         self._lichess_monitor_stop_item.Enable(True)
@@ -4944,8 +4956,8 @@ class ChessFrame(AccessibleFrame):
         self._on_lichess_stream_announcement(
             "Connecting to Lichess live broadcast PGN stream. A study:read token is required; no moves are submitted."
             if broadcast_ref else
-            "Connecting to Lichess authenticated real-time position stream. It only reads the game state; "
-            "it never submits moves. Own-game Stockfish advice is controlled by its separate Live Games setting."
+            "Connecting to the authenticated Lichess position stream. It only reads the game state; "
+            "it never submits moves. Your active game will be saved for review after it ends."
             if realtime else
             "Connecting to Lichess public game stream. Move updates are delayed by three moves."
         )
@@ -4959,10 +4971,19 @@ class ChessFrame(AccessibleFrame):
             pgn_moves = []
             active_game_id = game_id
             identity_announcement_sent = False
+            terminal_seen = False
+            final_result = "*"
             player_context = {"white": None, "black": None, "player_color": None, "is_account_player": None}
             recorder = None
             broadcast_recorder = None
             try:
+                token_username = None
+                if token:
+                    try:
+                        token_username = client.get_account_username()
+                    except LichessError:
+                        log.warning("Could not verify the Lichess API token owner; username matching remains active.",
+                                    exc_info=True)
                 if active_game_id is None:
                     ongoing_games = client.get_ongoing_games()
                     if not ongoing_games:
@@ -4973,10 +4994,10 @@ class ChessFrame(AccessibleFrame):
                         )
                     active_game_id = ongoing_games[0]["gameId"]
                     wx.CallAfter(self._set_live_game_id, active_game_id)
-                recorder = OwnGameRecorder(username, active_game_id) if record_own_game else None
+                recorder = OwnGameRecorder(username or token_username or "", active_game_id)
                 if broadcast_ref:
                     normalizer = BroadcastStreamNormalizer(broadcast_ref[1])
-                    broadcast_recorder = BroadcastGameRecorder(broadcast_ref[1]) if record_broadcast_game else None
+                    broadcast_recorder = BroadcastGameRecorder(broadcast_ref[1])
                     raw_events = client.stream_broadcast_games(broadcast_ref[0], stop_event)
                     def normalize_broadcast():
                         for game in raw_events:
@@ -4992,19 +5013,16 @@ class ChessFrame(AccessibleFrame):
                     stream_events = client.stream_game_events(active_game_id, stop_event)
                 for event in stream_events:
                     event["game_id"] = active_game_id
-                    received_players = stream_player_context(event, username)
+                    received_players = stream_player_context(event, username, token_username)
                     if received_players["white"] or received_players["black"]:
                         player_context = received_players
-                    if broadcast_ref:
-                        broadcast_names = {
-                            (received_players.get(color) or "").strip().casefold()
-                            for color in ("white", "black")
-                        }
-                        player_context["is_account_player"] = (
-                            True if username.strip().casefold() in broadcast_names
-                            else False if received_players.get("white") and received_players.get("black")
-                            else None
-                        )
+                    if realtime:
+                        # The authenticated Board API stream is specific to the
+                        # account's own game. Always treat it as such even if a
+                        # missing user ID prevents name-based confirmation.
+                        player_context["is_account_player"] = True
+                    elif received_players["is_account_player"] is not None:
+                        player_context["is_account_player"] = received_players["is_account_player"]
                     variant = event.get("variant")
                     if isinstance(variant, dict) and variant.get("key") not in {None, "standard"}:
                         raise LichessError("Move announcements currently support standard chess only.")
@@ -5016,6 +5034,11 @@ class ChessFrame(AccessibleFrame):
                         previous_fen = initial["fen"]
                         pgn_initial_fen = initial["fen"]
                     update = validate_game_stream_event(event, previous_fen)
+                    if previous_fen is None and update["fen"] and not update["san"]:
+                        # A public stream can join after a game has started and
+                        # omit its initialFen. Keep any partial recording legal
+                        # by treating the first verified position as its root.
+                        pgn_initial_fen = update["fen"]
                     if update["san"] and previous_fen:
                         try:
                             history_board = chess.Board(previous_fen)
@@ -5055,6 +5078,13 @@ class ChessFrame(AccessibleFrame):
                                 message = f"{mover} played {announced_move}. {side} to move."
                             wx.CallAfter(self._on_lichess_stream_announcement, message)
                     status = game_status_announcement(update["status"])
+                    if status:
+                        terminal_seen = True
+                        status_value = update["status"]
+                        status_id = status_value.get("id") if isinstance(status_value, dict) else status_value
+                        winner = event.get("winner")
+                        final_result = ("1-0" if winner == "white" else "0-1" if winner == "black"
+                                        else "1/2-1/2" if status_id in {"draw", "stalemate"} else "*")
                     live_snapshot = {
                         "game_id": active_game_id,
                         "white": player_context["white"],
@@ -5108,60 +5138,66 @@ class ChessFrame(AccessibleFrame):
                     log.exception("Lichess game monitoring failed")
                     error = f"Lichess move monitoring stopped ({type(exc).__name__})."
             finally:
-                if recorder is not None and recorder.terminal_seen and not stop_event.is_set():
+                if pgn_moves:
                     try:
-                        pgn = recorder.pgn()
-                        if recorder.identity_seen:
-                            # The official completed export carries metadata (ratings,
-                            # opening, ECO, and clock annotations) that the live stream
-                            # may omit. Keep the verified stream PGN as a fallback.
+                        pgn = (broadcast_recorder.pgn() if broadcast_recorder is not None else None)
+                        if not pgn and recorder is not None and recorder.terminal_seen:
+                            pgn = recorder.pgn()
+                        if terminal_seen and not broadcast_ref:
+                            # Prefer the full exported PGN at completion, which can
+                            # include earlier moves and official headers absent from
+                            # the live stream. Fall back to the validated moves seen.
                             try:
                                 exported = client.export_game(active_game_id)
-                                own_games, _skipped = filter_games_for_user(parse_pgns(exported), username)
-                                completed = [game for game in own_games
+                                exported_games = parse_pgns(exported)
+                                if recorder is not None and recorder.identity_seen:
+                                    exported_games, _skipped = filter_games_for_user(
+                                        exported_games, username or token_username or ""
+                                    )
+                                completed = [game for game in exported_games
                                              if game.headers.get("Result") in {"1-0", "0-1", "1/2-1/2"}]
                                 if completed:
                                     pgn = completed[0].pgn
                             except Exception:
-                                if pgn is None:
-                                    raise
-                                log.warning("Full PGN export failed; saving the verified live stream record", exc_info=True)
-                        if pgn:
-                            parsed = parse_pgns(pgn)[0]
-                            if parsed.headers.get("Result") not in {"1-0", "0-1", "1/2-1/2"}:
-                                raise LichessError("The finished game export has no final result.")
-                            saved_id = self.database.import_game(
-                                parsed, source="lichess_live", game_url=f"https://lichess.org/{active_game_id}"
-                            )
-                            wx.CallAfter(self._on_lichess_stream_announcement,
-                                         f"Your complete Lichess game was saved to the library as game {saved_id}.")
-                        else:
-                            raise LichessError("The finished game could not be verified as a complete PGN for your account.")
+                                log.warning("Full PGN export failed; saving the validated moves seen in the stream", exc_info=True)
+                        if not pgn:
+                            game = chess.pgn.Game()
+                            if pgn_initial_fen != chess.STARTING_FEN:
+                                game.setup(chess.Board(pgn_initial_fen))
+                            game.headers["Event"] = "Lichess monitored game"
+                            game.headers["Site"] = f"https://lichess.org/{active_game_id}"
+                            game.headers["GameId"] = active_game_id
+                            game.headers["White"] = player_context.get("white") or "Unknown"
+                            game.headers["Black"] = player_context.get("black") or "Unknown"
+                            game.headers["Result"] = final_result
+                            node = game
+                            for recorded_move in pgn_moves:
+                                node = node.add_variation(recorded_move)
+                            pgn = game.accept(chess.pgn.StringExporter(headers=True, variations=False, comments=False))
+                        parsed_games = parse_pgns(pgn)
+                        if not parsed_games:
+                            raise LichessError("The monitored game did not produce a readable PGN.")
+                        parsed = parsed_games[0]
+                        saved_id = self.database.import_game(
+                            parsed,
+                            source="lichess_broadcast" if broadcast_ref else "lichess_live",
+                            game_url=(f"https://lichess.org/broadcast/{broadcast_ref[0]}/{broadcast_ref[1]}"
+                                      if broadcast_ref else f"https://lichess.org/{active_game_id}"),
+                        )
+                        qualifier = "complete" if terminal_seen else "partial"
+                        wx.CallAfter(self._on_lichess_stream_announcement,
+                                     f"The {qualifier} monitored game was saved to the library as game {saved_id}. "
+                                     "Open it from the library to review or analyze it.")
                     except Exception as exc:
                         log.exception("Could not save monitored Lichess game")
                         error = f"The game stream ended, but the recording could not be saved: {exc}"
-                if broadcast_recorder is not None and not stop_event.is_set():
-                    try:
-                        pgn = broadcast_recorder.pgn()
-                        if pgn:
-                            parsed = parse_pgns(pgn)[0]
-                            saved_id = self.database.import_game(
-                                parsed, source="lichess_broadcast",
-                                game_url=f"https://lichess.org/broadcast/{broadcast_ref[0]}/{broadcast_ref[1]}",
-                            )
-                            wx.CallAfter(self._on_lichess_stream_announcement,
-                                         f"The completed broadcast game was saved to the library as game {saved_id}.")
-                        else:
-                            raise LichessError("The broadcast ended without a verified completed PGN; no partial game was saved.")
-                    except Exception as exc:
-                        log.exception("Could not save completed broadcast game")
-                        error = f"The broadcast ended, but its recording could not be saved: {exc}"
                 client.close()
                 wx.CallAfter(
                     self._finish_lichess_monitor,
                     error,
                     saved_id,
-                    analyze_after_game and saved_id is not None and error is None,
+                    (analyze_after_game and saved_id is not None and error is None
+                     and terminal_seen and player_context.get("is_account_player") is True),
                 )
 
         threading.Thread(target=monitor, name="lichess-move-monitor", daemon=True).start()
@@ -5186,20 +5222,24 @@ class ChessFrame(AccessibleFrame):
             force=bool(commentary and self._live_commentary_item.IsChecked()),
         )
         if commentary:
+            if snapshot.get("is_account_player") is True:
+                snapshot["last_ai_commentary"] = "Live AI commentary is unavailable during your active online game."
+                return
+            if (snapshot.get("is_account_player") is not False
+                    or snapshot.get("feed_mode") not in {"public_delayed", "broadcast"}):
+                snapshot["last_ai_commentary"] = "Waiting until Lichess confirms this is a spectator game."
+                return
             analysis = snapshot.get("spectator_analysis") or {}
             if analysis.get("fen") == snapshot.get("fen"):
                 commentary["engine_summary"] = analysis.get("ai_engine_summary")
                 if self._queue_ai_commentary(commentary):
                     snapshot["last_ai_commentary"] = "Commentary is being generated with Stockfish analysis."
                 return
-            own_game = snapshot.get("is_account_player") is True
-            analysis_enabled = (_own_game_analysis_enabled(self.database) if own_game
-                                else _spectator_analysis_enabled(self.database))
+            analysis_enabled = _spectator_analysis_enabled(self.database)
             analysis_allowed = (
                 self._lichess_monitor_stop is not None and not self._lichess_monitor_stop.is_set()
-                and ((own_game and snapshot.get("feed_mode") == "realtime")
-                     or (not own_game and snapshot.get("is_account_player") is False
-                         and snapshot.get("feed_mode") in {"public_delayed", "broadcast"}))
+                and snapshot.get("is_account_player") is False
+                and snapshot.get("feed_mode") in {"public_delayed", "broadcast"}
             )
             if analysis_enabled and analysis_allowed:
                 snapshot["_pending_ai_commentary"] = commentary
@@ -5207,7 +5247,7 @@ class ChessFrame(AccessibleFrame):
                 return
             commentary["engine_summary"] = (
                 "No Stockfish analysis is available for this live position. Do not claim an engine evaluation. "
-                "The user can enable the matching own-game or spectator Stockfish option in Live Games settings."
+                "Live Stockfish analysis is available for verified spectator games when enabled in Live Games settings."
             )
             if self._queue_ai_commentary(commentary):
                 snapshot["last_ai_commentary"] = "Commentary is being generated; live Stockfish analysis is off."
@@ -5242,6 +5282,8 @@ class ChessFrame(AccessibleFrame):
         self._lichess_monitor_stop_item.Enable(False)
         self._lichess_item.Enable(True)
         self._lichess_history_item.Enable(True)
+        if saved_id is not None:
+            self._refresh_games()
         if error:
             self._on_lichess_stream_announcement(f"Lichess move monitoring ended: {error}")
         else:
@@ -5475,6 +5517,122 @@ class ChessFrame(AccessibleFrame):
             return
         self._position_search_dialog = PositionSearchDialog(self, self.database)
         self._position_search_dialog.Show()
+
+    def _save_library_search(self, _event=None):
+        dialog = wx.TextEntryDialog(self, "Name this reusable search and filter set.", "Save library search")
+        try:
+            if dialog.ShowModal() != wx.ID_OK:
+                return
+            query = {"query": self.search.GetValue().strip(), **self._game_filters}
+            self.database.save_library_search(dialog.GetValue(), query)
+        except (ValueError, sqlite3.Error) as exc:
+            wx.MessageBox(str(exc), "Could not save search", wx.OK | wx.ICON_INFORMATION, self)
+            return
+        self.status.SetLabel(f"Saved library search: {dialog.GetValue().strip()}.")
+
+    def _choose_saved_search(self):
+        searches = self.database.get_library_saved_searches()
+        if not searches:
+            wx.MessageBox("Save a library search first.", "No saved searches", wx.OK | wx.ICON_INFORMATION, self)
+            return None
+        dialog = wx.SingleChoiceDialog(self, "Choose a saved library search.", "Saved library searches",
+                                       [entry["name"] for entry in searches])
+        try:
+            if dialog.ShowModal() != wx.ID_OK:
+                return None
+            return searches[dialog.GetSelection()]
+        finally:
+            dialog.Destroy()
+
+    def _load_library_search(self, _event=None):
+        try:
+            item = self._choose_saved_search()
+        except (sqlite3.Error, ValueError) as exc:
+            wx.MessageBox(str(exc), "Could not load saved searches", wx.OK | wx.ICON_ERROR, self)
+            return
+        if item is None:
+            return
+        self.search.SetValue(str(item["query"].get("query", "")))
+        self._game_filters = {key: value for key, value in item["query"].items() if key != "query"}
+        self._game_library_page = 0
+        self._refresh_games()
+        self.status.SetLabel(f"Loaded saved library search: {item['name']}.")
+
+    def _delete_library_search(self, _event=None):
+        item = self._choose_saved_search()
+        if item is None:
+            return
+        try:
+            self.database.delete_library_saved_search(item["id"])
+        except (KeyError, sqlite3.Error) as exc:
+            wx.MessageBox(str(exc), "Could not delete saved search", wx.OK | wx.ICON_ERROR, self)
+            return
+        self.status.SetLabel(f"Deleted saved library search: {item['name']}.")
+
+    def _show_player_dossier(self, _event=None):
+        selected = self._selected_game_ids()
+        default_name = ""
+        if len(selected) == 1:
+            game = self.database.get_game(selected[0])
+            if game:
+                default_name = game.get("white") or game.get("black") or ""
+        name_dialog = wx.TextEntryDialog(self, "Enter the canonical player name from your library.",
+                                         "Player dossier", default_name)
+        try:
+            if name_dialog.ShowModal() != wx.ID_OK:
+                return
+            player = name_dialog.GetValue().strip()
+        finally:
+            name_dialog.Destroy()
+        if not player:
+            return
+        existing_aliases = self.database.get_player_aliases(player)
+        alias_dialog = wx.TextEntryDialog(
+            self, "Optional: comma-separated alternate spellings or usernames. Leave blank to clear aliases.",
+            f"Name aliases for {player}", ", ".join(existing_aliases),
+        )
+        try:
+            if alias_dialog.ShowModal() == wx.ID_OK:
+                self.database.set_player_aliases(player, alias_dialog.GetValue().split(","))
+        except (ValueError, sqlite3.Error) as exc:
+            wx.MessageBox(str(exc), "Could not save aliases", wx.OK | wx.ICON_ERROR, self)
+            return
+        finally:
+            alias_dialog.Destroy()
+        try:
+            profile = self.database.get_player_dossier(player)
+        except (ValueError, sqlite3.Error) as exc:
+            wx.MessageBox(str(exc), "Player dossier unavailable", wx.OK | wx.ICON_ERROR, self)
+            return
+        totals = profile["totals"]
+        text = (f"{player}\nAliases: {', '.join(profile['aliases']) or 'none'}\n"
+                f"Games: {totals.get('games', 0)}; wins {totals.get('wins', 0)}, draws {totals.get('draws', 0)}, "
+                f"losses {totals.get('losses', 0)}, unfinished {totals.get('unfinished', 0)}. "
+                f"Score: {profile['score_percent'] if profile['score_percent'] is not None else 'unavailable'}%. "
+                f"Average recorded rating: {profile['average_rating'] or 'unknown'}.\n\n"
+                "Results by year:\n" + "\n".join(
+                    f"{item['year']}: {item.get('wins', 0)} wins, {item.get('draws', 0)} draws, "
+                    f"{item.get('losses', 0)} losses, {item['games']} games" for item in profile["years"]
+                ) + "\n\nMost played openings:\n" + "\n".join(
+                    f"{item['opening']}: {item['games']} games" for item in profile["openings"]
+                ) + "\n\nFrequent opponents:\n" + "\n".join(
+                    f"{item['opponent']}: {item['games']} games, {item.get('wins', 0)} wins, "
+                    f"{item.get('draws', 0)} draws, {item.get('losses', 0)} losses" for item in profile["opponents"]
+                ))
+        report = TextDisplayDialog(self, f"Player dossier: {player}", text)
+        try:
+            report.ShowModal()
+        finally:
+            report.Destroy()
+
+    def _search_library_motif(self, _event=None):
+        current = getattr(self, "_library_motif_dialog", None)
+        if current is not None and not current.IsBeingDeleted():
+            current.Raise()
+            current.SetFocus()
+            return
+        self._library_motif_dialog = LibraryMotifSearchDialog(self, self.database)
+        self._library_motif_dialog.Show()
 
     def _clear_game_filters(self, _event):
         self._game_filters = {}
@@ -5831,8 +5989,6 @@ class ChessFrame(AccessibleFrame):
         previous.close()
         self._spectator_analysis_item.Check(_spectator_analysis_enabled(new_database))
         self._spectator_analysis_item.Enable(_analysis_engine_configured(new_database))
-        self._own_game_analysis_item.Check(_own_game_analysis_enabled(new_database))
-        self._own_game_analysis_item.Enable(_analysis_engine_configured(new_database))
         self._refresh_games()
         self.status.SetLabel(f"Game library is now {target_path}.")
         self.announce_to_screen_reader(f"Game library changed. {health['game_count']} saved games.")
@@ -5881,8 +6037,6 @@ class ChessFrame(AccessibleFrame):
         self.search.SetValue("")
         self._spectator_analysis_item.Check(_spectator_analysis_enabled(self.database))
         self._spectator_analysis_item.Enable(_analysis_engine_configured(self.database))
-        self._own_game_analysis_item.Check(_own_game_analysis_enabled(self.database))
-        self._own_game_analysis_item.Enable(_analysis_engine_configured(self.database))
         self._refresh_games()
         self.status.SetLabel("Game library restored from backup.")
 
@@ -6206,12 +6360,6 @@ class ChessFrame(AccessibleFrame):
             return False
         live = self._live_game_snapshot or {}
         board = chess.Board(live["fen"]) if live.get("fen") else None
-        if action == "_ask_coach":
-            if board is not None:
-                self._ask_ai_about_live_position(live, board)
-            else:
-                self.announce_to_screen_reader("The live position is not verified yet; AI coaching is unavailable.")
-            return True
         if action == "_gesture_announce_position":
             if board is None:
                 self.announce_to_screen_reader("The live position is not verified yet.")
@@ -6234,17 +6382,20 @@ class ChessFrame(AccessibleFrame):
                 )
             return True
         spectator_source = live.get("feed_mode") in {"public_delayed", "broadcast"}
-        own_analysis_allowed = (live.get("is_account_player") is True
-                                and _own_game_analysis_enabled(self.database))
-        spectator_analysis_allowed = (live.get("is_account_player") is False and spectator_source
-                                      and _spectator_analysis_enabled(self.database))
-        if own_analysis_allowed or spectator_analysis_allowed:
+        verified_spectator = live.get("is_account_player") is False and spectator_source
+        spectator_analysis_allowed = verified_spectator and _spectator_analysis_enabled(self.database)
+        if verified_spectator and action == "_ask_coach":
+            if board is not None:
+                self._ask_ai_about_live_position(live, board)
+            else:
+                self.announce_to_screen_reader("The live spectator position is not verified yet; AI coaching is unavailable.")
+            return True
+        if spectator_analysis_allowed:
             analysis = live.get("spectator_analysis", {})
             if action == "_analyze_position":
                 if board is not None:
                     self._queue_spectator_analysis(live, force=True)
-                    label = "Own-game" if own_analysis_allowed else "Spectator"
-                    self.announce_to_screen_reader(f"{label} Stockfish analysis queued for the current verified position.")
+                    self.announce_to_screen_reader("Spectator Stockfish analysis queued for the current verified position.")
                 else:
                     self.announce_to_screen_reader("The live spectator position is not verified yet.")
                 return True
@@ -6291,10 +6442,11 @@ class ChessFrame(AccessibleFrame):
             "_analyze_position", "_ask_coach", "_gesture_announce_best_move",
             "_gesture_announce_evaluation", "_gesture_announce_candidates", "_gesture_announce_opening",
         }:
-            self.announce_to_screen_reader(
-                "Live engine analysis needs a verified position and its matching Stockfish setting enabled in Live Games. "
-                "Spectator analysis and own-game advice have separate switches."
-            )
+            message = ("Live engine and AI move advice are available only for verified spectator games and broadcasts. "
+                       "Your own active online game is saved for post-game analysis.")
+            if live.get("is_account_player") is False and not _spectator_analysis_enabled(self.database):
+                message = "Enable Stockfish analysis for verified spectator positions in Settings → Lichess & live."
+            self.announce_to_screen_reader(message)
             return True
         return False
 
@@ -6998,6 +7150,7 @@ class GameViewerDialog(AccessibleDialog):
         metadata = f"{white} versus {black}. {game.get('result', '*')}. {game.get('date') or 'Date unknown'}. {game.get('opening') or 'Opening unknown'}."
         root.Add(wx.StaticText(panel, label=metadata), 0, wx.ALL | wx.EXPAND, 8)
         body = wx.BoxSizer(wx.HORIZONTAL)
+        self._body_sizer = body
         moves_column = wx.BoxSizer(wx.VERTICAL)
         self.move_counter = wx.StaticText(panel, label="Starting position · 0 moves")
         self.move_counter.SetName("Current move number and position count")
@@ -7062,6 +7215,7 @@ class GameViewerDialog(AccessibleDialog):
         commentary_page.SetSizer(commentary_sizer)
         root.Add(self.analysis_tabs, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.TOP, 8)
         controls = wx.FlexGridSizer(rows=2, cols=2, vgap=4, hgap=8)
+        self._controls_sizer = controls
         controls.AddGrowableCol(0, 1)
         controls.AddGrowableCol(1, 1)
         analysis_group = wx.StaticBoxSizer(wx.VERTICAL, panel, "Analyze this position")
@@ -7202,10 +7356,34 @@ class GameViewerDialog(AccessibleDialog):
         panel.SetSizer(root)
         self.move_list.SetSelection(0)
         self._announce_position(0)
-        self.board.squares[self.board._cursor_square].SetFocus()
+        self._game_view_mode = "actions"
         self.Bind(wx.EVT_CLOSE, self._mark_closing)
         self.Bind(wx.EVT_CHAR_HOOK, self._on_board_shortcut)
+        wx.CallAfter(self._set_game_view, "board", announce=False)
         wx.CallAfter(self._auto_analyze_loaded_game)
+
+    def _set_game_view(self, view, *, announce=True):
+        """Switch between a board-first layout and the review action workspace."""
+        if view not in {"board", "actions"} or self._closing or self.IsBeingDeleted():
+            return
+        show_actions = view == "actions"
+        self._game_view_mode = view
+        # The left move list, analysis tabs, and action groups are useful on
+        # demand; hiding them gives the visual board more room during replay.
+        self._body_sizer.Show(0, show_actions)
+        root = self.board.GetParent().GetSizer()
+        root.Show(self.analysis_tabs, show_actions)
+        root.Show(self._controls_sizer, show_actions)
+        root.Layout()
+        self.Layout()
+        if show_actions:
+            self.analyze_button.SetFocus()
+            message = "Actions view. Analysis and review actions are available. Press Control plus Up for the board view."
+        else:
+            self.board.squares[self.board._cursor_square].SetFocus()
+            message = "Board view. Press Control plus Down for actions."
+        if announce:
+            self._speak_gesture_text(message)
 
     def _auto_analyze_loaded_game(self):
         if self._closing or self._auto_analysis_started:
@@ -7678,11 +7856,10 @@ class GameViewerDialog(AccessibleDialog):
             self.current_engine_output.SetInsertionPoint(0)
         # Keep analysis in the replay window's read-only text area. A modal
         # message box interrupts board navigation and is awkward to review
-        # with a screen reader. Focus the output for immediate keyboard access
-        # and send a concise completion message through the accessibility API.
+        # with a screen reader. Keep the board focused; Ctrl+Down opens the
+        # actions view and its analysis text for keyboard review.
         self.live_analysis_output.SetValue("\n".join(lines))
         self.live_analysis_output.SetInsertionPoint(0)
-        self.live_analysis_output.SetFocus()
         summary = "Stockfish analysis complete. "
         if candidates:
             summary += f"Best candidate: {_spoken_move(self.database, candidates[0].san)}, {candidates[0].score}. "
@@ -8677,6 +8854,9 @@ class GameViewerDialog(AccessibleDialog):
 
     def _on_board_shortcut(self, event):
         key_code = event.GetKeyCode()
+        if event.ControlDown() and key_code in {wx.WXK_UP, wx.WXK_DOWN}:
+            self._set_game_view("board" if key_code == wx.WXK_UP else "actions")
+            return
         if key_code == wx.WXK_ESCAPE:
             self._close_dialog(None)
             return
@@ -9024,31 +9204,35 @@ class StockfishGameConfigurationDialog(AccessibleDialog):
 
 
 class PositionBoardSetupDialog(AccessibleDialog):
-    """Choose the legal position to load into the shared play and analysis board."""
+    """Paste a legal FEN or one PGN game for the shared analysis board."""
 
     def __init__(self, parent, database):
-        super().__init__(parent, title="Open board editor", size=(700, 390))
+        super().__init__(parent, title="Open board editor", size=(780, 560))
         self.database = database
         panel = wx.Panel(self)
         root = wx.BoxSizer(wx.VERTICAL)
         help_text = wx.StaticText(panel, label=(
-            "Paste a standard-chess FEN or keep the starting position. The board opens with the side to move assigned to you. "
-            "It uses the regular local-game board, including Stockfish, AI coach, move commentary, Maia, and board shortcuts."
+            "Paste a standard-chess FEN or one PGN game. A PGN loads from its starting position through its main line; "
+            "you can then continue, undo, annotate, analyze, and save it on the board. The board opens with the side "
+            "to move assigned to you and includes Stockfish, AI coach, Maia, and board shortcuts."
         ))
         help_text.SetName("How the shared position board editor works")
         help_text.Wrap(650)
         root.Add(help_text, 0, wx.ALL | wx.EXPAND, 12)
         self.fen = wx.TextCtrl(
-            panel, value=database.get_setting("board.editor.last_fen", chess.STARTING_FEN) or chess.STARTING_FEN,
-            style=wx.TE_PROCESS_ENTER,
+            panel,
+            value=(database.get_setting("board.editor.last_input", "")
+                   or database.get_setting("board.editor.last_fen", chess.STARTING_FEN)
+                   or chess.STARTING_FEN),
+            style=wx.TE_MULTILINE | wx.TE_WORDWRAP,
         )
-        self.fen.SetName("Starting position FEN for the board editor")
-        self.fen.SetHint("Paste a complete FEN, or leave the standard starting position")
-        self.fen.Bind(wx.EVT_TEXT_ENTER, self._accept)
-        root.Add(wx.StaticText(panel, label="Position FEN"), 0, wx.LEFT | wx.RIGHT | wx.TOP, 10)
-        root.Add(self.fen, 0, wx.ALL | wx.EXPAND, 10)
-        self.status = wx.StaticText(panel, label="The standard starting position is ready.")
-        self.status.SetName("FEN validation status")
+        self.fen.SetName("Paste a standard-chess FEN or one PGN game for the board editor")
+        self.fen.SetHint("Paste a complete FEN or one PGN game; leave blank for the standard starting position")
+        root.Add(wx.StaticText(panel, label="Starting position FEN or PGN game"), 0,
+                 wx.LEFT | wx.RIGHT | wx.TOP, 10)
+        root.Add(self.fen, 1, wx.ALL | wx.EXPAND, 10)
+        self.status = wx.StaticText(panel, label="Paste a FEN or PGN, or leave blank for the standard starting position.")
+        self.status.SetName("FEN or PGN validation and import status")
         root.Add(self.status, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 10)
         buttons = wx.StdDialogButtonSizer()
         start = wx.Button(panel, wx.ID_OK, "Open board editor")
@@ -9063,22 +9247,53 @@ class PositionBoardSetupDialog(AccessibleDialog):
         panel.SetSizer(root)
         self.fen.SetFocus()
 
-    def get_fen(self):
+    def get_position(self):
+        """Return the root FEN and main-line SAN moves from the pasted input."""
+        raw = self.fen.GetValue().strip()
+        if not raw:
+            return chess.STARTING_FEN, ()
+        if raw.casefold() == "startpos":
+            return chess.STARTING_FEN, ()
         try:
-            board = chess.Board(self.fen.GetValue().strip())
-        except (ValueError, TypeError) as exc:
-            raise ValueError("Enter a complete standard-chess FEN.") from exc
-        if not board.is_valid():
-            raise ValueError("This FEN is not a legal standard-chess position.")
-        return board.fen()
+            board = chess.Board(raw)
+        except (ValueError, TypeError):
+            board = None
+        if board is not None:
+            if not board.is_valid():
+                raise ValueError("This FEN is not a legal standard-chess position.")
+            return board.fen(), ()
+
+        try:
+            games = parse_pgns(raw)
+        except (ChessDataError, ValueError, TypeError) as exc:
+            raise ValueError("Paste a complete legal standard-chess FEN or one PGN game.") from exc
+        if len(games) != 1:
+            raise ValueError("Paste one PGN game at a time in the Board Editor.")
+        game = games[0]
+        if not game.sans and not raw.lstrip().startswith("["):
+            raise ValueError("Paste a complete legal standard-chess FEN or one PGN game.")
+        variant = (game.headers.get("Variant") or "standard").strip().casefold()
+        if variant not in {"standard", "chess"}:
+            raise ValueError("The Board Editor currently accepts standard-chess PGNs only.")
+        initial_fen = game.positions[0]
+        initial_board = chess.Board(initial_fen)
+        if not initial_board.is_valid():
+            raise ValueError("The PGN starting position is not a legal standard-chess position.")
+        self.status.SetLabel(f"PGN ready: {len(game.sans)} main-line move(s). The board will open at its final position.")
+        return initial_board.fen(), game.sans
+
+    def get_fen(self):
+        """Backward-compatible accessor for callers that need only the root FEN."""
+        return self.get_position()[0]
 
     def _accept(self, _event=None):
         try:
-            fen = self.get_fen()
+            fen, _moves = self.get_position()
         except ValueError as exc:
             self.status.SetLabel(str(exc))
             return
         self.database.set_setting("board.editor.last_fen", fen)
+        self.database.set_setting("board.editor.last_input", self.fen.GetValue().strip())
         self.EndModal(wx.ID_OK)
 
 
@@ -9200,7 +9415,7 @@ class PlayStockfishFrame(AccessibleFrame):
         self.engine_output.SetName(f"Automatic {self.engine_name} evaluation, candidate moves, and last move classification")
         self.engine_output.SetMinSize((-1, 56))
         root.Add(self.engine_output, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
-        buttons = wx.BoxSizer(wx.HORIZONTAL)
+        buttons = wx.WrapSizer(wx.HORIZONTAL)
         self.undo_button = wx.Button(panel, label="Undo last turn")
         self.undo_button.SetName(f"Undo the last {self.engine_name} game turn")
         self.undo_button.Bind(wx.EVT_BUTTON, self._undo)
@@ -9220,6 +9435,11 @@ class PlayStockfishFrame(AccessibleFrame):
         self.new_button.SetName(f"Start a new {self.engine_name} game")
         self.new_button.Bind(wx.EVT_BUTTON, self._new_game)
         buttons.Add(self.new_button, 0, wx.ALL, 4)
+        if self._position_editor_mode:
+            self.load_position_button = wx.Button(panel, label="Load FEN/PGN…")
+            self.load_position_button.SetName("Replace this board editor position with a pasted FEN or PGN game")
+            self.load_position_button.Bind(wx.EVT_BUTTON, self._load_position_into_editor)
+            buttons.Add(self.load_position_button, 0, wx.ALL, 4)
         self.voice_move_button = wx.Button(panel, label="Start voice move")
         self.voice_move_button.SetName("Start and stop push-to-talk voice move input for this local game")
         self.voice_move_button.SetToolTip("Click to listen, say a legal move, then click again to submit it. Ctrl+Alt+Shift+V also works as hold-to-talk.")
@@ -9311,6 +9531,8 @@ class PlayStockfishFrame(AccessibleFrame):
                 move = resolve_spoken_move(board, spoken)
                 result = (spoken, move, None)
             except Exception as exc:
+                released.set()
+                ready.set()
                 result = ("", None, str(exc))
             wx.CallAfter(self._finish_voice_move, starting_fen, result)
 
@@ -9349,7 +9571,8 @@ class PlayStockfishFrame(AccessibleFrame):
         if error:
             self._announce(f"Voice move failed: {error}")
             return
-        if move is None:
+        current_board = chess.Board(starting_fen)
+        if not isinstance(move, chess.Move) or move not in current_board.legal_moves:
             self._announce(f"I heard {spoken or 'no move'}, but could not match it to a legal move. Try saying e two to e four.")
             return
         if not self._finish_clock_move(self.board_state.turn):
@@ -9357,7 +9580,7 @@ class PlayStockfishFrame(AccessibleFrame):
         if self._local_position_analysis_cancel is not None:
             self._local_position_analysis_cancel.set()
         self._selected_square = None
-        san = self.board_state.san(move)
+        san = current_board.san(move)
         self.board_state.push(move)
         self.moves.append(move)
         self.board._cursor_square = move.to_square
@@ -9543,6 +9766,49 @@ class PlayStockfishFrame(AccessibleFrame):
             self._request_engine_move()
         else:
             self._start_local_position_analysis()
+
+    def _load_position_into_editor(self, _event=None):
+        if not self._position_editor_mode:
+            self._announce("Load FEN or PGN is available in the position Board Editor.")
+            return
+        if self._thinking:
+            self._announce(f"Wait until {self.engine_name} finishes before replacing the board position.")
+            return
+        if self._voice_listening:
+            self._announce("Stop voice input before replacing the board position.")
+            return
+        dialog = PositionBoardSetupDialog(self, self.database)
+        try:
+            if dialog.ShowModal() != wx.ID_OK:
+                return
+            initial_fen, initial_moves_san = dialog.get_position()
+        except (ValueError, TypeError) as exc:
+            self._announce(str(exc))
+            return
+        finally:
+            dialog.Destroy()
+        if self.moves or self.board_state.fen() != self._starting_board.fen():
+            answer = wx.MessageBox(
+                "Replace this board position and its current line? Unsaved moves will be lost.",
+                "Replace Board Editor position", wx.YES_NO | wx.NO_DEFAULT | wx.ICON_QUESTION, self,
+            )
+            if answer != wx.YES:
+                return
+        try:
+            starting_board = chess.Board(initial_fen)
+            imported_moves = []
+            for san in initial_moves_san:
+                move = starting_board.parse_san(san)
+                imported_moves.append(move)
+                starting_board.push(move)
+        except (ValueError, TypeError) as exc:
+            self._announce(f"The pasted PGN line could not be loaded: {exc}")
+            return
+        self._starting_board = chess.Board(initial_fen)
+        self._initial_moves = imported_moves
+        self.human_color = starting_board.turn
+        self.board.set_orientation(self.human_color == chess.BLACK)
+        self._new_game(None)
 
     def _start_local_position_analysis(self, *, before_score=None, last_san=None,
                                        mover_color=None, commentary_move=None):
@@ -10451,8 +10717,9 @@ class LichessMonitorDialog(AccessibleDialog):
         panel = wx.Panel(self)
         root = wx.BoxSizer(wx.VERTICAL)
         root.Add(wx.StaticText(panel, label=(
-            "This monitor reads and validates live positions and never submits moves. Verified spectator analysis "
-            "and own-game advice use separate settings. The public stream is delayed by three moves."
+            "This monitor reads and validates live positions and never submits moves. Live engine analysis and AI "
+            "commentary are available for verified spectator games and broadcasts; your own game is saved for review "
+            "after it ends. The public stream is delayed by three moves."
         )),
                  0, wx.ALL | wx.EXPAND, 10)
         self.game = wx.TextCtrl(panel)
@@ -10471,28 +10738,23 @@ class LichessMonitorDialog(AccessibleDialog):
         if not board_api_available:
             scope_note += " Configure a token in Lichess account settings to enable it."
         root.Add(wx.StaticText(panel, label=scope_note), 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 10)
-        self.record_game = wx.CheckBox(panel, label="Record my complete game after it finishes")
-        self.record_game.SetName("Record my complete game after it finishes")
-        self.record_game.SetValue(False)
-        self.record_game.Enable(bool(username.strip()))
-        root.Add(self.record_game, 0, wx.ALL, 10)
-        self.record_broadcast_game = wx.CheckBox(panel, label="Record the selected broadcast game when its PGN is complete")
-        self.record_broadcast_game.SetName("Record selected broadcast game after its PGN is complete")
-        self.record_broadcast_game.SetValue(False)
-        root.Add(self.record_broadcast_game, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 10)
-        self.analyze_after_game = wx.CheckBox(panel, label="Review and summarize my game with Stockfish after it finishes")
-        self.analyze_after_game.SetName("Review my completed game with Stockfish after it finishes")
+        self.auto_save_note = wx.StaticText(
+            panel, label="Monitored games are saved to your library automatically, including the moves collected if you stop monitoring early."
+        )
+        self.auto_save_note.SetName("Automatic PGN saving behavior for monitored games")
+        root.Add(self.auto_save_note, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 10)
+        self.analyze_after_game = wx.CheckBox(panel, label="Review my completed game with Stockfish after it finishes")
+        self.analyze_after_game.SetName("Review the configured account's completed game with Stockfish after it finishes")
         self.analyze_after_game.SetValue(False)
-        self.analyze_after_game.Enable(False)
-        self.record_game.Bind(wx.EVT_CHECKBOX, self._update_review_availability)
+        self.analyze_after_game.Enable(bool(username.strip()) and engine_configured)
         root.Add(self.analyze_after_game, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 10)
         self._engine_configured = engine_configured
         review_note = "Post-game review is available when Stockfish is configured." if engine_configured else (
             "Set a Stockfish executable to enable automatic post-game review."
         )
         root.Add(wx.StaticText(panel, label=review_note), 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 10)
-        self.account = wx.StaticText(panel, label=(f"Matched against configured Lichess account: {username}" if username else
-                                                   "Set a Lichess username in Settings to enable recording."))
+        self.account = wx.StaticText(panel, label=(f"Configured Lichess account: {username}" if username else
+                                                   "Set a Lichess username to enable post-game account verification."))
         root.Add(self.account, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 10)
         buttons = wx.StdDialogButtonSizer()
         start = wx.Button(panel, wx.ID_OK, "Start monitoring")
@@ -10511,12 +10773,7 @@ class LichessMonitorDialog(AccessibleDialog):
         sizer.Add(row, 0, wx.EXPAND | wx.ALL, 8)
 
     def get_values(self):
-        return (self.game.GetValue().strip(), self.record_game.GetValue(),
-                self.record_game.GetValue() and self.analyze_after_game.GetValue(),
-                self.realtime.GetValue(), self.record_broadcast_game.GetValue())
-
-    def _update_review_availability(self, _event):
-        self.analyze_after_game.Enable(self.record_game.GetValue() and self._engine_configured)
+        return (self.game.GetValue().strip(), self.analyze_after_game.GetValue(), self.realtime.GetValue())
 
 
 class SaveRepertoireLineDialog(AccessibleDialog):
@@ -12626,6 +12883,149 @@ class OpponentStyleTrainingDialog(AccessibleDialog):
         event.Skip()
 
 
+class LibraryMotifSearchDialog(AccessibleDialog):
+    """Paged, background search for reproducible main-line chess motifs."""
+
+    PAGE_SIZE = 100
+    MOTIFS = ["check", "capture", "promotion", "castling", "fork", "pin", "discovered check"]
+
+    def __init__(self, parent, database):
+        super().__init__(parent, title="Search game library by move motif", size=(940, 590))
+        self.database = database
+        self._offset = 0
+        self._working = False
+        self._rows = []
+        panel = wx.Panel(self)
+        root = wx.BoxSizer(wx.VERTICAL)
+        root.Add(wx.StaticText(panel, label=(
+            "Search imported main lines for checks, captures, promotions, castling, forks, pins, or discovered checks. "
+            "Fork and pin labels use explicit board-pattern heuristics; they are not engine judgments."
+        )), 0, wx.ALL | wx.EXPAND, 10)
+        filters = wx.BoxSizer(wx.HORIZONTAL)
+        self.motif = wx.Choice(panel, choices=self.MOTIFS)
+        self.motif.SetName("Choose the move motif to search for in the game library")
+        filters.Add(wx.StaticText(panel, label="Move motif"), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6)
+        filters.Add(self.motif, 0, wx.RIGHT, 16)
+        self.player = wx.TextCtrl(panel, size=(240, -1))
+        self.player.SetName("Optional player name filter for move motif results")
+        filters.Add(wx.StaticText(panel, label="Player contains"), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6)
+        filters.Add(self.player, 0, wx.RIGHT, 12)
+        self.search_button = wx.Button(panel, label="Search")
+        self.search_button.SetName("Search imported main lines for the selected motif")
+        self.search_button.Bind(wx.EVT_BUTTON, self._start_search)
+        filters.Add(self.search_button, 0)
+        root.Add(filters, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
+        self.status = wx.TextCtrl(panel, style=wx.TE_READONLY)
+        self.status.SetName("Move motif search status and selected occurrence details")
+        root.Add(self.status, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
+        self.results = wx.ListCtrl(panel, style=wx.LC_REPORT | wx.LC_SINGLE_SEL)
+        self.results.SetName("Paged main-line move motif search results")
+        for column, (label, width) in enumerate((("Date", 100), ("White", 170), ("Black", 170),
+                                                  ("Move", 90), ("Result", 80), ("Game ID", 80))):
+            self.results.InsertColumn(column, label, width=width)
+        self.results.Bind(wx.EVT_LIST_ITEM_SELECTED, self._select)
+        self.results.Bind(wx.EVT_LIST_ITEM_ACTIVATED, self._open_game)
+        root.Add(self.results, 1, wx.EXPAND | wx.ALL, 8)
+        paging = wx.BoxSizer(wx.HORIZONTAL)
+        self.previous = wx.Button(panel, label="Previous 100")
+        self.previous.SetName("Show the previous page of move motif matches")
+        self.previous.Bind(wx.EVT_BUTTON, self._previous)
+        self.previous.Disable()
+        paging.Add(self.previous, 0, wx.RIGHT, 8)
+        self.page = wx.StaticText(panel, label="No results")
+        paging.Add(self.page, 1, wx.ALIGN_CENTER_VERTICAL)
+        self.next = wx.Button(panel, label="Next 100")
+        self.next.SetName("Show the next page of move motif matches")
+        self.next.Bind(wx.EVT_BUTTON, self._next)
+        self.next.Disable()
+        paging.Add(self.next, 0, wx.RIGHT, 8)
+        close = wx.Button(panel, wx.ID_CLOSE, "Close")
+        close.Bind(wx.EVT_BUTTON, lambda _event: self.Close())
+        paging.Add(close, 0)
+        root.Add(paging, 0, wx.EXPAND | wx.ALL, 10)
+        panel.SetSizer(root)
+        self.motif.SetSelection(0)
+        self.motif.SetFocus()
+
+    def _start_search(self, _event=None):
+        if self._working:
+            return
+        self._offset = 0
+        self._run_search()
+
+    def _previous(self, _event=None):
+        if not self._working and self._offset >= self.PAGE_SIZE:
+            self._offset -= self.PAGE_SIZE
+            self._run_search()
+
+    def _next(self, _event=None):
+        if not self._working and len(self._rows) == self.PAGE_SIZE:
+            self._offset += self.PAGE_SIZE
+            self._run_search()
+
+    def _run_search(self):
+        self._working = True
+        self.search_button.Disable()
+        self.previous.Disable()
+        self.next.Disable()
+        motif = self.MOTIFS[self.motif.GetSelection()]
+        player = self.player.GetValue().strip()
+        offset = self._offset
+        self.status.ChangeValue(f"Searching for {motif} moves in the imported main lines…")
+
+        def work():
+            try:
+                rows = self.database.search_game_motifs(motif, player=player, limit=self.PAGE_SIZE, offset=offset)
+                error = None
+            except Exception as exc:
+                rows, error = [], str(exc)
+            wx.CallAfter(self._finish_search, motif, rows, error)
+
+        threading.Thread(target=work, name="library-motif-search", daemon=True).start()
+
+    def _finish_search(self, motif, rows, error):
+        if self.IsBeingDeleted():
+            return
+        self._working = False
+        self.search_button.Enable()
+        self._rows = rows
+        self.results.DeleteAllItems()
+        if error:
+            self.status.ChangeValue(f"Motif search failed: {error}")
+            self.page.SetLabel("Search failed")
+            self.previous.Disable()
+            self.next.Disable()
+            return
+        for index, item in enumerate(rows):
+            row = self.results.InsertItem(index, item["date"] or "Unknown")
+            for column, value in enumerate((item["white"] or "Unknown", item["black"] or "Unknown",
+                                            f"{item['ply']}. {item['san']}", item["result"] or "*",
+                                            str(item["id"])), 1):
+                self.results.SetItem(row, column, value)
+            self.results.SetItemData(row, index)
+        self.page.SetLabel(f"Matches {self._offset + 1}–{self._offset + len(rows)}") if rows else self.page.SetLabel("No matches")
+        self.previous.Enable(self._offset > 0)
+        self.next.Enable(len(rows) == self.PAGE_SIZE)
+        self.status.ChangeValue(
+            f"Showing {len(rows)} {motif} match(es). Activate a row to open its saved game. "
+            "Forks mean the moved piece attacks at least two higher-valued enemy pieces. Pins mean the move newly "
+            "pins an opposing non-king piece. These are search heuristics, not engine evaluations."
+        )
+
+    def _select(self, event):
+        index = event.GetIndex()
+        if 0 <= index < len(self._rows):
+            item = self._rows[index]
+            self.status.ChangeValue(f"Game {item['id']}, move {item['ply']}: {item['san']}. "
+                                    f"{item['white']} vs {item['black']}, {item['result'] or '*'}.")
+
+    def _open_game(self, event):
+        index = event.GetIndex()
+        if 0 <= index < len(self._rows):
+            frame = self.GetParent()
+            frame._open_game_by_id(self._rows[index]["id"])
+
+
 class PositionSearchDialog(AccessibleDialog):
     """Indexed exact-position search with aggregate game statistics."""
 
@@ -12674,6 +13074,10 @@ class PositionSearchDialog(AccessibleDialog):
         self.search_button.SetName("Search the game library for this exact position")
         self.search_button.Bind(wx.EVT_BUTTON, self._start_search)
         filters.Add(self.search_button, 0)
+        self.reference_tree_button = wx.Button(panel, label="Local continuation tree")
+        self.reference_tree_button.SetName("Show next moves and results from this local game-library position")
+        self.reference_tree_button.Bind(wx.EVT_BUTTON, self._show_local_reference_tree)
+        filters.Add(self.reference_tree_button, 0, wx.LEFT, 8)
         root.Add(filters, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
         self.min_rating.Bind(wx.EVT_TEXT, self._reset_page)
         self.max_rating.Bind(wx.EVT_TEXT, self._reset_page)
@@ -12720,6 +13124,25 @@ class PositionSearchDialog(AccessibleDialog):
         self.next.Disable()
         self.Bind(wx.EVT_CLOSE, self._on_close)
         self.fen.SetFocus()
+
+    def _show_local_reference_tree(self, _event=None):
+        try:
+            board = chess.Board(self.fen.GetValue().strip())
+            moves = self.database.position_move_tree(board.fen(), limit=30)
+        except (ValueError, TypeError, sqlite3.Error) as exc:
+            wx.MessageBox(str(exc), "Local reference tree unavailable", wx.OK | wx.ICON_ERROR, self)
+            return
+        if not moves:
+            report = "No imported games reached this position and continued with a recorded move."
+        else:
+            report = "Local game-library continuations from the side-to-move perspective. These are historical results, not engine recommendations.\n\n"
+            report += "\n".join(
+                f"{index}. {item['san']}: {item['games']} games; {item['wins']} wins, {item['draws']} draws, "
+                f"{item['losses']} losses, {item['unknown']} unfinished; average player rating "
+                f"{item['average_rating'] or 'unknown'}"
+                for index, item in enumerate(moves, 1)
+            )
+        TextDisplayDialog(self, "Local opening reference tree", report).ShowModal()
 
     def _reset_page(self, _event=None):
         self._offset = 0
@@ -14721,18 +15144,15 @@ class SettingsCenterDialog(AccessibleDialog):
 
         live_page = make_page(
             "Lichess & live",
-            "Lichess account credentials and optional live-game analysis, commentary, and announcements.",
+            "Lichess account credentials and optional spectator-game analysis, commentary, and announcements.",
         )
         embed_form("Lichess & live", live_page, "Lichess account",
                    LichessAccountSettingsDialog(self, frame.database), lambda form: form.save())
-        self.own_game_analysis = wx.CheckBox(live_page, label="Stockfish advice in my verified Lichess games")
-        self.own_game_analysis.SetName("Enable or disable Stockfish advice for my verified live games")
-        self.own_game_analysis.SetValue(_own_game_analysis_enabled(frame.database))
         self.spectator_analysis = wx.CheckBox(live_page, label="Stockfish analysis for verified broadcasts and spectator games")
         self.spectator_analysis.SetName("Enable or disable Stockfish analysis for verified spectator positions")
         self.spectator_analysis.SetValue(_spectator_analysis_enabled(frame.database))
-        self.live_commentary = wx.CheckBox(live_page, label="AI commentary for each local or monitored live move")
-        self.live_commentary.SetName("Enable or disable AI commentary for local and monitored live games")
+        self.live_commentary = wx.CheckBox(live_page, label="AI commentary for local and spectator live moves")
+        self.live_commentary.SetName("Enable or disable AI commentary for local games and verified spectator feeds")
         self.live_commentary.SetValue(frame.database.get_setting("ai.live_commentary_enabled", "false").casefold() == "true")
         self.live_announcements = wx.CheckBox(live_page, label="Announce live game updates")
         self.live_announcements.SetName("Enable or disable spoken live moves, clocks, and status updates")
@@ -14754,12 +15174,11 @@ class SettingsCenterDialog(AccessibleDialog):
         frequency_row.Add(frequency_label, 1, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 8)
         frequency_row.Add(self.live_frequency, 1)
         live_root.Add(frequency_row, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 12)
-        for control in (self.own_game_analysis, self.spectator_analysis,
-                        self.live_commentary, self.live_announcements):
+        for control in (self.spectator_analysis, self.live_commentary, self.live_announcements):
             live_root.Add(control, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 12)
         live_engine_info = wx.StaticText(live_page, label=(
-            "Engine advice requires a configured UCI engine and verified positions. Turning these options off "
-            "stops analysis requests while allowing the Lichess position feed to continue."
+            "Live engine analysis is limited to verified spectator games and broadcasts. A game matched to your "
+            "configured username or authenticated API-token account is saved for post-game analysis only."
         ))
         live_engine_info.SetName("Live analysis requirements and behavior")
         live_root.Add(live_engine_info, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 12)
@@ -15147,7 +15566,7 @@ class SettingsCenterDialog(AccessibleDialog):
                     wx.MessageBox(message, "Cloud engine not connected", wx.OK | wx.ICON_INFORMATION, self)
                     return
         if title == "Lichess & live":
-            if ((self.own_game_analysis.GetValue() or self.spectator_analysis.GetValue())
+            if (self.spectator_analysis.GetValue()
                     and not _analysis_engine_configured(self.frame.database)):
                 wx.MessageBox("Configure a local or cloud analysis engine before enabling live engine analysis.",
                               "Analysis engine required", wx.OK | wx.ICON_INFORMATION, self)
@@ -15168,7 +15587,6 @@ class SettingsCenterDialog(AccessibleDialog):
         if title == "Lichess & live":
             database = self.frame.database
             previous_live_settings = {
-                "engine.own_game_analysis": database.get_setting("engine.own_game_analysis", "false"),
                 "engine.spectator_analysis": database.get_setting(
                     "engine.spectator_analysis",
                     database.get_setting("lichess.spectator_engine_analysis", "false"),
@@ -15185,7 +15603,6 @@ class SettingsCenterDialog(AccessibleDialog):
                     self.frame.database.set_setting("engine.analysis_backend", selected_analysis_backend)
                 if title == "Lichess & live":
                     database = self.frame.database
-                    database.set_setting("engine.own_game_analysis", str(self.own_game_analysis.GetValue()).lower())
                     database.set_setting("engine.spectator_analysis", str(self.spectator_analysis.GetValue()).lower())
                     database.set_setting("ai.live_commentary_enabled", str(self.live_commentary.GetValue()).lower())
                     database.set_setting("live.announcements_enabled", str(self.live_announcements.GetValue()).lower())
@@ -15221,7 +15638,6 @@ class SettingsCenterDialog(AccessibleDialog):
             self.frame._engine_probe_item.Enable(configured)
             configured = _analysis_engine_configured(self.frame.database)
             self.frame._spectator_analysis_item.Enable(configured)
-            self.frame._own_game_analysis_item.Enable(configured)
         if start_auto_learning:
             self.frame._queue_auto_player_learning()
         if title != "Workspace":
@@ -15352,7 +15768,6 @@ class SettingsCenterDialog(AccessibleDialog):
             return
         self._saved_tab_states["Engine & analysis"] = self._capture_tab_state("Engine & analysis")
         self.frame._spectator_analysis_item.Enable(True)
-        self.frame._own_game_analysis_item.Enable(True)
         message = f"Connected {record.get('name', 'Lichess cloud engine')} for analysis and local engine play."
         self.frame.status.SetLabel(message)
         self.frame.announce_to_screen_reader(message)
@@ -15381,18 +15796,11 @@ class SettingsCenterDialog(AccessibleDialog):
         """Apply already-committed Lichess/live settings to running UI and workers."""
         frame = self.frame
         desired = {
-            "engine.own_game_analysis": self.own_game_analysis.GetValue(),
             "engine.spectator_analysis": self.spectator_analysis.GetValue(),
             "ai.live_commentary_enabled": self.live_commentary.GetValue(),
             "live.announcements_enabled": self.live_announcements.GetValue(),
         }
         previous_values = previous_values or {}
-
-        own_item = frame._own_game_analysis_item
-        own_item.Check(desired["engine.own_game_analysis"])
-        if str(previous_values.get("engine.own_game_analysis", "false")).casefold() != str(
-                desired["engine.own_game_analysis"]).casefold():
-            frame._toggle_own_game_analysis(None, persist=False)
 
         spectator_item = frame._spectator_analysis_item
         spectator_item.Check(desired["engine.spectator_analysis"])

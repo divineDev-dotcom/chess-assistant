@@ -428,6 +428,28 @@ def test_stream_player_context_verifies_by_account_id_not_display_name():
         "white": {"user": {"id": "other", "name": "Alice"}},
         "black": {"user": {"id": "another", "name": "Bob"}},
     }}, "myaccount")["is_account_player"] is False
+    token_guard = stream_player_context({"players": {
+        "white": {"user": {"id": "token-owner", "name": "Opponent"}},
+        "black": {"user": {"id": "other", "name": "Player"}},
+    }}, "configured-user", "TOKEN-OWNER")
+    assert token_guard["player_color"] == "white"
+    assert token_guard["is_account_player"] is True
+
+
+def test_token_owner_is_verified_from_authenticated_account_endpoint(monkeypatch):
+    class FakeResponse(BytesIO):
+        pass
+
+    def fake_open(_opener, request, timeout):
+        assert request.full_url == "https://lichess.org/api/account"
+        assert request.get_header("Accept") == "application/json"
+        assert request.get_header("Authorization") == "Bearer account-token"
+        return FakeResponse(b'{"username":"TokenOwner"}')
+
+    monkeypatch.setattr(OpenerDirector, "open", fake_open)
+    with LichessClient(token="account-token") as client:
+        assert client.get_account_username() == "TokenOwner"
+    assert LichessClient().get_account_username() is None
 
 
 def test_opt_in_recorder_saves_only_finished_verified_own_game():

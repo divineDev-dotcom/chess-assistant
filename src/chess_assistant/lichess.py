@@ -445,13 +445,13 @@ def game_status_announcement(status: object) -> str | None:
     return f"Lichess game status: {label.strip()}."
 
 
-def stream_player_context(event: dict, username: str) -> dict[str, str | None | bool]:
-    """Return player labels and the account color verified by Lichess user IDs."""
+def stream_player_context(event: dict, username: str, token_username: str | None = None) -> dict[str, str | None | bool]:
+    """Return player labels and detect the configured or authenticated account by user ID."""
     players = event.get("players") if isinstance(event, dict) else None
     result: dict[str, str | None | bool] = {
         "white": None, "black": None, "player_color": None, "is_account_player": None,
     }
-    identity = username.strip().casefold()
+    identities = {value.strip().casefold() for value in (username, token_username or "") if value.strip()}
     matches = []
     if not isinstance(players, dict):
         return result
@@ -463,12 +463,12 @@ def stream_player_context(event: dict, username: str) -> dict[str, str | None | 
         user_id = str(user.get("id") or "").strip()
         label = str(user.get("name") or user_id or "").strip()[:50]
         result[color] = label or None
-        if identity and user_id and user_id.casefold() == identity:
+        if user_id and user_id.casefold() in identities:
             matches.append(color)
     if len(matches) == 1:
         result["player_color"] = matches[0]
         result["is_account_player"] = True
-    elif identity and all(
+    elif identities and all(
         isinstance((players.get(color) or {}).get("user"), dict)
         and (players[color]["user"].get("id") or "").strip()
         for color in ("white", "black")
@@ -749,6 +749,29 @@ class LichessClient:
                 raise LichessError("Lichess returned an illegal position for an active game.")
             validated.append(dict(game))
         return tuple(validated)
+
+    def get_account_username(self) -> str | None:
+        """Return the authenticated token owner's canonical Lichess username."""
+        if not self._headers.get("Authorization"):
+            return None
+        url = "https://lichess.org/api/account"
+        try:
+            request = Request(url, headers={**self._headers, "Accept": "application/json"})
+            with _REQUEST_LOCK, self._opener.open(request, timeout=self.timeout) as response:
+                raw = response.read(1_048_577)
+            if len(raw) > 1_048_576:
+                raise LichessError("Lichess returned account data larger than the 1 MB limit.")
+            payload = json.loads(raw.decode("utf-8"))
+        except HTTPError as exc:
+            if exc.code in {401, 403}:
+                raise LichessError("Lichess rejected the saved API token while checking its account.") from exc
+            raise LichessError(f"Lichess returned HTTP {exc.code} while checking the token account.") from exc
+        except (URLError, TimeoutError, OSError, UnicodeError, json.JSONDecodeError) as exc:
+            raise LichessError(f"Lichess token account could not be checked: {exc}") from exc
+        user = payload.get("username") if isinstance(payload, dict) else None
+        if not isinstance(user, str) or not re.fullmatch(r"[A-Za-z0-9_-]{2,30}", user):
+            raise LichessError("Lichess returned an invalid username for the saved API token.")
+        return user
 
     def stream_game_events(self, game_id_or_url: str, stop_event: threading.Event):
         """Yield public Lichess NDJSON move events until stopped or the game ends.

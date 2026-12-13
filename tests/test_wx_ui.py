@@ -917,11 +917,19 @@ def test_accessible_frames_and_dialogs_construct_without_showing(tmp_path, monke
     menu_names = [menu_bar.GetMenuLabel(index) for index in range(menu_bar.GetMenuCount())]
     assert menu_names == ["&File", "&Library", "&Play and Analyze", "&Study and Train", "&Live Games", "Se&ttings", "&Help"]
     assert menu_bar.GetMenu(1).FindItem("Compare selected games…") != wx.NOT_FOUND
+    assert menu_bar.GetMenu(1).FindItem("Player dossier and name aliases…") != wx.NOT_FOUND
+    assert menu_bar.GetMenu(1).FindItem("Save current library search…") != wx.NOT_FOUND
+    assert menu_bar.GetMenu(1).FindItem("Load saved library search…") != wx.NOT_FOUND
+    assert menu_bar.GetMenu(1).FindItem("Search games by move motif…") != wx.NOT_FOUND
     assert menu_bar.GetMenu(1).FindItem("Show games needing Stockfish review") != wx.NOT_FOUND
     assert menu_bar.GetMenu(3).FindItem("Teach me: guided chess lessons…") != wx.NOT_FOUND
     assert menu_bar.GetMenu(4).FindItem("Monitor Lichess public game moves…") != wx.NOT_FOUND
     assert menu_bar.GetMenu(6).FindItem("Find a command…") != wx.NOT_FOUND
     assert frame._play_stockfish_item.GetMenu() is menu_bar.GetMenu(2)
+    position_search = ui_module.PositionSearchDialog(frame, frame.database)
+    assert position_search.reference_tree_button.GetLabel() == "Local continuation tree"
+    assert "next moves and results" in position_search.reference_tree_button.GetName()
+    position_search.Destroy()
     command_catalog = frame._menu_command_catalog()
     assert any(command.path == "Study and Train" and command.label == "Teach me: guided chess lessons…"
                for command in command_catalog)
@@ -978,24 +986,15 @@ def test_accessible_frames_and_dialogs_construct_without_showing(tmp_path, monke
     speech_settings.save(database)
     speech_settings.Destroy()
     monitor_options = LichessMonitorDialog(frame, "MyAccount", engine_configured=True)
-    assert monitor_options.get_values() == ("", False, False, False, False)
+    assert monitor_options.get_values() == ("", False, False)
     assert not hasattr(monitor_options, "spectator_analysis")
     assert not hasattr(monitor_options, "frequency")
-    assert monitor_options.record_game.GetName() == "Record my complete game after it finishes"
-    assert monitor_options.record_broadcast_game.GetName() == "Record selected broadcast game after its PGN is complete"
-    assert not monitor_options.analyze_after_game.IsEnabled()
-    monitor_options.record_broadcast_game.SetValue(True)
-    assert monitor_options.get_values()[-1] is True
-    monitor_options.record_broadcast_game.SetValue(False)
-    monitor_options.record_game.SetValue(True)
-    monitor_options._update_review_availability(None)
+    assert monitor_options.auto_save_note.GetName() == "Automatic PGN saving behavior for monitored games"
     assert monitor_options.analyze_after_game.IsEnabled()
     monitor_options.analyze_after_game.SetValue(True)
-    assert monitor_options.get_values() == ("", True, True, False, False)
+    assert monitor_options.get_values() == ("", True, False)
     monitor_options.Destroy()
     monitor_options = LichessMonitorDialog(frame, "MyAccount", engine_configured=False)
-    monitor_options.record_game.SetValue(True)
-    monitor_options._update_review_availability(None)
     assert not monitor_options.analyze_after_game.IsEnabled()
     monitor_options.Destroy()
     filters = GameFiltersDialog(frame, {"reviewed": True})
@@ -1054,6 +1053,26 @@ def test_accessible_frames_and_dialogs_construct_without_showing(tmp_path, monke
     manual_recording.Destroy()
     new_recording.Destroy()
     replay = GameViewerDialog(frame, game, moves, database)
+    assert replay._game_view_mode == "actions" or replay._game_view_mode == "board"
+    replay._set_game_view("actions", announce=False)
+    assert replay._game_view_mode == "actions"
+    replay._set_game_view("board", announce=False)
+    assert replay._game_view_mode == "board"
+
+    class ControlArrow:
+        def __init__(self, key_code):
+            self.key_code = key_code
+
+        def GetKeyCode(self):
+            return self.key_code
+
+        def ControlDown(self):
+            return True
+
+    replay._on_board_shortcut(ControlArrow(wx.WXK_DOWN))
+    assert replay._game_view_mode == "actions"
+    replay._on_board_shortcut(ControlArrow(wx.WXK_UP))
+    assert replay._game_view_mode == "board"
     palette = {command.label: command for command in ui_module._board_palette_commands(replay)}
     assert palette["Create combined game report"].enabled is False
     assert palette["Read saved coaching history"].enabled is False
@@ -1719,11 +1738,23 @@ def test_position_board_editor_loads_fen_and_saves_position_annotations_in_pgn(t
     frame = ChessFrame(database)
     setup = ui_module.PositionBoardSetupDialog(frame, database)
     setup.fen.SetValue("not a FEN")
-    with pytest.raises(ValueError, match="complete standard-chess FEN"):
+    with pytest.raises(ValueError, match="legal standard-chess FEN or one PGN game"):
         setup.get_fen()
     initial_fen = "rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2"
     setup.fen.SetValue(initial_fen)
     assert chess.Board(setup.get_fen()).is_valid()
+    assert setup.get_position() == (chess.Board(initial_fen).fen(), ())
+    pgn = '''[Event "Paste test"]
+[Result "*"]
+
+1. e4 e5 2. Nf3 Nc6 *'''
+    setup.fen.SetValue(pgn)
+    root_fen, mainline = setup.get_position()
+    assert root_fen == chess.STARTING_FEN
+    assert mainline == ("e4", "e5", "Nf3", "Nc6")
+    setup.fen.SetValue(pgn + '\n\n[Event "Second game"]\n\n1. d4 *')
+    with pytest.raises(ValueError, match="one PGN game at a time"):
+        setup.get_position()
     setup.Destroy()
     monkeypatch.setattr(ui_module.PlayStockfishFrame, "_start_local_position_analysis", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(ui_module, "_queue_auto_learning_from_owner", lambda *_args, **_kwargs: None)
@@ -1733,8 +1764,10 @@ def test_position_board_editor_loads_fen_and_saves_position_annotations_in_pgn(t
     )
     assert "Position board editor" in editor.GetTitle()
     assert editor.board_state.fen() == chess.Board(initial_fen).fen()
+    assert editor.load_position_button.GetName().startswith("Replace this board editor position")
     commands = {entry.label for entry in ui_module._board_palette_commands(editor)}
-    assert {"Analyze this position", "Ask AI coach", "Annotate position", "Speak candidate moves"} <= commands
+    assert {"Analyze this position", "Ask AI coach", "Annotate position", "Speak candidate moves",
+            "Load FEN or PGN into Board Editor"} <= commands
     move = editor.board_state.parse_san("Nf3")
     editor.board_state.push(move)
     editor.moves.append(move)
@@ -2579,11 +2612,14 @@ def test_empty_pgn_variation_dialog_explains_that_no_alternates_exist():
 def test_live_dashboard_command_center_keeps_live_board_actions_in_context(monkeypatch, tmp_path):
     _app = wx.App.GetInstance() or wx.App(False)
     database = GameDatabase(tmp_path / "live-dashboard-command-center.sqlite3")
+    database.set_setting("engine.spectator_analysis", "true")
+    monkeypatch.setattr(ui_module, "_analysis_engine_configured", lambda _database: True)
     frame = ChessFrame(database)
     frame._lichess_monitor_stop = threading.Event()
     frame._live_game_snapshot = {
         "fen": chess.STARTING_FEN, "white": "Alice", "black": "Bob",
         "status": "started", "last_move_san": "e4", "feed_mode": "public_delayed",
+        "is_account_player": False,
     }
     dispatched = []
     frame.dispatch_game_action = lambda action: dispatched.append(action) or True
@@ -2628,21 +2664,25 @@ def test_live_dashboard_command_center_keeps_live_board_actions_in_context(monke
     database.close()
 
 
-def test_main_command_center_exposes_monitored_game_actions_even_from_library(tmp_path):
+def test_main_command_center_exposes_monitored_game_actions_even_from_library(tmp_path, monkeypatch):
     _app = wx.App.GetInstance() or wx.App(False)
     database = GameDatabase(tmp_path / "library-live-commands.sqlite3")
+    database.set_setting("engine.spectator_analysis", "true")
+    monkeypatch.setattr(ui_module, "_analysis_engine_configured", lambda _database: True)
     frame = ChessFrame(database)
 
     commands = ui_module._window_palette_commands(frame, frame)
     by_label = {command.label: command for command in commands}
     assert not by_label["Analyze monitored live position"].enabled
     assert by_label["Analyze monitored live position"].shortcut == "a"
-    assert not by_label["Toggle monitored AI commentary"].enabled
+    assert "Turn monitored live AI commentary on" not in by_label
 
     frame._lichess_monitor_stop = threading.Event()
+    frame._live_game_snapshot = {"is_account_player": False, "feed_mode": "public_delayed"}
     active_commands = {command.label: command for command in ui_module._window_palette_commands(frame, frame)}
     assert active_commands["Analyze monitored live position"].enabled
     assert active_commands["Browse local move tree for monitor"].enabled
+    assert "Turn monitored live AI commentary on" in active_commands
 
     frame._lichess_monitor_stop = None
     frame.Destroy()
@@ -3241,7 +3281,6 @@ def test_command_center_context_includes_selected_game_metadata(tmp_path):
     assert "Live AI commentary: off" in context
     assert "Live move announcements: on" in context
     assert "Spectator Stockfish analysis: off" in context
-    assert "Own-game Stockfish advice: off" in context
     frame._live_game_snapshot = {
         "white": "Alice", "black": "Bob", "status": "started", "player_color": "black",
         "is_account_player": True, "feed_mode": "realtime", "move_count": 42,
@@ -3255,6 +3294,7 @@ def test_command_center_context_includes_selected_game_metadata(tmp_path):
     }
     context = ui_module._command_palette_context(frame, frame)
     assert "Your side: Black (your game)" in context
+    assert "Live assistance: Stockfish, AI coaching, and commentary are disabled for your own active online game." in context
     assert "Live feed: authenticated real-time; verified move updates: 42" in context
     assert "Live clocks: White 1:00; Black 0:55" in context
     assert "Candidate lines: ['e4 e5 Nf3']" in context
@@ -3469,7 +3509,7 @@ def test_settings_center_groups_all_major_categories_in_tabs(tmp_path, monkeypat
     assert "already open" in settings_navigation["Open settings center"].callback()
     assert settings_open_attempts == []
     dialog.notebook.SetSelection(tabs.index("General & access"))
-    assert dialog.own_game_analysis.GetName().startswith("Enable or disable Stockfish advice")
+    assert not hasattr(dialog, "own_game_analysis")
     assert dialog.live_commentary.GetName().startswith("Enable or disable AI commentary")
     assert dialog.live_announcements.GetName().startswith("Enable or disable spoken live moves")
     assert dialog.live_frequency.GetName() == "Lichess move announcement frequency"
@@ -3515,8 +3555,7 @@ def test_settings_center_groups_all_major_categories_in_tabs(tmp_path, monkeypat
     assert database.get_setting("live.announcements_enabled") == "false"
     assert database.get_setting("lichess.live_announcement_mode") == "every_second_move"
     runtime_switch_updates = []
-    for handler_name in ("_toggle_own_game_analysis", "_toggle_spectator_analysis",
-                         "_toggle_live_commentary", "_toggle_live_announcements"):
+    for handler_name in ("_toggle_spectator_analysis", "_toggle_live_commentary", "_toggle_live_announcements"):
         monkeypatch.setattr(frame, handler_name,
                             lambda *_args, _name=handler_name, **_kwargs: runtime_switch_updates.append(_name))
     dialog.live_frequency.SetSelection(2)
@@ -3610,6 +3649,7 @@ def test_all_user_dialogs_have_accessible_names_and_command_center_actions(tmp_p
         ui_module.ManualOpeningLineDialog(frame),
         ui_module.OpeningDatabaseDialog(frame),
         ui_module.OpponentStyleTrainingDialog(frame, database),
+        ui_module.LibraryMotifSearchDialog(frame, database),
         ui_module.PositionSearchDialog(frame, database),
         ui_module.NewRecordingDialog(frame),
         ManualRecordingDialog(frame, database, recording_id),
@@ -4251,7 +4291,7 @@ def test_changing_library_location_copies_and_persists_current_library(tmp_path,
     app.Yield()
 
 
-def test_own_game_live_analysis_requires_separate_opt_in(tmp_path):
+def test_own_game_live_analysis_and_commentary_are_unavailable(tmp_path):
     app = wx.App.GetInstance() or wx.App(False)
     database = GameDatabase(tmp_path / "own-live-analysis.sqlite3")
     database.set_setting("engine.path", "stockfish.exe")
@@ -4265,24 +4305,12 @@ def test_own_game_live_analysis_requires_separate_opt_in(tmp_path):
     frame._live_game_snapshot = snapshot
     frame._queue_spectator_analysis(snapshot)
     assert frame._spectator_analysis_queue.empty()
-
-    frame._own_game_analysis_item.Check(True)
-    frame._toggle_own_game_analysis(None)
-    assert database.get_setting("engine.own_game_analysis") == "true"
-    assert frame._spectator_analysis_queue.get_nowait() == ("lichess", chess.STARTING_FEN, "game1234")
-
-    snapshot["spectator_analysis"] = {
-        "fen": chess.STARTING_FEN, "best_move": "e4", "best_score": "+0.30 pawns",
-        "white_eval": "+0.30", "black_eval": "-0.30",
-    }
-    spoken = []
-    frame.announce_to_screen_reader = spoken.append
-    assert frame.dispatch_game_action("_gesture_announce_best_move")
-    assert "e4" in spoken[-1]
-
-    frame._own_game_analysis_item.Check(False)
-    frame._toggle_own_game_analysis(None)
-    assert database.get_setting("engine.own_game_analysis") == "false"
+    ai_calls = []
+    frame._ask_ai_about_live_position = lambda *_args: ai_calls.append("called")
+    assert frame.dispatch_game_action("_ask_coach")
+    assert ai_calls == []
+    assert not hasattr(frame, "_own_game_analysis_item")
+    assert database.get_setting("engine.own_game_analysis", "") == ""
     frame._lichess_monitor_stop = None
     frame.Destroy()
     database.close()
@@ -4318,6 +4346,7 @@ def test_spectator_worker_passes_configured_time_limit_to_stockfish(tmp_path, mo
     database.set_setting("engine.hash_mb", "256")
     frame = ChessFrame(database)
     frame._spectator_analysis_stop.clear()
+    frame._live_game_snapshot = {"is_account_player": False, "feed_mode": "public_delayed"}
     frame._spectator_analysis_queue.put_nowait(("lichess", chess.STARTING_FEN, "game1234"))
     observed = {}
 

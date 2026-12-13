@@ -98,19 +98,27 @@ def recognize_move(board, released: threading.Event, on_ready=None) -> str:
 
 def resolve_spoken_move(board, utterance: str):
     """Map a recognized SAN or spoken source/destination to a legal move."""
-    text = (utterance or "").casefold().replace("capture", "x").replace("takes", "x")
+    if not isinstance(board, chess.Board):
+        return None
+    if not isinstance(utterance, str):
+        return None
+    raw_text = utterance.casefold().strip()
+    compact = re.sub(r"[^a-z0-9]", "", raw_text)
+    if compact in {"cancel", "nevermind", "stop", "never mind"}:
+        return None
+    legal = list(board.legal_moves)
+    if compact in {"shortcastle", "shortcastling", "kingsidecastle", "kingsidecastling", "oo"}:
+        return next((move for move in legal if board.is_kingside_castling(move)), None)
+    if compact in {"longcastle", "longcastling", "queensidecastle", "queensidecastling", "ooo"}:
+        return next((move for move in legal if board.is_queenside_castling(move)), None)
+    text = raw_text.replace("capture", "x").replace("takes", "x")
     text = re.sub(r"\bto\b", "", text)
     for word, replacement in _SQUARE_WORDS.items():
         text = re.sub(rf"\b{word}\b", replacement, text)
-    text = re.sub(r"[^a-h1-8x+#]", "", text)
-    legal = list(board.legal_moves)
-    if "longcastle" in (utterance or "").casefold().replace(" ", ""):
-        return next((move for move in legal if board.san(move).startswith("O-O-O")), None)
-    if "shortcastle" in (utterance or "").casefold().replace(" ", ""):
-        return next((move for move in legal if board.san(move).startswith("O-O") and
-                     not board.san(move).startswith("O-O-O")), None)
-    if text in {"cancel", "nevermind"}:
-        return None
+    for word, replacement in (("queen", "q"), ("rook", "r"),
+                              ("bishop", "b"), ("knight", "n")):
+        text = re.sub(rf"\b{word}\b", replacement, text)
+    text = re.sub(r"[^a-h1-8x+#qrbn]", "", text)
     # Coordinate notation, including promotions; default spoken promotions to queen.
     match = re.search(r"([a-h][1-8])[x]?([a-h][1-8])([qrbn])?", text)
     if match:
@@ -121,9 +129,10 @@ def resolve_spoken_move(board, utterance: str):
             wanted = promotion or "q"
             return next((move for move in candidates if move.promotion and
                          " pnbrq"[move.promotion] == wanted), candidates[0])
+    normalized_text = re.sub(r"[^a-h1-8x+#qrbn]", "", text)
     for move in legal:
         san = board.san(move).casefold()
-        normalized_san = re.sub(r"[^a-h1-8x+#]", "", san)
-        if text and text in {normalized_san, re.sub(r"[^a-h1-8]", "", san)}:
+        normalized_san = re.sub(r"[^a-h1-8x+#qrbn]", "", san)
+        if normalized_text and normalized_text == normalized_san:
             return move
     return None

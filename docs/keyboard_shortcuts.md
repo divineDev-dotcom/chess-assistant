@@ -24,6 +24,8 @@ On every chessboard, use **Alt+K/Q/R/B/N/P** to jump to a king, queen, rook, bis
 | Ctrl+Shift+N | Add or edit the selected move's PGN comment, colored arrow, or square mark (saved-game review) |
 | Ctrl+Shift+L | Open puzzles, Masters Explorer, and book tools initialized at this position (saved-game review) |
 | Shift+C | Toggle AI commentary for a saved review, local Stockfish game, or monitored live game |
+| Ctrl+Up | Switch a saved-game review to Board view |
+| Ctrl+Down | Switch a saved-game review to Actions view |
 | Alt+I | Open Chess intelligence settings at the current position |
 | Alt+M | Predict human-like moves with the configured Maia-3 model |
 | Ctrl+Alt+M | Turn automatic Maia-3 predictions on or off after each board position changes |
@@ -75,11 +77,11 @@ Global shortcuts are registered while the app is running. Clear a binding to dis
 
 Voice input opens the microphone first and announces when it is ready. Hold Ctrl+Alt+Shift+V, wait for the listening cue, say source and destination squares (for example, “e two to e four”), then release. The app validates and plays the legal move. The local Stockfish board also provides a Start/Stop voice move button. Voice input is local-board-only, works offline, and never submits online moves.
 
-Live AI commentary is off by default. Toggle it with Ctrl+Alt+Shift+J, the local game board checkbox, or **Live Games → AI commentary for every live move**. It comments on local Stockfish moves and monitored Lichess moves with the exact FEN, PGN history, selected style, and available Stockfish analysis. Live responses are limited to one or two spoken sentences (up to 35 words), and queued older positions are dropped. Speech uses the bundled Piper HFC Female English (United States) voice, including while NVDA is running. Provider/network latency may still vary.
+Live AI commentary is off by default. Toggle it with Ctrl+Alt+Shift+J, the local game board checkbox, or **Live Games → AI commentary for local and spectator live moves**. It comments on local Stockfish moves and verified spectator games/broadcasts with the exact FEN, PGN history, selected style, and available Stockfish analysis. It does not generate move advice for a verified active game belonging to the configured username or authenticated API-token account; those games are saved for review after play. Live responses are limited to one or two spoken sentences (up to 35 words), and queued older positions are dropped. Speech uses the bundled Piper HFC Female English (United States) voice, including while NVDA is running. Provider/network latency may still vary.
 
 Local games use one Stockfish line for the reply to reduce move wait time, then analyze the resulting position in the background for evaluation, up to three candidates, and an approximate inaccuracy/mistake/blunder classification. Saved-game review analyzes candidates for the selected position while the full-game classification runs. Automatic candidate searches use a short 0.75-second budget; use A or the analysis buttons for a deeper search.
 
-Press Shift+C to toggle AI commentary for a saved review, a local Stockfish game, or a monitored Lichess game. In a saved review it comments on the selected move using that move's FEN and PGN history. The commentary setting is remembered.
+Press Shift+C to toggle AI commentary for a saved review, a local Stockfish game, or a verified spectator game/broadcast. In a saved review it comments on the selected move using that move's FEN and PGN history. The commentary setting is remembered. Own active online games receive factual move announcements only and are saved for post-game analysis.
 
 ## Game library
 
@@ -103,7 +105,7 @@ The command center also exposes the current coach journal, game tagging/collecti
 
 From Settings Center, Ctrl+K shows the active settings category and a read-only snapshot of its populated controls, while excluding password-style and credential fields. Search the palette for an editable setting by its accessible name to jump to that field in its tab; this preserves unsaved edits. Password and credential fields are excluded from these jump commands. The palette also lets you save the current tab, test and apply a selected engine, verify the configured engine, or open the dashboard and diagnostics. Engine checks are unavailable until the relevant executable exists. “Keyboard shortcuts…” buttons on boards open the General & access tab, so shortcut edits use the same settings workflow as the rest of the application.
 
-In Chess intelligence, Ctrl+K includes Maia predictions, selected-player predictions and model training, review-based plans and exercises, opponent preparation, mistake profiles, and progress trends. Actions that need a selected player, a current player model, the player's turn, or an installed Maia executable are listed as unavailable until those conditions are met. The context pane shows live commentary, live announcements, own-game analysis, and spectator-analysis preference states; commentary commands state whether they will turn commentary on or off.
+In Chess intelligence, Ctrl+K includes Maia predictions, selected-player predictions and model training, review-based plans and exercises, opponent preparation, mistake profiles, and progress trends. Actions that need a selected player, a current player model, the player's turn, or an installed Maia executable are listed as unavailable until those conditions are met. The context pane shows live commentary, live announcements, and spectator-analysis preference states; commentary commands state whether they will turn commentary on or off.
 
 From the local game setup dialog, Ctrl+K shows the selected opponent/model status and can start the game with the current settings or open setup for the selected player-style/Maia bot.
 - Enter or O: open the selected game.

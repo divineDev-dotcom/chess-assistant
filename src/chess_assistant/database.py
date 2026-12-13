@@ -21,7 +21,7 @@ import chess
 from .chess_data import ParsedGame
 from .player_style import validate_player_style_model
 
-SCHEMA_VERSION = 14
+SCHEMA_VERSION = 15
 STANDARD_FEN = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
 _T = TypeVar("_T")
 
@@ -511,6 +511,27 @@ class GameDatabase:
                     "CREATE INDEX IF NOT EXISTS games_black_players_idx ON games(black,white)"
                 )
                 self.connection.execute("PRAGMA user_version = 14")
+            version = 14
+        if version == 14:
+            self.connection.executescript("""BEGIN IMMEDIATE;
+                CREATE TABLE IF NOT EXISTS player_aliases (
+                    alias TEXT PRIMARY KEY COLLATE NOCASE,
+                    canonical TEXT NOT NULL COLLATE NOCASE,
+                    CHECK(length(trim(alias)) BETWEEN 1 AND 100),
+                    CHECK(length(trim(canonical)) BETWEEN 1 AND 100)
+                );
+                CREATE INDEX IF NOT EXISTS player_alias_canonical_idx
+                    ON player_aliases(canonical COLLATE NOCASE);
+                CREATE TABLE IF NOT EXISTS library_saved_searches (
+                    id INTEGER PRIMARY KEY,
+                    name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                    query_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                );
+                PRAGMA user_version = 15;
+                COMMIT;
+            """)
 
     @staticmethod
     def _int_or_none(value: str | None) -> int | None:
@@ -842,6 +863,212 @@ class GameDatabase:
                             else row[key_name])
                  for key_name in ("san", "games", "wins", "draws", "losses", "unknown", "average_rating")}
                 for row in rows]
+
+    def search_game_motifs(self, motif: str, *, player: str = "", limit: int = 100, offset: int = 0) -> list[dict[str, Any]]:
+        """Find main-line checks, captures, promotions, castling, forks, pins, or discovered checks."""
+        allowed = {"check", "capture", "promotion", "castling", "fork", "pin", "discovered check"}
+        motif = motif.strip().casefold()
+        if motif not in allowed or not 1 <= limit <= 500 or offset < 0:
+            raise ValueError("Choose a supported motif and a page size from 1 to 500.")
+        where = []
+        params: tuple[Any, ...] = ()
+        if player.strip():
+            where.append("(g.white LIKE ? ESCAPE '\\' OR g.black LIKE ? ESCAPE '\\')")
+            term = player.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            params = (f"%{term}%", f"%{term}%")
+        sql = "SELECT g.id,g.white,g.black,g.date,g.result,g.opening,g.initial_fen,m.ply,m.san " \
+              "FROM games g JOIN moves m ON m.game_id=g.id"
+        found: list[dict[str, Any]] = []
+        matched_count = 0
+        current_id = None
+        board = None
+        last_game_id, last_ply = 0, 0
+        while True:
+            clauses = [*where, "(g.id>? OR (g.id=? AND m.ply>?))"]
+            with self._lock:
+                batch = self.connection.execute(
+                    sql + " WHERE " + " AND ".join(clauses) + " ORDER BY g.id,m.ply LIMIT 2000",
+                    (*params, last_game_id, last_game_id, last_ply),
+                ).fetchall()
+            if not batch:
+                break
+            for row in batch:
+                last_game_id, last_ply = row["id"], row["ply"]
+                if row["id"] != current_id:
+                    current_id = row["id"]
+                    try:
+                        board = chess.Board(row["initial_fen"])
+                    except (ValueError, TypeError):
+                        board = None
+                if board is None:
+                    continue
+                try:
+                    enemy_before = not board.turn if motif == "pin" else None
+                    pinned_before = ({square for square in chess.SQUARES
+                                      if (piece := board.piece_at(square)) is not None
+                                      and piece.color == enemy_before and piece.piece_type != chess.KING
+                                      and board.is_pinned(enemy_before, square)}
+                                     if enemy_before is not None else set())
+                    move = board.parse_san(row["san"])
+                    moving_piece = board.piece_at(move.from_square)
+                    was_capture = board.is_capture(move)
+                    was_castling = board.is_castling(move)
+                    board.push(move)
+                except (ValueError, TypeError):
+                    board = None
+                    continue
+                is_check = board.is_check() if motif in {"check", "discovered check"} else False
+                matches = {"check": is_check, "capture": was_capture, "promotion": move.promotion is not None,
+                           "castling": was_castling, "fork": False, "pin": False, "discovered check": False}
+                if moving_piece is not None and move.promotion is None and motif == "fork":
+                    enemy = not moving_piece.color
+                    attacked = [square for square in board.attacks(move.to_square)
+                                if (piece := board.piece_at(square)) is not None
+                                and piece.color == enemy and piece.piece_type != chess.KING
+                                and piece.piece_type > moving_piece.piece_type]
+                    matches["fork"] = len(attacked) >= 2
+                elif motif == "pin":
+                    enemy = board.turn
+                    matches["pin"] = any(
+                        board.is_pinned(enemy, square) and square not in pinned_before
+                        for square in chess.SQUARES
+                        if (piece := board.piece_at(square)) is not None
+                        and piece.color == enemy and piece.piece_type != chess.KING
+                    )
+                if motif == "discovered check" and is_check and moving_piece is not None:
+                    enemy = not moving_piece.color
+                    king = board.king(enemy)
+                    matches["discovered check"] = king is not None and any(
+                        square != move.to_square and board.piece_at(square) is not None
+                        and board.piece_at(square).color == moving_piece.color
+                        and king in board.attacks(square) for square in chess.SQUARES
+                    )
+                if matches[motif]:
+                    if matched_count >= offset:
+                        found.append({"id": row["id"], "white": row["white"], "black": row["black"],
+                                      "date": row["date"], "result": row["result"], "opening": row["opening"],
+                                      "ply": row["ply"], "san": row["san"], "fen": board.fen()})
+                    matched_count += 1
+                    if len(found) >= limit:
+                        return found
+        return found
+
+    @_database_locked
+    def get_player_aliases(self, canonical: str) -> list[str]:
+        name = canonical.strip()
+        if not name:
+            return []
+        return [row[0] for row in self.connection.execute(
+            "SELECT alias FROM player_aliases WHERE canonical=? COLLATE NOCASE ORDER BY alias COLLATE NOCASE", (name,)
+        )]
+
+    @_database_locked
+    def set_player_aliases(self, canonical: str, aliases: list[str]) -> list[str]:
+        canonical = canonical.strip()
+        clean = list(dict.fromkeys(alias.strip() for alias in aliases if alias.strip()))
+        if not canonical or len(canonical) > 100 or len(clean) > 50 or any(len(alias) > 100 for alias in clean):
+            raise ValueError("Enter a canonical player name and up to 50 aliases, each no longer than 100 characters.")
+        if any(alias.casefold() == canonical.casefold() for alias in clean):
+            raise ValueError("Do not repeat the canonical player name as an alias.")
+        with self.connection:
+            for alias in clean:
+                owner = self.connection.execute(
+                    "SELECT canonical FROM player_aliases WHERE alias=? COLLATE NOCASE", (alias,)
+                ).fetchone()
+                if owner and owner["canonical"].casefold() != canonical.casefold():
+                    raise ValueError(f"'{alias}' is already an alias for {owner['canonical']}.")
+            self.connection.execute("DELETE FROM player_aliases WHERE canonical=? COLLATE NOCASE", (canonical,))
+            self.connection.executemany("INSERT INTO player_aliases(alias,canonical) VALUES (?,?)",
+                                        ((alias, canonical) for alias in clean))
+        return clean
+
+    @_database_locked
+    def get_player_dossier(self, player: str) -> dict[str, Any]:
+        """Summarize a player's imported games, including explicitly mapped name aliases."""
+        canonical = player.strip()
+        if not canonical:
+            raise ValueError("Enter a player name for the dossier.")
+        names = [canonical, *self.get_player_aliases(canonical)]
+        marks = ",".join("?" for _ in names)
+        rows = self.connection.execute(
+            f"SELECT id,white,black,white_elo,black_elo,date,result,opening,eco FROM games "
+            f"WHERE white COLLATE NOCASE IN ({marks}) OR black COLLATE NOCASE IN ({marks})",
+            (*names, *names),
+        ).fetchall()
+        totals = Counter()
+        years: dict[str, Counter] = {}
+        openings: Counter = Counter()
+        opponents: dict[str, Counter] = {}
+        recent = []
+        ratings = []
+        name_set = {item.casefold() for item in names}
+        for row in rows:
+            color = "white" if (row["white"] or "").casefold() in name_set else "black"
+            opponent = row["black"] if color == "white" else row["white"]
+            result = row["result"] or "*"
+            outcome = ("wins" if (result == "1-0" and color == "white") or (result == "0-1" and color == "black")
+                       else "losses" if (result == "0-1" and color == "white") or (result == "1-0" and color == "black")
+                       else "draws" if result == "1/2-1/2" else "unfinished")
+            totals["games"] += 1
+            totals[outcome] += 1
+            raw_date = (row["date"] or "").replace(".", "-")
+            year = raw_date[:4] if re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw_date) else "Unknown year"
+            years.setdefault(year, Counter())[outcome] += 1
+            years[year]["games"] += 1
+            openings[(row["opening"] or row["eco"] or "Unknown opening").strip()] += 1
+            if opponent:
+                opponents.setdefault(opponent, Counter())[outcome] += 1
+                opponents[opponent]["games"] += 1
+            own_rating = row["white_elo"] if color == "white" else row["black_elo"]
+            if own_rating:
+                ratings.append(int(own_rating))
+            recent.append({key: row[key] for key in ("id", "white", "black", "date", "result", "opening", "eco")})
+        decided = totals["wins"] + totals["draws"] + totals["losses"]
+        return {
+            "player": canonical, "aliases": names[1:], "totals": dict(totals),
+            "score_percent": round((totals["wins"] + totals["draws"] / 2) * 100 / decided, 1) if decided else None,
+            "average_rating": round(sum(ratings) / len(ratings)) if ratings else None,
+            "years": [{"year": key, **dict(value)} for key, value in sorted(years.items(), reverse=True)],
+            "openings": [{"opening": key, "games": count} for key, count in openings.most_common(20)],
+            "opponents": [{"opponent": key, **dict(value)} for key, value in sorted(opponents.items(), key=lambda item: (-item[1]["games"], item[0].casefold()))[:20]],
+            "recent_games": sorted(recent, key=lambda item: (item["date"] or "", item["id"]), reverse=True)[:20],
+        }
+
+    @_database_locked
+    def save_library_search(self, name: str, query: dict[str, Any]) -> int:
+        name = name.strip()
+        allowed = {"query", "result", "date_from", "date_to", "min_rating", "max_rating", "time_control",
+                   "player_color", "tag", "collection_id", "tournament_id", "rated", "reviewed", "sort_by"}
+        if not name or len(name) > 100 or not isinstance(query, dict) or set(query) - allowed:
+            raise ValueError("Enter a name up to 100 characters and a valid saved library filter.")
+        args = {key: value for key, value in query.items() if key in allowed - {"query"}}
+        self.search_games(str(query.get("query", "")), limit=1, **args)
+        try:
+            with self.connection:
+                cursor = self.connection.execute("INSERT INTO library_saved_searches(name,query_json) VALUES (?,?)",
+                                                 (name, json.dumps(query, ensure_ascii=False, sort_keys=True)))
+        except sqlite3.IntegrityError as exc:
+            raise ValueError("A saved search with that name already exists.") from exc
+        return int(cursor.lastrowid)
+
+    @_database_locked
+    def get_library_saved_searches(self) -> list[dict[str, Any]]:
+        result = []
+        for row in self.connection.execute("SELECT id,name,query_json FROM library_saved_searches ORDER BY name COLLATE NOCASE"):
+            try:
+                query = json.loads(row["query_json"])
+            except (TypeError, json.JSONDecodeError):
+                continue
+            if isinstance(query, dict):
+                result.append({"id": row["id"], "name": row["name"], "query": query})
+        return result
+
+    @_database_locked
+    def delete_library_saved_search(self, search_id: int) -> None:
+        with self.connection:
+            cursor = self.connection.execute("DELETE FROM library_saved_searches WHERE id=?", (int(search_id),))
+        if cursor.rowcount != 1:
+            raise KeyError(f"No saved search has ID {search_id}.")
 
     @_database_locked
     def get_game_pgn(self, game_id: int) -> str:

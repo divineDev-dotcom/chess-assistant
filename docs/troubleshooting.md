@@ -13,7 +13,7 @@
 - If a global shortcut cannot be registered, another application may own it. Change or clear the binding under **Settings → Settings center → General & access tab → Windows global shortcuts**.
 - The portable app bundles NV Access's x64 NVDA Controller Client and uses it for announcements when NVDA is running. If NVDA is not running, the app uses Piper; inspect the log if Piper reports a model error.
 - On each chessboard, arrow keys announce the square, piece color and type, and legal destinations. Enter selects a source or destination square. If a screen reader does not announce focused square names, update the app to a build with the chessboard accessibility fix.
-- AI commentary requires an API endpoint, model, and key saved in **Settings → Settings center → AI coach tab**. Live/local commentary is toggled with **Live Games → AI commentary for every live move** or Ctrl+Alt+Shift+J. Saved-game review commentary is toggled with Shift+C. Responses are spoken with the bundled Piper voice and shown in the live dashboard or commentary text field. Provider errors are written to the status line and spoken.
+- AI commentary requires an API endpoint, model, and key saved in **Settings → Settings center → AI coach tab**. Live/local commentary is toggled with **Live Games → AI commentary for local and spectator live moves** or Ctrl+Alt+Shift+J. Saved-game review commentary is toggled with Shift+C. Responses are spoken with the bundled Piper voice and shown in the live dashboard or commentary text field. Provider errors are written to the status line and spoken.
 - Voice input needs a microphone and Windows microphone permission. Hold Ctrl+Alt+Shift+V while speaking a legal move such as “e two to e four”; release to process it.
 
 ## Stockfish is unavailable
@@ -24,7 +24,7 @@
 ## Lichess import or live feed fails
 
 - Use a complete `https://lichess.org/` game, study chapter, or broadcast URL and check network availability.
-- Public feeds need no token. Real-time own-game positions require a token with the correct Lichess scopes.
+- Public spectator feeds need no token. The authenticated real-time stream uses the saved token only to read positions. Games matched to the configured username or token owner are not analyzed live and are saved for post-game review.
 - Retry after a short delay if Lichess rate-limits repeated requests. Imports use direct Lichess APIs rather than browser tabs.
 
 ## AI coaching fails
@@ -32,7 +32,7 @@
 - Check that an API key, model ID, and OpenAI-compatible Chat Completions base URL are configured. Leave the URL blank only when your provider uses the SDK default.
 - On Windows the key is stored in Credential Manager; re-enter it if that credential was removed.
 - Model capabilities and request parameters vary by provider. Use the provider's documented model ID and endpoint.
-- Live commentary is disabled by default. Enable **Live Games → AI commentary for every live move**; each local or monitored move request sends its FEN and PGN history to the selected provider.
+- Live commentary is disabled by default. Enable **Live Games → AI commentary for local and spectator live moves**; each local or verified spectator move request sends its FEN and PGN history to the selected provider.
 
 ## Library issues
 
