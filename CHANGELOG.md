@@ -4,6 +4,7 @@ Notable changes to Chess Assistant are recorded here.
 
 ## Unreleased
 
+- List Maia, player-style, learning, progress, training-plan, exercise, opponent-preparation, and mistake-profile actions directly in saved-game, local-game, and monitored live-board command centers; show readiness reasons and configured shortcuts while keeping the board open.
 - Mark **Ask AI coach** unavailable in Ctrl+K until both the configured model and saved credential are present; the command explains the missing setup without displaying secret values.
 - Keep board command availability synchronized with the underlying action buttons during active analysis, coach requests, and study selection changes.
 - Explain why Ctrl+K library actions are disabled, including the exact number of saved games required and whether filters can be cleared.

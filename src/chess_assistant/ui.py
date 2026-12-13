@@ -757,6 +757,92 @@ def _board_ml_action(owner, action):
     return True
 
 
+def _board_ml_palette_commands(owner, *, require_monitor=False, monitor_active=True):
+    """Expose the board's local-intelligence actions with their real readiness state."""
+    context = _board_ml_context(owner)
+    database = context[0] if context else None
+    _board, _game, player = context[1:4] if context else (None, None, None)
+    has_board = context is not None
+    player_ready = bool(player)
+    try:
+        model_ready = bool(player_ready and database.get_player_style_model(player))
+    except (AttributeError, RuntimeError, sqlite3.Error):
+        model_ready = False
+    try:
+        maia_path = _maia3_executable(database) if database is not None else ""
+        maia_ready = bool(maia_path and Path(maia_path).is_file())
+    except (AttributeError, OSError, TypeError, ValueError):
+        maia_ready = False
+    maia_auto = bool(database and database.get_setting(
+        "ml.maia3.auto_prediction_enabled", "false").casefold() == "true")
+    auto_learn = bool(database and database.get_setting(
+        "ml.player.auto_learn", "true").casefold() == "true")
+    training = bool(getattr(owner, "_board_style_training", False))
+
+    specs = {
+        "maia_predict": ("Predict human-like moves with Maia-3", maia_ready,
+                         "Run Maia-3's local human-move predictor.",
+                         "Configure an existing Maia-3 UCI executable in Settings → On-device intelligence."),
+        "maia_auto": (("Turn automatic Maia-3 predictions off" if maia_auto
+                       else "Turn automatic Maia-3 predictions on"), maia_ready or maia_auto,
+                      "Automatically refresh Maia-3 human-move predictions after board changes.",
+                      "Configure an existing Maia-3 UCI executable in Settings → On-device intelligence."),
+        "player_predict": ("Predict this player's move", model_ready,
+                           "Rank legal moves using the trained local model for the player to move.",
+                           (f"Train a model for {player} first with Ctrl+Alt+P." if player_ready
+                            else "No player is identified for the side to move in this game.")),
+        "player_train": ("Train or update this player's model", player_ready and not training,
+                         "Build the local style model from this player's imported games in the background.",
+                         (f"Model training for {player} is already running." if training
+                          else "No player is identified for the side to move in this game.")),
+        "auto_learn": (("Turn automatic player learning off" if auto_learn
+                        else "Turn automatic player learning on"), has_board,
+                       "Update trained player models when matching games are imported.",
+                       "A current board and database are required."),
+        "player_progress": ("Read this player's progress trend", player_ready,
+                            "Compare this player's recent reviewed games with their earlier baseline.",
+                            "No player is identified for the side to move in this game."),
+        "training_plan": ("Read this player's training plan", player_ready,
+                          "Summarize themes from this player's saved Stockfish reviews.",
+                          "No player is identified for the side to move in this game."),
+        "targeted_exercises": ("Create this player's review exercises", player_ready,
+                               "Create non-duplicate exercises from this player's reviewed critical positions.",
+                               "No player is identified for the side to move in this game."),
+        "opponent_prep": ("Read preparation against this player", player_ready,
+                          "Summarize this player's imported openings and game tendencies.",
+                          "No player is identified for the side to move in this game."),
+        "mistake_profile": ("Read this player's mistake profile", player_ready,
+                            "Summarize this player's saved review classifications.",
+                            "No player is identified for the side to move in this game."),
+    }
+    entries = []
+    for action in BOARD_ML_SHORTCUTS:
+        if action == "intelligence":
+            continue  # The board already exposes its full intelligence workspace action.
+        label, ready, description, unavailable_reason = specs[action]
+        if require_monitor and not monitor_active:
+            ready = False
+            unavailable_reason = "Start the Lichess live monitor before using live-board intelligence actions."
+        try:
+            shortcut = _normalize_shortcut(database.get_setting(
+                f"keyboard.board.{action}", BOARD_SHORTCUT_DEFAULTS[action]
+            )) if database is not None else BOARD_SHORTCUT_DEFAULTS[action]
+        except (AttributeError, TypeError, ValueError):
+            shortcut = BOARD_SHORTCUT_DEFAULTS[action]
+        if not has_board:
+            description = f"{description} A verified board position and database are required."
+        elif not ready:
+            description = f"{description} {unavailable_reason}"
+        entries.append(CommandPaletteEntry(
+            "Live board" if require_monitor else "Current board", label,
+            f"board:ml:{action}", "Chess intelligence",
+            description, lambda action=action: _board_ml_action(owner, action), True,
+            enabled=bool(ready), shortcut=shortcut,
+            keywords=f"maia player style learning opponent training review progress {action.replace('_', ' ')}",
+        ))
+    return entries
+
+
 def _finish_board_style_training(owner, result):
     owner._board_style_training = False
     _board_ml_report(owner, result[0])
@@ -1507,6 +1593,11 @@ def _board_palette_commands(owner, *, coach_setup=None):
             "Turn live move commentary on or off for this local game.", toggle_commentary_action, True,
             shortcut=commentary_shortcut,
         ))
+    # Keep the complete local-intelligence workflow on replay and local-game
+    # boards. Lesson and generated-exercise boards intentionally omit engine/ML
+    # actions so those workspaces remain focused on their tasks.
+    if hasattr(owner, "_current_node") or hasattr(owner, "board_state"):
+        entries.extend(_board_ml_palette_commands(owner))
     # The dashboard's monitored-game board routes shared shortcuts through the
     # main frame rather than implementing saved-review methods itself. Keep the
     # command center in parity with that keyboard route so it remains a real
@@ -1582,21 +1673,10 @@ def _board_palette_commands(owner, *, coach_setup=None):
                 description, run_live_board_action, True, shortcut=shortcut,
                 enabled=live_frame._lichess_monitor_stop is not None,
             ))
-        for shortcut_action in BOARD_ML_SHORTCUTS:
-            configured = live_database.get_setting(
-                f"keyboard.board.{shortcut_action}", BOARD_SHORTCUT_DEFAULTS[shortcut_action]
-            )
-            try:
-                shortcut = _normalize_shortcut(configured)
-            except (TypeError, ValueError):
-                shortcut = BOARD_SHORTCUT_DEFAULTS[shortcut_action]
-            entries.append(CommandPaletteEntry(
-                "Live board", shortcut_action.replace("_", " ").title(),
-                f"dashboard:live:ml:{shortcut_action}", "Chess intelligence",
-                "Run the configured local player prediction, training, or progress action for this live position.",
-                lambda action=shortcut_action: _board_ml_action(owner, action), True,
-                enabled=live_frame._lichess_monitor_stop is not None, shortcut=shortcut,
-            ))
+        entries.extend(_board_ml_palette_commands(
+            owner, require_monitor=True,
+            monitor_active=live_frame._lichess_monitor_stop is not None,
+        ))
     return entries
 
 

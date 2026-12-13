@@ -1006,6 +1006,43 @@ def test_board_command_center_marks_ai_coach_unavailable_until_model_and_key_exi
     database.close()
 
 
+def test_board_command_center_lists_intelligence_actions_with_readiness_and_shortcuts(tmp_path):
+    database = GameDatabase(tmp_path / "board-intelligence-commands.sqlite3")
+    database.set_setting("lichess.username", "Alice")
+    database.set_setting("keyboard.board.player_train", "ctrl+alt+t")
+    database.set_setting("ml.maia3.executable", str(tmp_path / "not-installed.exe"))
+
+    class BoardOwner:
+        def __init__(self):
+            self.database = database
+            self.board_state = chess.Board()
+            self.human_color = chess.WHITE
+            self.opponent_name = "Bob"
+
+    board = BoardOwner()
+    commands = {item.identifier: item for item in ui_module._board_palette_commands(board)}
+
+    assert "board:ml:player_predict" in commands
+    assert not commands["board:ml:player_predict"].enabled
+    assert "Train a model for Alice" in commands["board:ml:player_predict"].description
+    assert commands["board:ml:player_train"].enabled
+    assert commands["board:ml:player_train"].shortcut == "ctrl+alt+t"
+    assert not commands["board:ml:maia_predict"].enabled
+    assert "Configure an existing Maia-3" in commands["board:ml:maia_predict"].description
+    assert "board:ml:training_plan" in commands
+    assert commands["board:ml:training_plan"].enabled
+
+    executable = tmp_path / "maia3.exe"
+    executable.write_bytes(b"placeholder")
+    database.set_setting("ml.maia3.executable", str(executable))
+    commands = {item.identifier: item for item in ui_module._board_palette_commands(board)}
+    assert commands["board:ml:maia_predict"].enabled
+    assert commands["board:ml:maia_auto"].label == "Turn automatic Maia-3 predictions on"
+    assert commands["board:ml:auto_learn"].label == "Turn automatic player learning off"
+
+    database.close()
+
+
 def test_library_context_actions_follow_multi_selection(tmp_path):
     _app = wx.App.GetInstance() or wx.App(False)
     database = GameDatabase(tmp_path / "library-selection-actions.sqlite3")
