@@ -15036,14 +15036,16 @@ class TrainingWorkspaceDialog(AccessibleDialog):
         self.generate_button.SetName("Create training exercises from saved Stockfish review positions")
         self.generate_button.Bind(wx.EVT_BUTTON,self._generate_from_reviews)
         row.Add(self.generate_button,0,wx.RIGHT,8)
-        practice = wx.Button(panel, label="Practice selected")
-        practice.SetName("Practice the selected chess exercise; pressing Enter on an exercise also starts practice")
-        practice.Bind(wx.EVT_BUTTON, self._practice)
-        row.Add(practice, 0, wx.RIGHT, 8)
-        delete = wx.Button(panel, label="Delete exercise")
-        delete.SetName("Delete the selected saved chess exercise")
-        delete.Bind(wx.EVT_BUTTON, self._delete)
-        row.Add(delete, 0, wx.RIGHT, 8)
+        self.practice_button = wx.Button(panel, label="Practice selected")
+        self.practice_button.SetName("Practice the selected chess exercise; pressing Enter on an exercise also starts practice")
+        self.practice_button.Bind(wx.EVT_BUTTON, self._practice)
+        self.practice_button.Disable()
+        row.Add(self.practice_button, 0, wx.RIGHT, 8)
+        self.delete_button = wx.Button(panel, label="Delete exercise")
+        self.delete_button.SetName("Delete the selected saved chess exercise")
+        self.delete_button.Bind(wx.EVT_BUTTON, self._delete)
+        self.delete_button.Disable()
+        row.Add(self.delete_button, 0, wx.RIGHT, 8)
         close = wx.Button(panel, wx.ID_OK, "Close")
         close.SetName("Close the training workspace")
         close.Bind(wx.EVT_BUTTON, lambda _event: self.EndModal(wx.ID_OK))
@@ -15088,6 +15090,9 @@ class TrainingWorkspaceDialog(AccessibleDialog):
             f"Practice progress: {successes_total} solved of {attempts_total} attempts · {success_rate}%"
         )
         self.list.DeleteAllItems()
+        self.practice_button.Disable()
+        self.delete_button.Disable()
+        self.open_source_button.Disable()
         for item in self.items:
             row = self.list.InsertItem(self.list.GetItemCount(), item["prompt"])
             source = f"{item.get('white') or '?'} vs {item.get('black') or '?'}" if item.get("source_game_id") else "Standalone position"
@@ -15183,7 +15188,12 @@ class TrainingWorkspaceDialog(AccessibleDialog):
         return self.items[index] if 0 <= index < len(self.items) else None
 
     def _select(self, event):
-        item = self.items[event.GetIndex()]
+        index = event.GetIndex()
+        if not 0 <= index < len(self.items):
+            return
+        item = self.items[index]
+        self.practice_button.Enable(True)
+        self.delete_button.Enable(True)
         self.open_source_button.Enable(bool(item.get("source_game_id")))
         attempts = item["attempts"]
         rate = f"{100*item['successes']/attempts:.1f}%" if attempts else "not practiced yet"

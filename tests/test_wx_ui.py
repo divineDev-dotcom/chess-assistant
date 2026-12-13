@@ -3014,10 +3014,22 @@ def test_training_workspace_filters_by_side_to_move_and_generates_for_player(tmp
     assert dialog._selected_player_filter() == "Alice"
     assert [item["id"] for item in dialog.items] == [alice_id]
     assert "Alice to move" in dialog.details.GetValue()
+    assert not dialog.practice_button.IsEnabled()
+    assert not dialog.delete_button.IsEnabled()
+    assert not dialog.open_source_button.IsEnabled()
+
+    dialog.list.SetItemState(0, wx.LIST_STATE_SELECTED, wx.LIST_STATE_SELECTED)
+    dialog._select(type("Selection", (), {"GetIndex": lambda _self: 0})())
+    assert dialog.practice_button.IsEnabled()
+    assert dialog.delete_button.IsEnabled()
+    assert dialog.open_source_button.IsEnabled()
 
     dialog.player_filter.SetSelection(dialog.player_filter.FindString("Bob"))
     dialog._refresh()
     assert [item["id"] for item in dialog.items] == [bob_id]
+    assert not dialog.practice_button.IsEnabled()
+    assert not dialog.delete_button.IsEnabled()
+    assert not dialog.open_source_button.IsEnabled()
 
     dialog.player_filter.SetSelection(dialog.player_filter.FindString("All players"))
     dialog._refresh()

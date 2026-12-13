@@ -10,6 +10,7 @@ Notable changes to Chess Assistant are recorded here.
 - Connect opponent review exercises to practice: filter Training workspace by player-to-move, generate reviewed exercises only for that player, and open the filtered workspace directly from a board or Chess intelligence.
 - Run board and study-workspace close actions after dismissing Ctrl+K, so a child command window cannot outlive the board it closes.
 - Keep repertoire practice, note editing, and deletion unavailable until a saved line is selected, including after filters change.
+- Keep training practice, deletion, and source-game review actions synchronized with the filtered exercise selection.
 - Mark **Ask AI coach** unavailable in Ctrl+K until both the configured model and saved credential are present; the command explains the missing setup without displaying secret values.
 - Keep board command availability synchronized with the underlying action buttons during active analysis, coach requests, and study selection changes.
 - Explain why Ctrl+K library actions are disabled, including the exact number of saved games required and whether filters can be cleared.
