@@ -148,6 +148,15 @@ def test_main_library_controls_are_named_and_available_from_command_center(tmp_p
     assert scroll_area.GetScrollPixelsPerUnit()[1] > 0
     assert scroll_area.GetVirtualSize()[1] > scroll_area.GetClientSize()[1]
     assert "Ctrl+K" in scroll_area.GetName()
+    frame.SetSize((720, 560))
+    frame.Layout()
+    scroll_area.FitInside()
+    assert scroll_area.GetSizer().CalcMin()[0] <= scroll_area.GetClientSize()[0]
+    min_width = scroll_area.GetSizer().CalcMin()[0]
+    frame.status.SetLabel("Long status and error message. " * 40)
+    scroll_area.FitInside()
+    assert len(frame.status.GetValue()) > 500
+    assert scroll_area.GetSizer().CalcMin()[0] == min_width
     interactive = (
         wx.TextCtrl, wx.Choice, wx.ComboBox, wx.CheckBox, wx.RadioBox, wx.SpinCtrl,
         wx.Button, wx.ListCtrl, wx.ListBox, wx.TreeCtrl, wx.Notebook,
@@ -180,6 +189,7 @@ def test_main_library_controls_are_named_and_available_from_command_center(tmp_p
     )
     command_labels = {item.label.casefold() for item in commands
                       if isinstance(item, CommandPaletteEntry)}
+    assert "read: status — main window" in command_labels
     command_ids = {item.identifier for item in commands if isinstance(item, CommandPaletteEntry)}
     assert len(command_ids) == len(commands)
     for button in buttons:

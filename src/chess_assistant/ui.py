@@ -1232,6 +1232,22 @@ class CommandPaletteOutput:
     text: str
 
 
+class StatusOutput(wx.TextCtrl):
+    """A compact, wrapping, read-only status area that tolerates long errors."""
+
+    def __init__(self, parent, label=""):
+        super().__init__(parent, value=str(label), style=wx.TE_MULTILINE | wx.TE_READONLY | wx.TE_WORDWRAP)
+        self.SetName("Status")
+        self.SetMinSize((-1, 54))
+
+    def SetLabel(self, label):
+        self.ChangeValue(str(label or ""))
+        self.SetInsertionPoint(0)
+
+    def GetLabel(self):
+        return self.GetValue()
+
+
 def _board_palette_commands(owner, *, coach_setup=None):
     """Expose actions implemented by the currently open board in Ctrl+K."""
     entries = []
@@ -2958,9 +2974,7 @@ class ChessFrame(AccessibleFrame):
         workspace_heading = wx.StaticText(panel, label="WORKSPACES")
         workspace_heading.SetName("Chess workspaces grouped by learning, play, and preparation")
         root.Add(workspace_heading, 0, wx.LEFT | wx.RIGHT | wx.TOP, 8)
-        workspace_grid = wx.FlexGridSizer(rows=1, cols=2, vgap=8, hgap=8)
-        workspace_grid.AddGrowableCol(0, 1)
-        workspace_grid.AddGrowableCol(1, 1)
+        workspace_grid = wx.WrapSizer(wx.HORIZONTAL)
         self.main_workspace_action_buttons = {}
         self.workspace_action_groups = {}
         for group_name, items in (
@@ -2990,7 +3004,7 @@ class ChessFrame(AccessibleFrame):
                 self.main_workspace_action_buttons[label] = button
                 group_buttons.append(button)
             group.Add(actions, 0, wx.ALL | wx.EXPAND, 5)
-            workspace_grid.Add(group, 1, wx.EXPAND)
+            workspace_grid.Add(group, 1, wx.EXPAND | wx.BOTTOM, 8)
             self.workspace_action_groups[group_name] = tuple(group_buttons)
         root.Add(workspace_grid, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
         games_heading = wx.StaticText(panel, label="YOUR GAMES")
@@ -2998,6 +3012,7 @@ class ChessFrame(AccessibleFrame):
         root.Add(games_heading, 0, wx.LEFT | wx.RIGHT | wx.TOP, 8)
         self.games = wx.ListCtrl(panel, style=wx.LC_REPORT)
         self.games.SetName("Saved chess games")
+        self.games.SetMinSize((600, 180))
         for index, (label, width) in enumerate((("White", 150), ("Black", 150), ("Date", 100),
                                                  ("Result", 80), ("Opening", 220), ("Tags", 180))):
             self.games.InsertColumn(index, label, width=width)
@@ -3013,35 +3028,38 @@ class ChessFrame(AccessibleFrame):
                    "Ctrl+Shift+G organizes; Ctrl+Shift+E exports; Ctrl+Shift+T prepares for an opponent."),
         )
         self.library_action_shortcut_help.SetName("Keyboard shortcuts for selected game actions")
+        self.library_action_shortcut_help.Wrap(600)
         selection_actions.Add(self.library_action_shortcut_help, 0, wx.ALL, 6)
-        selection_row = wx.WrapSizer(wx.HORIZONTAL)
         self.selection_summary = wx.StaticText(selection_actions.GetStaticBox(), label="No games selected")
         self.selection_summary.SetName("Number of selected games and available library actions")
-        selection_row.Add(self.selection_summary, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 12)
+        selection_actions.Add(self.selection_summary, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 6)
+        selection_row = wx.FlexGridSizer(rows=0, cols=2, vgap=4, hgap=8)
+        selection_row.AddGrowableCol(0, 1)
+        selection_row.AddGrowableCol(1, 1)
         self.open_selected_button = wx.Button(selection_actions.GetStaticBox(), label="Open and review")
         self.open_selected_button.SetName("Open the selected game on the accessible review board")
         self.open_selected_button.Bind(wx.EVT_BUTTON, self._open_game)
-        selection_row.Add(self.open_selected_button, 0, wx.RIGHT, 6)
+        selection_row.Add(self.open_selected_button, 0, wx.EXPAND)
         self.report_selected_button = wx.Button(selection_actions.GetStaticBox(), label="Game report")
         self.report_selected_button.SetName("Create an AI and Stockfish report for the selected game")
         self.report_selected_button.Bind(wx.EVT_BUTTON, self._create_selected_game_report)
-        selection_row.Add(self.report_selected_button, 0, wx.RIGHT, 6)
+        selection_row.Add(self.report_selected_button, 0, wx.EXPAND)
         self.compare_selected_button = wx.Button(selection_actions.GetStaticBox(), label="Compare games")
         self.compare_selected_button.SetName("Compare two or more selected games")
         self.compare_selected_button.Bind(wx.EVT_BUTTON, self._compare_selected_games)
-        selection_row.Add(self.compare_selected_button, 0, wx.RIGHT, 6)
+        selection_row.Add(self.compare_selected_button, 0, wx.EXPAND)
         self.organize_selected_button = wx.Button(selection_actions.GetStaticBox(), label="Tag and organize")
         self.organize_selected_button.SetName("Add tags and organize the selected games into collections")
         self.organize_selected_button.Bind(wx.EVT_BUTTON, self._organize_selected_games)
-        selection_row.Add(self.organize_selected_button, 0, wx.RIGHT, 6)
+        selection_row.Add(self.organize_selected_button, 0, wx.EXPAND)
         self.export_selected_button = wx.Button(selection_actions.GetStaticBox(), label="Export PGN")
         self.export_selected_button.SetName("Export selected games as a PGN file")
         self.export_selected_button.Bind(wx.EVT_BUTTON, self._export_selected)
-        selection_row.Add(self.export_selected_button, 0, wx.RIGHT, 6)
+        selection_row.Add(self.export_selected_button, 0, wx.EXPAND)
         self.prepare_selected_button = wx.Button(selection_actions.GetStaticBox(), label="Tournament preparation")
         self.prepare_selected_button.SetName("Prepare for the selected game's opponent and track tournament rounds")
         self.prepare_selected_button.Bind(wx.EVT_BUTTON, self._show_tournament_workspace)
-        selection_row.Add(self.prepare_selected_button, 0)
+        selection_row.Add(self.prepare_selected_button, 0, wx.EXPAND)
         selection_actions.Add(selection_row, 0, wx.EXPAND | wx.ALL, 6)
         root.Add(selection_actions, 0, wx.EXPAND | wx.LEFT | wx.RIGHT, 10)
         paging = wx.BoxSizer(wx.HORIZONTAL)
@@ -3054,8 +3072,7 @@ class ChessFrame(AccessibleFrame):
         self.next_games_page.Bind(wx.EVT_BUTTON, self._next_games_page)
         paging.Add(self.next_games_page, 0, wx.LEFT, 8)
         root.Add(paging, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 10)
-        self.status = wx.StaticText(panel, label="Ready. Import a PGN file or search saved games.")
-        self.status.SetName("Status")
+        self.status = StatusOutput(panel, label="Ready. Import a PGN file or search saved games.")
         root.Add(self.status, 0, wx.EXPAND | wx.ALL, 10)
         panel.SetSizer(root)
         panel.FitInside()
@@ -3561,7 +3578,10 @@ class ChessFrame(AccessibleFrame):
             else:
                 conflicts.append(f"{WINDOWS_SHORTCUT_LABELS[action]} ({shortcut})")
         if conflicts and hasattr(self, "status"):
-            self.status.SetLabel("Windows could not register: " + "; ".join(conflicts))
+            log.warning("Windows global shortcuts could not be registered: %s", "; ".join(conflicts))
+            self.status.SetLabel(
+                "Some global shortcuts are already in use. Change them in Settings → General & access."
+            )
 
     def _on_windows_hotkey(self, event):
         action = getattr(self, "_windows_hotkey_actions", {}).get(event.GetId())
