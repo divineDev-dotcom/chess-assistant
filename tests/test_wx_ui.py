@@ -1545,6 +1545,39 @@ def test_dashboard_recommendations_are_available_in_command_center(tmp_path):
     wx.App.GetInstance().ProcessPendingEvents()
 
 
+def test_dashboard_metric_cards_open_related_workspaces_and_gate_empty_results(tmp_path):
+    _app = wx.App.GetInstance() or wx.App(False)
+    database = GameDatabase(tmp_path / "dashboard-metric-actions.sqlite3")
+    frame = ChessFrame(database)
+    metrics = {
+        "games": 0, "players": 0, "reviewed_games": 0, "opening_lines": 0,
+        "training_positions": 0, "tournaments": 0, "lessons_completed": 0,
+    }
+    dashboard = DashboardDialog(frame, "Dashboard", "Ready", live_frame=frame, metrics=metrics)
+    assert set(dashboard.metric_action_buttons) == {
+        "games", "players", "reviewed_games", "opening_lines",
+        "training_positions", "tournaments", "lessons_completed",
+    }
+    assert dashboard.metric_action_buttons["games"].IsEnabled()
+    assert not dashboard.metric_action_buttons["players"].IsEnabled()
+    assert not dashboard.metric_action_buttons["reviewed_games"].IsEnabled()
+    assert dashboard.metric_action_buttons["opening_lines"].IsEnabled()
+    assert dashboard.metric_action_buttons["training_positions"].IsEnabled()
+    assert dashboard.metric_action_buttons["tournaments"].IsEnabled()
+    assert dashboard.metric_action_buttons["lessons_completed"].IsEnabled()
+    commands = ui_module._collect_command_palette_entries(dashboard, frame)
+    for label in ("Browse games", "Compare players", "Review games", "Open repertoire",
+                  "Practice", "Events", "Lessons"):
+        command = next(item for item in commands if item.label == f"{label} — Dashboard")
+        assert command.path == "Dashboard / Buttons"
+        assert command.category == "Workspace actions"
+    assert not next(item for item in commands if item.label == "Review games — Dashboard").enabled
+    dashboard.Destroy()
+    frame.Destroy()
+    database.close()
+    wx.App.GetInstance().ProcessPendingEvents()
+
+
 def test_dashboard_training_recommendation_starts_review_generation(tmp_path, monkeypatch):
     _app = wx.App.GetInstance() or wx.App(False)
     database = GameDatabase(tmp_path / "dashboard-training-recommendation.sqlite3")

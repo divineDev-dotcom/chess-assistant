@@ -13238,11 +13238,22 @@ class DashboardDialog(AccessibleDialog):
         metric_values = metrics or {}
         grid = wx.FlexGridSizer(rows=2, cols=4, vgap=8, hgap=8)
         grid.AddGrowableCol(0, 1); grid.AddGrowableCol(1, 1); grid.AddGrowableCol(2, 1); grid.AddGrowableCol(3, 1)
+        action_specs = {
+            "games": ("Browse games", "_show_game_library", "Open the saved-game library"),
+            "players": ("Compare players", "_compare_players", "Compare players in imported games"),
+            "reviewed_games": ("Review games", "_show_reviewed_games", "Open games with saved Stockfish reviews"),
+            "opening_lines": ("Open repertoire", "_show_saved_repertoire", "Open saved White and Black preparation lines"),
+            "training_positions": ("Practice", "_show_training_workspace", "Open saved chess exercises"),
+            "tournaments": ("Events", "_show_tournament_workspace", "Open tournament preparation and round tracking"),
+            "lessons_completed": ("Lessons", "_show_teach_me", "Continue the guided chess course"),
+        }
+        self.metric_action_buttons = {}
         for key, label in (("games", "Saved games"), ("players", "Players in library"),
                            ("reviewed_games", "Games reviewed"), ("opening_lines", "Saved repertoire lines"),
                            ("training_positions", "Training exercises"), ("tournaments", "Tournament events"),
                            ("lessons_completed", "Chess lessons completed")):
             card = wx.StaticBoxSizer(wx.VERTICAL, panel, label)
+            card.GetStaticBox().SetName(f"Dashboard metric card: {label}")
             value_text = f"{int(metric_values[key]):,}" if key in metric_values else "Loading"
             value = wx.StaticText(card.GetStaticBox(), label=value_text)
             value.SetName(f"Dashboard count: {label}")
@@ -13251,7 +13262,28 @@ class DashboardDialog(AccessibleDialog):
             value_font.SetWeight(wx.FONTWEIGHT_BOLD)
             value.SetFont(value_font)
             card.Add(value, 0, wx.ALL, 7)
+            button_label, method_name, action_description = action_specs[key]
+            action_button = wx.Button(card.GetStaticBox(), label=button_label)
+            action_button.SetName(f"{action_description}; dashboard count is {value_text}")
+            action_button.Bind(
+                wx.EVT_BUTTON,
+                lambda _event, method=method_name: self._open_workspace_tool(method),
+            )
+            count = metric_values.get(key)
+            if count is not None and ((key == "reviewed_games" and count <= 0)
+                                      or (key == "players" and count < 2)):
+                reason = ("fewer than two players are in the library" if key == "players" else
+                          "no games have a saved Stockfish review")
+                action_button.SetName(f"{action_description}; unavailable because {reason}.")
+                action_button.Disable()
+                visible_reason = ("Needs at least two imported players." if key == "players" else
+                                  "Analyze a game to create a saved review.")
+                reason_text = wx.StaticText(card.GetStaticBox(), label=visible_reason)
+                reason_text.SetName(f"Why {button_label} is unavailable: {reason}")
+                card.Add(reason_text, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 7)
+            card.Add(action_button, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 6)
             grid.Add(card, 1, wx.EXPAND)
+            self.metric_action_buttons[key] = action_button
         root.Add(grid, 0, wx.EXPAND | wx.ALL, 10)
         self.workspace_action_buttons = {}
         recommendations = _dashboard_recommendations(metrics, recent_game, has_open_recordings)
