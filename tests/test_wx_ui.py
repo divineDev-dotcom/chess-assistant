@@ -137,6 +137,56 @@ def test_chessboard_accepts_repeated_arrow_keydown_and_space_selects_once():
     _app.ProcessPendingEvents()
 
 
+def test_main_library_controls_are_named_and_available_from_command_center(tmp_path):
+    _app = wx.App.GetInstance() or wx.App(False)
+    database = GameDatabase(tmp_path / "main-window-accessibility.sqlite3")
+    frame = ChessFrame(database)
+    ui_module._ensure_accessible_names(frame)
+    interactive = (
+        wx.TextCtrl, wx.Choice, wx.ComboBox, wx.CheckBox, wx.RadioBox, wx.SpinCtrl,
+        wx.Button, wx.ListCtrl, wx.ListBox, wx.TreeCtrl, wx.Notebook,
+        wx.FilePickerCtrl, wx.DirPickerCtrl, wx.Gauge,
+    )
+    unnamed_defaults = {"", "text", "textctrl", "choice", "combobox", "checkbox", "radiobox",
+                        "spinctrl", "button", "wxbutton", "listbox", "listctrl", "treectrl",
+                        "notebook", "filepickerctrl", "dirpickerctrl", "gauge"}
+    buttons = []
+    pending = [frame]
+    while pending:
+        parent = pending.pop()
+        children = parent.GetChildren()
+        pending.extend(children)
+        for control in children:
+            if not isinstance(control, interactive):
+                continue
+            assert control.GetName().strip().casefold() not in unnamed_defaults, (
+                f"Main library has an unnamed {type(control).__name__}"
+            )
+            if isinstance(control, wx.Button):
+                if type(control.GetParent()).__name__ != "ChessBoardPanel":
+                    buttons.append(control)
+
+    commands = (
+        frame._menu_command_catalog()
+        + ui_module._main_window_palette_commands(frame)
+        + ui_module._unlisted_button_palette_commands(frame, frame._menu_command_catalog())
+        + ui_module._workspace_field_palette_commands(frame, frame._menu_command_catalog())
+    )
+    command_labels = {item.label.casefold() for item in commands
+                      if isinstance(item, CommandPaletteEntry)}
+    command_ids = {item.identifier for item in commands if isinstance(item, CommandPaletteEntry)}
+    assert len(command_ids) == len(commands)
+    for button in buttons:
+        label = button.GetLabel().split("\t", 1)[0].replace("&", "").strip()
+        assert (label.casefold() in command_labels
+                or any(str(identifier).startswith(f"button:ChessFrame:{button.GetId()}")
+                       for identifier in command_ids)), f"Ctrl+K cannot reach the {label!r} button"
+
+    frame.Destroy()
+    database.close()
+    _app.ProcessPendingEvents()
+
+
 def test_accessible_dialog_base_caps_fixed_windows_to_available_work_area(monkeypatch):
     _app = wx.App.GetInstance() or wx.App(False)
     frame = wx.Frame(None)
