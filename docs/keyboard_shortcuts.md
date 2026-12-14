@@ -24,8 +24,8 @@ On every chessboard, use **Alt+K/Q/R/B/N/P** to jump to a king, queen, rook, bis
 | Ctrl+Shift+N | Add or edit the selected move's PGN comment, colored arrow, or square mark (saved-game review) |
 | Ctrl+Shift+L | Open puzzles, Masters Explorer, and book tools initialized at this position (saved-game review) |
 | Shift+C | Toggle AI commentary for a saved review, local Stockfish game, or monitored live game |
-| Ctrl+Up | Switch a saved-game review to Board view |
-| Ctrl+Down | Switch a saved-game review to Actions view |
+| Ctrl+Up | Switch the active game, review, or board-editor window to Board view |
+| Ctrl+Down | Switch the active game, review, or board-editor window to Actions view |
 | Shift+Left / Shift+Right | Switch to the previous / next PGN branch at the selected position (saved-game review) |
 | Alt+I | Open Chess intelligence settings at the current position |
 | Alt+M | Predict human-like moves with the configured Maia-3 model |
@@ -71,12 +71,12 @@ Choose **Settings → Settings center → General & access tab → Windows globa
 | G | Announce game status |
 | Q | Ask AI coach |
 | H | Open game history |
-| V (hold) | Push to talk: speak a move on the local Stockfish board; release to confirm and play it |
+| Shift+V (hold) | Push to talk on an editable board; release to submit the legal move |
 | J | Toggle live AI commentary for local and monitored games |
 
 Global shortcuts are registered while the app is running. Clear a binding to disable it. Windows may reject shortcuts reserved by another program; conflicts are reported in the app status bar.
 
-Voice input opens the microphone first and announces when it is ready. Hold Ctrl+Alt+Shift+V, wait for the listening cue, say source and destination squares (for example, “e two to e four”), then release. The app validates and plays the legal move. The local Stockfish board also provides a Start/Stop voice move button. Voice input is local-board-only, works offline, and never submits online moves.
+Voice input opens the microphone first and announces when it is ready. On any editable chessboard, hold Shift+V, wait for the listening cue, speak a move (for example, “e two to e four,” “knight to c three,” or “knight from b one to c three”), then release to parse and play it. Castling can be spoken as “short castle” or “long castle.” Repeated key-down events while the key is held are ignored; they do not stop capture. The app checks the move against the board’s current legal position and submits it through that board’s normal move handling. This works on the local Stockfish game, board editor, lesson and training boards, manual recording, and editable review variations. Ctrl+Alt+Shift+V remains available as the configurable global shortcut. Voice recognition works offline and does not submit moves to Lichess.
 
 Live AI commentary is off by default. Toggle it with Ctrl+Alt+Shift+J, the local game board checkbox, or **Live Games → AI commentary for local and spectator live moves**. It comments on local Stockfish moves and verified spectator games/broadcasts with the exact FEN, PGN history, selected style, and available Stockfish analysis. It does not generate move advice for a verified active game belonging to the configured username or authenticated API-token account; those games are saved for review after play. Live responses are limited to one or two spoken sentences (up to 35 words), and queued older positions are dropped. Speech uses the bundled Piper HFC Female English (United States) voice, including while NVDA is running. Provider/network latency may still vary.
 

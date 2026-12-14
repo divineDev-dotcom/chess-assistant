@@ -2,6 +2,14 @@
 
 Notable changes to Chess Assistant are recorded here.
 
+## 0.4.14 - 2026-12-15
+
+- Keep Shift+V voice capture active through key-repeat events and process moves on release; add correctly spaced spoken square phrases, piece names, source-square disambiguation, promotions, captures, and castling.
+- Enable voice moves on every editable board and route recognized moves through each board's legal-move handler.
+- Make Ctrl+Up/Down switch between Board and Actions views in Stockfish games and the board editor.
+- Import Lichess tournament overview, round, and game broadcast links through the matching official PGN API endpoints; select game-specific exports using both round and game IDs.
+- Find Chess-Results pairing tables below title rows and explain when a downloaded Starting rank spreadsheet contains players but no pairings.
+
 ## 0.4.13 - 2026-12-14
 
 - Keep SQLite at schema 14 while storing additive aliases and saved searches; safely normalize known schema-15 libraries for Chess Assistant 0.4.9 compatibility and retain restore support for schema-15 backups.

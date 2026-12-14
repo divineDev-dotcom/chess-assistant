@@ -71,30 +71,36 @@ def game_id_from_url(url: str) -> str:
 
 
 def broadcast_reference_from_url(url: str) -> tuple[str, str | None]:
-    """Extract the round ID and optional game ID from a Lichess broadcast URL.
+    """Extract a broadcast/round ID and optional game ID from a Lichess URL.
 
-    A URL ending after the round ID identifies the whole round. A game-specific
-    URL has one additional path segment for the game ID.
+    Tournament overview links have ``/broadcast/<slug>/<broadcastId>``, round
+    links add ``/<roundSlug>/<roundId>``, and game links add ``/<gameId>``.
+    The API method selects the correct PGN endpoint from the URL's path shape.
     """
     parsed = urlparse(url)
-    if parsed.scheme != "https" or parsed.hostname not in {"lichess.org", "www.lichess.org"}:
+    if (parsed.scheme != "https" or parsed.hostname not in {"lichess.org", "www.lichess.org"}
+            or parsed.username or parsed.password or parsed.port):
         raise LichessError("Enter an HTTPS Lichess broadcast game URL.")
     parts = [part for part in parsed.path.split("/") if part]
-    if len(parts) not in {4, 5} or parts[0] != "broadcast":
-        raise LichessError("Paste a Lichess broadcast round URL or a game URL ending in its round and game IDs.")
-    round_id = parts[3]
-    game_id = parts[4] if len(parts) == 5 else None
-    if not _BROADCAST_ID.fullmatch(round_id):
+    if parts and parts[0] == "broadcast" and len(parts) == 3:
+        resource_id, game_id = parts[2], None
+    elif parts and parts[0] == "broadcast" and len(parts) in {4, 5}:
+        resource_id, game_id = parts[3], parts[4] if len(parts) == 5 else None
+    else:
         raise LichessError(
-            f"Invalid Lichess broadcast round ID {round_id!r}: expected an 8-, 10-, or 12-character ID. "
-            "Paste the broadcast round link copied from Lichess."
+            "Paste a Lichess tournament broadcast URL, a round URL, or a game URL ending in its round and game IDs."
+        )
+    if not _BROADCAST_ID.fullmatch(resource_id):
+        raise LichessError(
+            f"Invalid Lichess broadcast or round ID {resource_id!r}: expected an 8-, 10-, or 12-character ID. "
+            "Copy the broadcast or round URL from Lichess."
         )
     if game_id is not None and not _BROADCAST_ID.fullmatch(game_id):
         raise LichessError(
             f"Invalid Lichess broadcast game ID {game_id!r}: expected an 8-, 10-, or 12-character ID. "
             "Use the link for a single game, not just its round."
         )
-    return round_id, game_id
+    return resource_id, game_id
 
 
 def study_reference_from_url(url: str) -> tuple[str, str | None]:
@@ -595,8 +601,9 @@ class LichessClient:
         if "://" in game_id_or_url:
             parsed = urlparse(game_id_or_url)
             if "/broadcast/" in parsed.path:
+                resolved_url = game_id_or_url
                 try:
-                    round_id, game_id = broadcast_reference_from_url(game_id_or_url)
+                    resource_id, game_id = broadcast_reference_from_url(game_id_or_url)
                 except LichessError as direct_link_error:
                     # Lichess's share link can be a short tournament URL that
                     # redirects to its current round. Resolve that public page
@@ -605,9 +612,13 @@ class LichessClient:
                     resolved_url = self._resolve_broadcast_share_url(game_id_or_url)
                     if resolved_url == game_id_or_url:
                         raise direct_link_error
-                    round_id, game_id = broadcast_reference_from_url(resolved_url)
-                pgn = self.export_broadcast_round(round_id)
-                return self._select_broadcast_game(pgn, game_id) if game_id else pgn
+                    resource_id, game_id = broadcast_reference_from_url(resolved_url)
+                path_parts = [part for part in urlparse(resolved_url).path.split("/") if part]
+                if len(path_parts) == 3:
+                    pgn = self.export_broadcast(resource_id)
+                else:
+                    pgn = self.export_broadcast_round(resource_id)
+                return self._select_broadcast_game(pgn, game_id, round_id=resource_id if len(path_parts) == 5 else None) if game_id else pgn
             if parsed.path.startswith("/study/"):
                 return self.export_study(game_id_or_url)
         game_id = _public_game_id(game_id_from_url(game_id_or_url)) if "://" in game_id_or_url else _public_game_id(game_id_or_url)
@@ -643,17 +654,37 @@ class LichessClient:
             raise LichessError("Invalid Lichess broadcast round ID.")
         return self._export_pgn(f"https://lichess.org/api/broadcast/round/{round_id}.pgn", "broadcast round")
 
+    def export_broadcast(self, broadcast_id: str) -> str:
+        """Export every game from every round of a public Lichess broadcast."""
+        if not _BROADCAST_ID.fullmatch(broadcast_id):
+            raise LichessError("Invalid Lichess broadcast ID.")
+        return self._export_pgn(f"https://lichess.org/api/broadcast/{broadcast_id}.pgn", "broadcast")
+
     @staticmethod
-    def _select_broadcast_game(pgn: str, game_id: str) -> str:
-        """Return only the PGN whose GameURL ends in the requested game ID."""
+    def _select_broadcast_game(pgn: str, game_id: str, *, round_id: str | None = None) -> str:
+        """Return only the uniquely matching game from broadcast PGN metadata."""
         stream = StringIO(pgn)
+        matches = []
         while game := chess.pgn.read_game(stream):
             page = game.headers.get("GameURL", "")
             parts = [part for part in urlparse(page).path.split("/") if part]
-            if parts and (parts[-1] == game_id or (len(parts[-1]) >= 8 and game_id[:8] == parts[-1][:8])):
+            if not parts:
+                continue
+            page_game_id = parts[-1]
+            page_round_id = parts[-2] if len(parts) >= 5 else None
+            same_game = page_game_id == game_id or (
+                len(page_game_id) >= 8 and len(game_id) >= 8
+                and page_game_id[:8] == game_id[:8]
+            )
+            same_round = round_id is None or page_round_id == round_id
+            if same_game and same_round:
                 exporter = chess.pgn.StringExporter(headers=True, variations=True, comments=True)
-                return game.accept(exporter)
-        raise LichessError("The broadcast round export did not contain the game ID from this URL.")
+                matches.append(game.accept(exporter))
+        if len(matches) == 1:
+            return matches[0]
+        if len(matches) > 1:
+            raise LichessError("More than one broadcast game matched this ID. Paste the full game-specific URL.")
+        raise LichessError("The broadcast PGN did not contain this game ID and round ID.")
 
     def export_study(self, study_url: str) -> str:
         """Export one Lichess study chapter or every chapter from a study URL."""

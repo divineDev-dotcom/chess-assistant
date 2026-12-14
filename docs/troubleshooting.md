@@ -14,7 +14,7 @@
 - Choose Piper, NVDA, or System default (SAPI) for app-generated speech in **Settings → Settings center → General & access → Speech and accessibility**. New installs default to Piper. If the chosen voice is unavailable, the app falls back to an available engine; inspect the log if speech still fails. AI commentary always uses Piper.
 - On each chessboard, arrow keys announce the square and piece color/type. Legal destinations can be included with **Speak legal moves when navigating to a piece** under **Settings → Settings center → General & access**; it is off by default for faster, shorter navigation. Enter selects a source or destination square. If a screen reader does not announce focused square names, update the app to a build with the chessboard accessibility fix.
 - AI commentary requires an API endpoint, model, and key saved in **Settings → Settings center → AI coach tab**. Live/local commentary is toggled with **Live Games → AI commentary for local and spectator live moves** or Ctrl+Alt+Shift+J. Saved-game review commentary is toggled with Shift+C. Responses are spoken with the bundled Piper voice and shown in the live dashboard or commentary text field. Provider errors are written to the status line and spoken.
-- Voice input needs a microphone and Windows microphone permission. Hold Ctrl+Alt+Shift+V while speaking a legal move such as “e two to e four”; release to process it.
+- Voice input needs a microphone and Windows microphone permission. Focus an editable board, hold Shift+V until you hear “Listening,” say a legal move, then release. The app ignores key-repeat events while held. You can say “knight to c three,” “knight from b one to c three,” or “short castle.”
 
 ## Stockfish is unavailable
 

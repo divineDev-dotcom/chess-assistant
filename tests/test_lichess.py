@@ -54,6 +54,27 @@ def test_extracts_broadcast_round_and_game_ids():
     ) == ("abcd1234", "efgh5678")
 
 
+def test_broadcast_overview_url_resolves_all_rounds(monkeypatch):
+    client = LichessClient()
+    requested = []
+    monkeypatch.setattr(client, "_export_pgn", lambda url, label: requested.append((url, label)) or "PGN")
+
+    assert client.export_game("https://lichess.org/broadcast/weekly-open/MFr6IhpK") == "PGN"
+    assert requested == [("https://lichess.org/api/broadcast/MFr6IhpK.pgn", "broadcast")]
+
+
+def test_broadcast_game_url_selects_game_by_both_round_and_game_id():
+    pgn = (
+        '[Event "Broadcast"]\n[GameURL "https://lichess.org/broadcast/tour/round/abcd1234/efgh5678"]\n\n1. e4 *\n\n'
+        '[Event "Broadcast"]\n[GameURL "https://lichess.org/broadcast/tour/round/other1234/efgh5678"]\n\n1. d4 *\n'
+    )
+
+    selected = LichessClient._select_broadcast_game(pgn, "efgh5678", round_id="abcd1234")
+
+    assert "1. e4" in selected
+    assert "1. d4" not in selected
+
+
 def test_broadcast_normalizer_emits_only_new_legal_moves():
     from io import StringIO
 

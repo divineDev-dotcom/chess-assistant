@@ -108,8 +108,8 @@ def read_round_sheet(path: str | Path, *, player_name: str = "", max_bytes: int 
         dialect = csv.Sniffer().sniff(text[:8192], delimiters=",;\t")
     except csv.Error:
         dialect = csv.excel
-    reader = csv.DictReader(io.StringIO(text), dialect=dialect)
-    if not reader.fieldnames:
+    raw_rows = list(csv.reader(io.StringIO(text), dialect=dialect))
+    if not raw_rows:
         raise TournamentImportError("Tournament CSV needs a header row.")
     aliases = {
         "round": {"round", "rd", "roundnumber", "roundno", "runde"},
@@ -121,21 +121,40 @@ def read_round_sheet(path: str | Path, *, player_name: str = "", max_bytes: int 
         "notes": {"notes", "comment", "remarks"},
     }
     mapped: dict[str, str] = {}
-    for column in reader.fieldnames:
-        normalized = _key(column or "")
-        for target, names in aliases.items():
-            if normalized in names and target not in mapped:
-                mapped[target] = column
+    header_index = None
+    # Chess-Results exports commonly put the event title and export timestamp
+    # above the actual table headings. Search a small bounded preamble instead
+    # of assuming that the first row is the header.
+    for index, candidate in enumerate(raw_rows[:30]):
+        candidate_map: dict[str, str] = {}
+        for column in candidate:
+            normalized = _key(column or "")
+            for target, names in aliases.items():
+                if normalized in names and target not in candidate_map:
+                    candidate_map[target] = column
+        if "round" in candidate_map and ("opponent" in candidate_map or {"white", "black"} <= candidate_map.keys()):
+            mapped, header_index = candidate_map, index
+            break
     if "round" not in mapped or not ("opponent" in mapped or {"white", "black"} <= mapped.keys()):
+        flattened = " ".join(_key(cell) for row in raw_rows[:30] for cell in row)
+        if "startingrank" in flattened and ("fideid" in flattened or "federation" in flattened):
+            raise TournamentImportError(
+                "This Chess-Results file is a Starting rank/player list. It contains the tournament roster, "
+                "but no round pairings or results to import. On Chess-Results, open the tournament's "
+                "pairings/rounds page and export the round pairings sheet instead."
+            )
         raise TournamentImportError(
-            "CSV needs Round and Opponent columns, or Round, White, and Black columns. "
-            "Optional columns are Color, Result, and Notes."
+            "Could not find a round-pairings table in the first 30 rows. The table needs Round and Opponent "
+            "columns, or Round, White, and Black columns. Optional columns are Color, Result, and Notes."
         )
+    data_rows = raw_rows[header_index + 1:]
     username = player_name.strip().casefold()
     imported: list[dict[str, str | None]] = []
-    for line, source in enumerate(reader, 2):
-        if line > max_rows + 1:
+    for line, values in enumerate(data_rows, header_index + 2):
+        if line - header_index - 1 > max_rows:
             raise TournamentImportError(f"Tournament CSV exceeds the {max_rows:,}-row import limit.")
+        source = {column: values[index] if index < len(values) else ""
+                  for index, column in enumerate(raw_rows[header_index])}
         row = {name: (source.get(column) or "").strip() for name, column in mapped.items()}
         round_label = row.get("round", "")
         if not round_label:

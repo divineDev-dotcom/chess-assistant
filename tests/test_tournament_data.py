@@ -72,6 +72,35 @@ def test_xlsx_pairing_sheet_reads_shared_strings_and_links_player_by_name(tmp_pa
     }]
 
 
+def test_pairing_csv_finds_table_after_chess_results_preamble(tmp_path):
+    path = tmp_path / "chess-results.csv"
+    path.write_text(
+        "From the Tournament-Database of Chess-Results\n"
+        "Spring Open 2026\n"
+        "Last update 12.12.2026\n"
+        "Round,White,Black,Result\n"
+        "1,Alice,Bob,1-0\n",
+        encoding="utf-8",
+    )
+
+    assert read_round_sheet(path, player_name="Alice") == [{
+        "round_label": "1", "opponent": "Bob", "color": "white", "result": "1-0",
+        "status": "played", "notes": "",
+    }]
+
+
+def test_chess_results_starting_rank_export_explains_missing_pairings(tmp_path):
+    path = tmp_path / "chessResultsList.csv"
+    path.write_text(
+        "From Chess-Results\nSpring Open 2026\nStarting rank\n"
+        "No.,,Name,FideID,FED,Rtg\n1,,Alice,123,IND,1500\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(TournamentImportError, match="Starting rank/player list"):
+        read_round_sheet(path, player_name="Alice")
+
+
 @pytest.mark.parametrize("contents,player,error", [
     ("Round,White,Black\n1,Alice,Bob\n", "", "Set the event's player name"),
     ("Round,White,Black\n1,Carol,Bob\n", "Alice", "does not contain the event player"),

@@ -535,7 +535,7 @@ BOARD_SHORTCUT_DEFAULTS = {
     "position": "p", "opening": "o", "status": "g", "coach": "q", "flip": "r",
     "variations": "v", "previous_branch": "shift+left", "next_branch": "shift+right",
     "play_best": "shift+b", "last_move": "shift+l", "undo": "u", "new_game": "n", "save_game": "s",
-    "review_commentary": "shift+c",
+    "review_commentary": "shift+c", "voice_move": "shift+v",
     "annotate": "ctrl+shift+n", "study_tools": "ctrl+shift+l",
     "tree": "t",
     "intelligence": "alt+i", "maia_predict": "alt+m", "maia_auto": "ctrl+alt+m",
@@ -4402,7 +4402,7 @@ class ChessFrame(AccessibleFrame):
         with wx.TextEntryDialog(
             self,
             "Paste the full Lichess game, study, or broadcast URL copied from Lichess. "
-            "A broadcast round link imports every game in that round; you do not need an individual game link.",
+            "A broadcast overview link imports all rounds, a round link imports that round, and a game-specific link imports only that game.",
             "Import from Lichess",
         ) as dialog:
             if dialog.ShowModal() != wx.ID_OK:
@@ -6502,6 +6502,8 @@ class ChessBoardPanel(wx.Panel):
         self._announce = announce
         self._square_selected = square_selected
         self._shortcut_pressed = shortcut_pressed
+        self._voice_move_active = False
+        self._voice_move_release = None
         self._selected_recording_square = None
         self._position_initialized = False
         self._last_layout_flipped = None
@@ -6886,6 +6888,10 @@ class ChessBoardPanel(wx.Panel):
 
     def _on_key_down(self, event):
         key = event.GetKeyCode()
+        shortcut = _event_shortcut(event)
+        if self._square_selected and self._matches_board_shortcut("voice_move", shortcut):
+            self._start_voice_move(key)
+            return
         if event.AltDown() and not event.ControlDown() and not event.ShiftDown():
             if 0 <= key < 128 and chr(key).casefold() in {
                 "k", "q", "r", "b", "n", "p",
@@ -6913,6 +6919,111 @@ class ChessBoardPanel(wx.Panel):
         if self._shortcut_pressed and self._shortcut_pressed(event):
             return
         event.Skip()
+
+    def _matches_board_shortcut(self, action, shortcut):
+        owner = self.GetParent()
+        seen = set()
+        while owner is not None and id(owner) not in seen:
+            seen.add(id(owner))
+            database = getattr(owner, "database", None)
+            if database is not None:
+                configured = database.get_setting(
+                    f"keyboard.board.{action}", BOARD_SHORTCUT_DEFAULTS[action]
+                )
+                try:
+                    return _normalize_shortcut(configured) == shortcut
+                except ValueError:
+                    return shortcut == BOARD_SHORTCUT_DEFAULTS[action]
+            try:
+                owner = owner.GetParent()
+            except (AttributeError, RuntimeError):
+                owner = None
+        return shortcut == BOARD_SHORTCUT_DEFAULTS[action]
+
+    def _start_voice_move(self, release_key_code):
+        """Use the shared offline recognizer, then submit through this board's move callback."""
+        if self._voice_move_active:
+            # wx can repeat key-down while Shift+V remains held. Repeats must
+            # not act as a second press and cancel the microphone session.
+            return
+        try:
+            from .accessibility import bundled_voice_asset
+            if not bundled_voice_asset("vosk-model-small-en-us-0.15", directory=True).is_dir():
+                raise RuntimeError("Offline voice recognition is not installed in the app package.")
+        except Exception as exc:
+            if self._announce:
+                self._announce(str(exc))
+            return
+        self._voice_move_active = True
+        board = self._board.copy(stack=True)
+        start_fen = board.fen()
+        released = threading.Event()
+        ready = threading.Event()
+        self._voice_move_release = released
+        if self._announce:
+            self._announce("Opening the microphone. Hold Shift plus V until you hear Listening, then say your move.")
+
+        def recognize():
+            try:
+                from .voice_moves import recognize_move, resolve_spoken_move
+                spoken = recognize_move(board, released, on_ready=lambda: (
+                    ready.set(), wx.CallAfter(
+                        self._announce, "Listening. Say source and destination, for example e two to e four."
+                    ) if self._announce else None
+                ))
+                result = (spoken, resolve_spoken_move(board, spoken), None)
+            except Exception as exc:
+                released.set()
+                ready.set()
+                result = ("", None, str(exc))
+            wx.CallAfter(self._finish_board_voice_move, start_fen, result)
+
+        def watch_release():
+            import ctypes
+            virtual_key = release_key_code & 0xFF
+            while not released.is_set() and not ready.wait(0.025):
+                pass
+            if released.is_set():
+                return
+            user32 = ctypes.windll.user32
+            if not (user32.GetAsyncKeyState(virtual_key) & 0x8000):
+                released.set()
+                return
+            while not released.is_set():
+                if not (user32.GetAsyncKeyState(virtual_key) & 0x8000):
+                    released.set()
+                    return
+                released.wait(0.025)
+
+        threading.Thread(target=recognize, name="board-voice-move", daemon=True).start()
+        threading.Thread(target=watch_release, name="board-voice-release", daemon=True).start()
+
+    def _finish_board_voice_move(self, start_fen, result):
+        self._voice_move_active = False
+        if getattr(self, "_voice_move_release", None) is not None:
+            self._voice_move_release = None
+        try:
+            if self.IsBeingDeleted():
+                return
+        except RuntimeError:
+            return
+        spoken, move, error = result
+        if error:
+            if self._announce:
+                self._announce(f"Voice move failed: {error}")
+            return
+        if self._board.fen() != start_fen:
+            if self._announce:
+                self._announce("The board changed while listening. Say the move again from the current position.")
+            return
+        if not isinstance(move, chess.Move) or move not in self._board.legal_moves:
+            if self._announce:
+                self._announce(f"I heard {spoken or 'no move'}, but could not match it to a legal move.")
+            return
+        source, destination = move.from_square, move.to_square
+        self._on_square_button(source)
+        self._on_square_button(destination)
+        self.squares[destination].SetFocus()
 
     def flip(self):
         self.set_orientation(not self._flipped)
@@ -9405,8 +9516,10 @@ class PlayStockfishFrame(AccessibleFrame):
         self._clock_running_color = None
         self._clock_last_update = time.monotonic()
         self._clock_expired_color = None
+        self._game_view_mode = "board"
         panel = wx.Panel(self)
         root = wx.BoxSizer(wx.VERTICAL)
+        self._main_view_sizer = root
         self.config_summary = wx.StaticText(panel, label="")
         self.config_summary.SetName(f"Current {self.engine_name} game configuration")
         root.Add(self.config_summary, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 8)
@@ -9511,6 +9624,7 @@ class PlayStockfishFrame(AccessibleFrame):
             button.Bind(wx.EVT_BUTTON, lambda _event, selected=action: self._request_play_analysis(selected))
             analysis_buttons.Add(button, 0, wx.ALL, 3)
         root.Add(analysis_buttons, 0, wx.ALIGN_CENTER | wx.ALL, 2)
+        self._action_view_sizers = (buttons, analysis_buttons, command_row)
         panel.SetSizer(root)
         self._clock_timer = wx.Timer(self)
         self.Bind(wx.EVT_TIMER, self._on_clock_timer, self._clock_timer)
@@ -9519,6 +9633,7 @@ class PlayStockfishFrame(AccessibleFrame):
         self._announced_thinking_move = None
         self.Bind(wx.EVT_CLOSE, self._mark_closing)
         self.Bind(wx.EVT_CHAR_HOOK, self._on_key)
+        self._set_game_view("board", announce=False)
         self.board.squares[chess.E4].SetFocus()
         self._new_game(None)
 
@@ -9527,6 +9642,34 @@ class PlayStockfishFrame(AccessibleFrame):
         announce = getattr(parent, "announce_to_screen_reader", None)
         if callable(announce):
             announce(text)
+
+    def _set_game_view(self, view, *, announce=True):
+        """Switch the local game/editor between the board and its action workspace."""
+        if view not in {"board", "actions"} or self._closing or self.IsBeingDeleted():
+            return
+        show_actions = view == "actions"
+        self._game_view_mode = view
+        sizer = self._main_view_sizer
+        sizer.Show(self.board, not show_actions)
+        sizer.Show(self.evaluation_label, not show_actions)
+        sizer.Show(self.evaluation_bar, not show_actions)
+        sizer.Show(self.evaluation_graph, show_actions)
+        for control in (self.annotation_output, self.commentary_output,
+                        self.commentary_toggle, self.engine_output):
+            sizer.Show(control, show_actions)
+        for action_sizer in self._action_view_sizers:
+            sizer.Show(action_sizer, show_actions)
+        sizer.Layout()
+        self.Layout()
+        if show_actions:
+            target = self.command_finder_button if self.command_finder_button.IsShown() else self.save_button
+            target.SetFocus()
+            message = "Actions view. Use Tab or the command palette to reach game actions. Press Control plus Up for the board."
+        else:
+            self.board.squares[self.board._cursor_square].SetFocus()
+            message = "Board view. Press Control plus Down for actions."
+        if announce:
+            self._announce(message)
 
     def _toggle_voice_move_listening(self, _event=None):
         """Button-operated push-to-talk for keyboard and mouse users."""
@@ -9538,7 +9681,7 @@ class PlayStockfishFrame(AccessibleFrame):
             return
         self.start_voice_move(until_key_release=False)
 
-    def start_voice_move(self, *, until_key_release=True):
+    def start_voice_move(self, *, until_key_release=True, release_key_code=None):
         """Listen for a legal move; the global shortcut stops on key release."""
         if self._voice_listening:
             self._voice_release_event.set()
@@ -9563,12 +9706,13 @@ class PlayStockfishFrame(AccessibleFrame):
         self._voice_release_event = released
         ready = threading.Event()
         self._announce("Opening the microphone. Wait for the listening cue, then say a move.")
-        try:
-            key_code = self.GetParent()._windows_hotkey_parts(
-                self.database.get_setting("keyboard.global.voice_move", WINDOWS_SHORTCUT_DEFAULTS["voice_move"])
-            )[1]
-        except Exception:
-            key_code = ord("V")
+        if release_key_code is None:
+            try:
+                release_key_code = self.GetParent()._windows_hotkey_parts(
+                    self.database.get_setting("keyboard.global.voice_move", WINDOWS_SHORTCUT_DEFAULTS["voice_move"])
+                )[1]
+            except Exception:
+                release_key_code = ord("V")
 
         def work():
             try:
@@ -9588,15 +9732,17 @@ class PlayStockfishFrame(AccessibleFrame):
         def wait_for_release():
             import ctypes
             user32 = ctypes.windll.user32
-            virtual_key = key_code & 0xFF
-            # WM_HOTKEY arrives on key-down. Don't treat an initially-up key as
-            # a release; wait until the microphone is ready and observe key-down.
+            virtual_key = release_key_code & 0xFF
+            # Wait for the listening cue, then stop if the user released the
+            # key while the audio device was opening. Otherwise an early
+            # release could leave this worker waiting for a second key-down.
             while not released.is_set() and not ready.wait(0.025):
                 pass
             if released.is_set():
                 return
-            while not released.is_set() and not (user32.GetAsyncKeyState(virtual_key) & 0x8000):
-                released.wait(0.01)
+            if not (user32.GetAsyncKeyState(virtual_key) & 0x8000):
+                released.set()
+                return
             while not released.is_set():
                 if not (user32.GetAsyncKeyState(virtual_key) & 0x8000):
                     released.set()
@@ -10357,6 +10503,12 @@ class PlayStockfishFrame(AccessibleFrame):
         if key in held:
             return True
         held.add(key)
+        if shortcut == "ctrl+up":
+            self._set_game_view("board")
+            return True
+        if shortcut == "ctrl+down":
+            self._set_game_view("actions")
+            return True
         actions = {
             "command_palette": lambda _event: _open_command_palette(self),
             "undo": self._undo, "new_game": self._new_game, "save_game": self._save_game,
@@ -10376,6 +10528,9 @@ class PlayStockfishFrame(AccessibleFrame):
             "review_commentary": lambda _event: self._toggle_commentary_shortcut(),
             "tree": lambda _event: _show_local_move_tree(
                 self, self.database, self.board_state.fen()
+            ),
+            "voice_move": lambda _event: self.start_voice_move(
+                until_key_release=True, release_key_code=ord("V")
             ),
         }
         for action, callback in actions.items():
