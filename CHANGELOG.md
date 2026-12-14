@@ -4,6 +4,9 @@ Notable changes to Chess Assistant are recorded here.
 
 ## Unreleased
 
+- Automatically review every move when opening a game if its saved engine review is missing, incomplete, or below the configured depth; save the completed review and reuse current complete reviews.
+- Weight player progress reports by reviewed moves and exclude mate-only evaluations from centipawn averages.
+
 ## 0.4.12 - 2026-12-14
 
 - Update accessibility regression coverage for concise-by-default legal-move announcements and persistence of the selected app voice.

@@ -128,6 +128,19 @@ def _analysis_engine_configured(database) -> bool:
     return bool((database.get_setting("engine.path", "") or "").strip())
 
 
+def _saved_review_covers_game(reviews, move_count: int, minimum_depth: int) -> bool:
+    """Return whether a saved review includes every ply at the requested depth."""
+    if move_count < 1 or not reviews:
+        return False
+    try:
+        return (
+            min(int(row["depth"]) for row in reviews) >= minimum_depth
+            and {int(row["ply"]) for row in reviews} >= set(range(1, move_count + 1))
+        )
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
 def _configured_analysis_engine(database, executable, *, threads=1, hash_mb=128, options=None):
     """Build the configured local or remote analysis provider; local UCI remains separately saved."""
     if database.get_setting("engine.analysis_backend", "local") == "lichess_external":
@@ -7396,21 +7409,40 @@ class GameViewerDialog(AccessibleDialog):
             return
         self._auto_analysis_started = True
         reviews = self.database.get_game_review(self._game["id"])
-        if reviews:
+        try:
+            target_depth = int(self.database.get_setting("engine.game_depth", "14"))
+        except (TypeError, ValueError):
+            target_depth = 100
+        if _saved_review_covers_game(reviews, len(self._moves), target_depth):
             self._display_game_review(reviews)
-            self._speak_gesture_text("Loaded the saved Stockfish game analysis.")
+            self._speak_gesture_text("Loaded the saved whole-game engine review.")
             self._ensure_auto_stockfish_analysis(max(0, self.move_list.GetSelection()))
             if self.review_commentary.GetValue():
                 self._queue_review_commentary(max(0, self.move_list.GetSelection()))
             return
+        if not self._moves:
+            message = "This game has no moves to review."
+            self.live_analysis_output.ChangeValue(message)
+            self._speak_gesture_text(message)
+            self._ensure_auto_stockfish_analysis(0)
+            return
         if not _analysis_engine_configured(self.database):
-            message = "Automatic game analysis is ready, but no local or cloud engine is configured in Settings → Engine & analysis."
+            message = ("This game's complete move-by-move engine review is not saved. Automatic review "
+                       "will run when you configure a local or cloud engine in Settings → Engine & analysis.")
+            if reviews:
+                self._display_game_review(reviews)
+                message = ("The saved engine review is incomplete or below the configured depth. "
+                           "A complete automatic review will run when an engine is configured in "
+                           "Settings → Engine & analysis.")
             self.live_analysis_output.ChangeValue(message)
             self._speak_gesture_text(message)
             return
-        self._speak_gesture_text("Game loaded. Starting automatic Stockfish review.")
+        if reviews:
+            self._display_game_review(reviews)
+            message = "Refreshing the incomplete or lower-depth saved review. The complete review will be saved automatically."
+            self.live_analysis_output.ChangeValue(message)
+        self._speak_gesture_text("Game loaded. Starting automatic whole-game engine review; results save when the review finishes.")
         self._analyze_whole_game(None)
-        self._ensure_auto_stockfish_analysis(max(0, self.move_list.GetSelection()))
 
     def _set_active_line(self, end_node):
         path = []

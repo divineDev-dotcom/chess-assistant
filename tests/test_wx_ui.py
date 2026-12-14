@@ -49,6 +49,19 @@ from chess_assistant.ui import (
 from chess_assistant.variations import PGNVariation
 
 
+def test_saved_game_review_must_cover_every_move_at_configured_depth():
+    complete = [
+        {"ply": ply, "depth": 14}
+        for ply in range(1, 5)
+    ]
+    assert ui_module._saved_review_covers_game(complete, 4, 14)
+    assert ui_module._saved_review_covers_game(complete, 3, 12)
+    assert not ui_module._saved_review_covers_game(complete[:-1], 4, 14)
+    assert not ui_module._saved_review_covers_game(complete, 4, 16)
+    assert not ui_module._saved_review_covers_game([], 4, 14)
+    assert not ui_module._saved_review_covers_game(complete, 0, 14)
+
+
 def test_chessboard_scales_squares_to_fit_small_windows():
     _app = wx.App.GetInstance() or wx.App(False)
     frame = wx.Frame(None)

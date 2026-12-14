@@ -349,6 +349,35 @@ def test_player_filtered_exercises_only_use_that_players_reviewed_moves(tmp_path
     db.close()
 
 
+def test_player_progress_weights_reviewed_moves_and_excludes_mate_rows_from_cp_average(tmp_path):
+    db = GameDatabase(tmp_path / "weighted-progress.sqlite3")
+    samples = [
+        ("2026.04.04", [0, None]),
+        ("2026.04.03", [100, 100, 100]),
+        ("2026.04.02", [10, 10]),
+        ("2026.04.01", [10, 10]),
+    ]
+    for index, (date, losses) in enumerate(samples):
+        game_id = db.import_game(parse_pgn(
+            f'[Event "Trend {index}"]\n[White "Alice"]\n[Black "Opponent {index}"]\n'
+            f'[Date "{date}"]\n[Result "*"]\n\n1. e4 *'
+        ))
+        reviews = []
+        for ply, loss in enumerate(losses, start=1):
+            classification = ("Mate evaluation worsened" if loss is None else
+                              "Mistake threshold" if loss >= 100 else "No significant loss")
+            reviews.append(MoveReview(
+                ply, "e4", "White", "d4", "0.0", "0.0", loss,
+                classification, "d4",
+            ))
+        db.save_game_review(game_id, 12, reviews)
+
+    report = db.player_progress_trend_report("Alice", window_games=2)
+    assert "Recent: 75 centipawns average loss across 4 scored moves (5 reviewed positions)" in report
+    assert "Earlier baseline: 10 centipawns across 4 scored moves (4 reviewed positions)" in report
+    db.close()
+
+
 def test_player_style_model_validation_and_stale_training_guard(tmp_path):
     db = GameDatabase(tmp_path / "games.sqlite3")
     game_id = db.import_game(parse_pgn(PGN))

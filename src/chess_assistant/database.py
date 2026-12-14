@@ -2619,7 +2619,8 @@ class GameDatabase:
             raise ValueError("The progress window must contain 2 through 50 games.")
         rows = self.connection.execute("""
             SELECT g.id AS game_id,COALESCE(g.date,'') AS game_date,
-                   AVG(r.loss_cp) AS average_loss,
+                   SUM(r.loss_cp) AS total_loss,
+                   COUNT(r.loss_cp) AS scored_positions,
                    SUM(CASE WHEN r.classification IN (
                        'Inaccuracy threshold','Mistake threshold','Blunder threshold',
                        'Missed winning opportunity','Mate evaluation worsened') THEN 1 ELSE 0 END) AS errors,
@@ -2643,14 +2644,15 @@ class GameDatabase:
 
         def summarize(sample):
             positions = sum(int(row["positions"]) for row in sample)
-            loss_values = [float(row["average_loss"]) for row in sample if row["average_loss"] is not None]
+            scored_positions = sum(int(row["scored_positions"]) for row in sample)
+            total_loss = sum(float(row["total_loss"] or 0) for row in sample)
             error_count = sum(int(row["errors"]) for row in sample)
             error_rate = (100.0 * error_count / positions) if positions else 0.0
-            mean_loss = sum(loss_values) / len(loss_values) if loss_values else 0.0
-            return mean_loss, error_rate, positions
+            mean_loss = total_loss / scored_positions if scored_positions else 0.0
+            return mean_loss, error_rate, positions, scored_positions
 
-        recent_loss, recent_errors, recent_positions = summarize(recent)
-        earlier_loss, earlier_errors, earlier_positions = summarize(earlier)
+        recent_loss, recent_errors, recent_positions, recent_scored = summarize(recent)
+        earlier_loss, earlier_errors, earlier_positions, earlier_scored = summarize(earlier)
         change = recent_loss - earlier_loss
         if change <= -5:
             status = "Improving in the recent reviewed sample"
@@ -2659,9 +2661,11 @@ class GameDatabase:
         else:
             status = "Average evaluation loss is broadly steady across these samples"
         return (f"Review progress trend for {name}. {status}. "
-                f"Recent: {recent_loss:.0f} centipawns average loss across {recent_positions} reviewed moves; "
+                f"Recent: {recent_loss:.0f} centipawns average loss across {recent_scored} scored moves "
+                f"({recent_positions} reviewed positions); "
                 f"critical-move rate {recent_errors:.1f} percent. Earlier baseline: {earlier_loss:.0f} centipawns "
-                f"across {earlier_positions} reviewed moves; critical-move rate {earlier_errors:.1f} percent. "
+                f"across {earlier_scored} scored moves ({earlier_positions} reviewed positions); "
+                f"critical-move rate {earlier_errors:.1f} percent. "
                 "This is a descriptive trend from saved engine reviews, not a rating prediction; different opponents, "
                 "time controls, and review depth can affect the comparison.")
 
