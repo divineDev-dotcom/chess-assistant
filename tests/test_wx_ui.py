@@ -77,9 +77,12 @@ def test_chessboard_navigation_uses_compact_square_speech_and_avoids_full_redraw
     announcements = []
     board = ChessBoardPanel(frame, announce=announcements.append)
 
-    assert board._square_accessible_name(chess.E2) == "e2, White pawn, legal moves e3, e4"
+    monkeypatch.setattr(ui_module, "_SPEAK_LEGAL_MOVES_ON_FOCUS", False)
+    assert board._square_accessible_name(chess.E2) == "e2, White pawn"
     assert board._square_accessible_name(chess.D4) == "d4"
     assert board._square_accessible_description(chess.E2) == ""
+    monkeypatch.setattr(ui_module, "_SPEAK_LEGAL_MOVES_ON_FOCUS", True)
+    assert board._square_accessible_name(chess.E2) == "e2, White pawn, legal moves e3, e4"
 
     board._focus_square(chess.E2)
     assert board._cursor_square == chess.E2
@@ -100,10 +103,11 @@ def test_chessboard_navigation_uses_compact_square_speech_and_avoids_full_redraw
     _app.ProcessPendingEvents()
 
 
-def test_chessboard_accepts_repeated_arrow_keydown_and_space_selects_once():
+def test_chessboard_accepts_repeated_arrow_keydown_and_space_selects_once(monkeypatch):
     _app = wx.App.GetInstance() or wx.App(False)
     frame = wx.Frame(None)
     announcements = []
+    monkeypatch.setattr(ui_module, "_SPEAK_LEGAL_MOVES_ON_FOCUS", False)
     board = ChessBoardPanel(frame, announce=announcements.append)
 
     class KeyEvent:
@@ -130,7 +134,7 @@ def test_chessboard_accepts_repeated_arrow_keydown_and_space_selects_once():
     selected = []
     board._square_selected = lambda square, description: selected.append((square, description))
     board._on_key_down(KeyEvent(wx.WXK_SPACE))
-    assert selected == [(chess.E2, "e2, White pawn, legal moves e3, e4")]
+    assert selected == [(chess.E2, "e2, White pawn")]
     assert announcements == []
 
     frame.Destroy()
@@ -687,14 +691,19 @@ def test_general_settings_persist_and_schedule_startup_dashboard(tmp_path, monke
     assert dialog.language.GetName() == "Chess Assistant interface language"
     assert dialog.position_style.GetName() == "Default position announcement detail"
     assert not hasattr(dialog, "live_announcements")
+    assert dialog.speak_legal_moves.GetName() == (
+        "Speak each piece's legal destination squares when its board square receives focus"
+    )
     assert dialog.announcement_priority.GetName() == "Screen reader speech priority for Chess Assistant announcements"
     dialog.startup_view.SetSelection(1)
     dialog.position_style.SetSelection(3)
+    dialog.speak_legal_moves.SetValue(True)
     dialog.announcement_priority.SetSelection(2)
     dialog.save(database)
     dialog.Destroy()
     assert database.get_setting("general.startup_view") == "dashboard"
     assert database.get_setting("chess.position_announcement_style") == "files"
+    assert database.get_setting("chess.speak_legal_moves_on_focus") == "true"
     assert database.get_setting("live.announcements_enabled") is None
     assert database.get_setting("general.language") == "en"
     assert database.get_setting("accessibility.announcement_priority") == "now"
@@ -965,15 +974,23 @@ def test_accessible_frames_and_dialogs_construct_without_showing(tmp_path, monke
     assert spoken == ["White played e4. Black to move."]
     speech_settings = SpeechSettingsDialog(frame, database)
     assert speech_settings.output_mode.GetName() == "Chess Assistant speech and accessibility output"
+    assert speech_settings.tts_engine.GetName() == (
+        "Voice used for Chess Assistant interface, board, and action announcements"
+    )
+    assert speech_settings.tts_engine.GetSelection() == 0
+    speech_settings.tts_engine.SetSelection(1)
     speech_settings.output_mode.SetSelection(2)
     speech_settings.save(database)
+    assert database.get_setting("accessibility.tts_engine") == "nvda"
     assert database.get_setting("accessibility.speech_enabled") == "false"
     assert database.get_setting("accessibility.output_mode") == "none"
     assert frame.announce_to_screen_reader("suppressed") is False
     assert spoken == ["White played e4. Black to move."]
     speech_settings.output_mode.SetSelection(1)
+    speech_settings.tts_engine.SetSelection(2)
     speech_settings.save(database)
     assert database.get_setting("accessibility.output_mode") == "speech"
+    assert database.get_setting("accessibility.tts_engine") == "sapi"
     assert frame.announce_to_screen_reader("speech output") is True
     assert spoken[-1] == "speech output"
     postgame_reviews = []
@@ -983,6 +1000,7 @@ def test_accessible_frames_and_dialogs_construct_without_showing(tmp_path, monke
     frame._finish_lichess_monitor(None, 81, True)
     assert postgame_reviews == [81]
     speech_settings.output_mode.SetSelection(0)
+    speech_settings.tts_engine.SetSelection(0)
     speech_settings.save(database)
     speech_settings.Destroy()
     monitor_options = LichessMonitorDialog(frame, "MyAccount", engine_configured=True)

@@ -4,6 +4,10 @@ Notable changes to Chess Assistant are recorded here.
 
 ## Unreleased
 
+## 0.4.12 - 2026-12-14
+
+- Update accessibility regression coverage for concise-by-default legal-move announcements and persistence of the selected app voice.
+
 ## 0.4.11 - 2026-12-14
 
 - Add a saved app announcement voice choice: Piper by default, NVDA's configured voice, or Windows SAPI; route speech through a background worker and keep AI commentary on Piper.
