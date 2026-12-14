@@ -2,10 +2,14 @@
 
 Notable changes to Chess Assistant are recorded here.
 
-## Unreleased
+## 0.4.13 - 2026-12-14
 
-- Automatically review every move when opening a game if its saved engine review is missing, incomplete, or below the configured depth; save the completed review and reuse current complete reviews.
+- Keep SQLite at schema 14 while storing additive aliases and saved searches; safely normalize known schema-15 libraries for Chess Assistant 0.4.9 compatibility and retain restore support for schema-15 backups.
+- Route Ctrl+Up/Down view switching through the focused chessboard and fix arrow-key navigation between PGN branches.
+- Automatically review and save every move when opening games with missing, incomplete, or lower-depth reviews; reuse complete reviews at the configured depth.
 - Weight player progress reports by reviewed moves and exclude mate-only evaluations from centipawn averages.
+
+## Unreleased
 
 ## 0.4.12 - 2026-12-14
 

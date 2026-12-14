@@ -21,7 +21,11 @@ import chess
 from .chess_data import ParsedGame
 from .player_style import validate_player_style_model
 
-SCHEMA_VERSION = 15
+# Keep the persisted marker compatible with the last shipped schema. Schema 15
+# only introduced optional tables that older clients can safely ignore, so do
+# not make those clients reject an otherwise compatible library.
+SCHEMA_VERSION = 14
+ADDITIVE_COMPAT_SCHEMA_VERSION = 15
 STANDARD_FEN = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
 _T = TypeVar("_T")
 
@@ -112,6 +116,23 @@ class GameDatabase:
     @_database_locked
     def _migrate(self) -> None:
         version = self.connection.execute("PRAGMA user_version").fetchone()[0]
+        if version == ADDITIVE_COMPAT_SCHEMA_VERSION:
+            # Released development builds wrote version 15 after adding only
+            # player_aliases and library_saved_searches. Verify that exact
+            # additive shape before lowering the marker for schema-14 clients.
+            compatible_tables = {
+                "player_aliases": {"alias", "canonical"},
+                "library_saved_searches": {"id", "name", "query_json", "created_at", "updated_at"},
+            }
+            for table, required_columns in compatible_tables.items():
+                actual = {row["name"] for row in self.connection.execute(f"PRAGMA table_info({table})")}
+                if not required_columns.issubset(actual):
+                    raise RuntimeError(
+                        f"Database schema {version} does not match the known backward-compatible schema."
+                    )
+            with self.connection:
+                self.connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+            version = SCHEMA_VERSION
         if version > SCHEMA_VERSION:
             raise RuntimeError(f"Database schema {version} is newer than supported schema {SCHEMA_VERSION}.")
         if version == 0:
@@ -529,7 +550,6 @@ class GameDatabase:
                     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
                     updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
                 );
-                PRAGMA user_version = 15;
                 COMMIT;
             """)
 
@@ -1167,8 +1187,11 @@ class GameDatabase:
                     if integrity != "ok":
                         raise ValueError(f"The selected backup failed SQLite integrity validation: {integrity}")
                     version = int(incoming.execute("PRAGMA user_version").fetchone()[0])
-                    if version < 1 or version > SCHEMA_VERSION:
-                        raise ValueError(f"Backup schema {version} is not supported (expected 1 through {SCHEMA_VERSION}).")
+                    if version < 1 or version > ADDITIVE_COMPAT_SCHEMA_VERSION:
+                        raise ValueError(
+                            f"Backup schema {version} is not supported (expected 1 through "
+                            f"{ADDITIVE_COMPAT_SCHEMA_VERSION})."
+                        )
                     tables = {row[0] for row in incoming.execute("SELECT name FROM sqlite_master WHERE type='table'")}
                     if not {"games", "moves", "settings"}.issubset(tables):
                         raise ValueError("The selected file is not a recognized chess library backup.")

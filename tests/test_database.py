@@ -495,7 +495,7 @@ def test_existing_schema_v1_migrates(tmp_path):
     """)
     connection.close()
     db = GameDatabase(path)
-    assert db.connection.execute("PRAGMA user_version").fetchone()[0] == 15
+    assert db.connection.execute("PRAGMA user_version").fetchone()[0] == 14
     columns = {row["name"] for row in db.connection.execute("PRAGMA table_info(games)")}
     assert "initial_fen" in columns
     assert db.connection.execute(
@@ -516,7 +516,7 @@ def test_schema_v2_migrates_to_coaching_tables(tmp_path):
     """)
     connection.close()
     db = GameDatabase(path)
-    assert db.connection.execute("PRAGMA user_version").fetchone()[0] == 15
+    assert db.connection.execute("PRAGMA user_version").fetchone()[0] == 14
     assert db.connection.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='analysis_candidates'").fetchone()
     assert db.connection.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='move_reviews'").fetchone()
     db.close()
@@ -532,7 +532,7 @@ def test_schema_v3_migrates_to_move_reviews(tmp_path):
     db.connection.execute("PRAGMA user_version=3")
     db.close()
     upgraded = GameDatabase(path)
-    assert upgraded.connection.execute("PRAGMA user_version").fetchone()[0] == 15
+    assert upgraded.connection.execute("PRAGMA user_version").fetchone()[0] == 14
     assert upgraded.connection.execute(
         "SELECT name FROM sqlite_master WHERE type='table' AND name='move_reviews'"
     ).fetchone()
@@ -548,7 +548,7 @@ def test_schema_v4_migrates_to_recording_sessions(tmp_path):
     db.connection.execute("PRAGMA user_version=4")
     db.close()
     upgraded = GameDatabase(path)
-    assert upgraded.connection.execute("PRAGMA user_version").fetchone()[0] == 15
+    assert upgraded.connection.execute("PRAGMA user_version").fetchone()[0] == 14
     assert upgraded.get_open_recordings() == []
     upgraded.close()
 
@@ -560,11 +560,48 @@ def test_schema_v5_migrates_to_repertoire_storage(tmp_path):
     db.connection.execute("PRAGMA user_version=5")
     db.close()
     upgraded = GameDatabase(path)
-    assert upgraded.connection.execute("PRAGMA user_version").fetchone()[0] == 15
+    assert upgraded.connection.execute("PRAGMA user_version").fetchone()[0] == 14
     assert upgraded.connection.execute(
         "SELECT name FROM sqlite_master WHERE type='table' AND name='repertoire_entries'"
     ).fetchone()
     upgraded.close()
+
+
+def test_schema15_additive_tables_are_preserved_and_marker_downgraded_for_old_clients(tmp_path):
+    path = tmp_path / "schema15-additive.sqlite3"
+    db = GameDatabase(path)
+    game_id = db.import_game(parse_pgn(PGN))
+    db.set_player_aliases("Alice", ["A. Alice"])
+    db.save_library_search("Alice games", {"query": "Alice"})
+    with db.connection:
+        db.connection.execute("PRAGMA user_version=15")
+    db.close()
+
+    compatible = GameDatabase(path)
+    assert compatible.connection.execute("PRAGMA user_version").fetchone()[0] == 14
+    assert compatible.get_game(game_id)["white"] == "Alice"
+    assert compatible.get_player_aliases("Alice") == ["A. Alice"]
+    assert compatible.get_library_saved_searches()[0]["name"] == "Alice games"
+    compatible.close()
+
+
+def test_restore_accepts_known_schema15_backup_and_normalizes_marker(tmp_path):
+    source_path = tmp_path / "schema15-backup.sqlite3"
+    source = GameDatabase(source_path)
+    source.import_game(parse_pgn(PGN))
+    source.set_player_aliases("Alice", ["A. Alice"])
+    source.save_library_search("Alice games", {"query": "Alice"})
+    with source.connection:
+        source.connection.execute("PRAGMA user_version=15")
+    source.close()
+
+    target = GameDatabase(tmp_path / "target.sqlite3")
+    target.restore_from(source_path)
+    assert target.connection.execute("PRAGMA user_version").fetchone()[0] == 14
+    assert len(target.search_games("Alice")) == 1
+    assert target.get_player_aliases("Alice") == ["A. Alice"]
+    assert target.get_library_saved_searches()[0]["name"] == "Alice games"
+    target.close()
 
 
 def test_manual_recording_validates_persists_and_finishes_into_library(tmp_path):

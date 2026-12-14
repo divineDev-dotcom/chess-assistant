@@ -26,6 +26,7 @@ On every chessboard, use **Alt+K/Q/R/B/N/P** to jump to a king, queen, rook, bis
 | Shift+C | Toggle AI commentary for a saved review, local Stockfish game, or monitored live game |
 | Ctrl+Up | Switch a saved-game review to Board view |
 | Ctrl+Down | Switch a saved-game review to Actions view |
+| Shift+Left / Shift+Right | Switch to the previous / next PGN branch at the selected position (saved-game review) |
 | Alt+I | Open Chess intelligence settings at the current position |
 | Alt+M | Predict human-like moves with the configured Maia-3 model |
 | Ctrl+Alt+M | Turn automatic Maia-3 predictions on or off after each board position changes |

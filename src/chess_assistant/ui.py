@@ -8911,6 +8911,17 @@ class GameViewerDialog(AccessibleDialog):
         if key_code in held:
             return True
         key = _event_shortcut(event)
+        # ChessBoardPanel receives modified cursor keys before the dialog's
+        # char hook. Route the view commands here too, or Ctrl+Up/Down falls
+        # through to the board's square navigator and never reaches the dialog.
+        if key == "ctrl+up":
+            held.add(key_code)
+            self._set_game_view("board")
+            return True
+        if key == "ctrl+down":
+            held.add(key_code)
+            self._set_game_view("actions")
+            return True
         bindings = {
             "command_palette": lambda: _open_command_palette(self),
             "previous": lambda: self._go(-1), "next": lambda: self._go(1),

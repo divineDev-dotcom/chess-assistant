@@ -18,6 +18,8 @@ Chess Assistant connects to engines registered through Lichess's external-engine
 
 The default data directory is `%APPDATA%\ChessAssistant`. If the existing `%APPDATA%\NVDAChessAssistant` profile contains its old database or `application.json`, the app continues using it in place. This preserves existing games, settings, and custom library paths without copying or deleting your files. New installations use the new directory. Set `CHESS_ASSISTANT_DB_PATH` to choose a library path directly, or use **Library → Change game library location**. The previous `NVDA_CHESS_DB_PATH` environment variable remains supported.
 
+The player-alias and saved-search tables are additive and keep the schema-14 compatibility marker so older app versions can ignore them. If an earlier development build already marked your library schema 15, open it once with this compatibility update; it verifies those tables and safely restores the schema-14 marker without deleting their data. You can then open the same library with older schema-14 clients.
+
 ## Development install
 
 Install Python 3.11 on Windows, then run:

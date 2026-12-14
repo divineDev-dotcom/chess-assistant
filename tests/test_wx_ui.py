@@ -62,6 +62,59 @@ def test_saved_game_review_must_cover_every_move_at_configured_depth():
     assert not ui_module._saved_review_covers_game(complete, 0, 14)
 
 
+def test_replay_board_routes_view_and_pgn_branch_arrow_shortcuts(tmp_path, monkeypatch):
+    _app = wx.App.GetInstance() or wx.App(False)
+    database = GameDatabase(tmp_path / "board-arrow-shortcuts.sqlite3")
+    pgn = (
+        '[Event "Branch keys"]\n[White "Alice"]\n[Black "Bob"]\n[Result "*"]\n\n'
+        '1. e4 (1. d4 d5) e5 2. Nf3 *'
+    )
+    game_id = database.import_game(parse_pgn(pgn))
+    game = database.get_game(game_id)
+    monkeypatch.setattr(GameViewerDialog, "_auto_analyze_loaded_game", lambda _self: None)
+    frame = wx.Frame(None)
+    replay = GameViewerDialog(frame, game, database.get_game_moves(game_id), database)
+    replay._held_dialog_keys = set()
+
+    class ArrowEvent:
+        def __init__(self, key_code, *, control=False, shift=False):
+            self.key_code = key_code
+            self.control = control
+            self.shift = shift
+
+        def GetKeyCode(self):
+            return self.key_code
+
+        def ControlDown(self):
+            return self.control
+
+        def ShiftDown(self):
+            return self.shift
+
+        def AltDown(self):
+            return False
+
+    replay._set_game_view("board", announce=False)
+    original_cursor = replay.board._cursor_square
+    replay.board._on_key_down(ArrowEvent(wx.WXK_DOWN, control=True))
+    assert replay._game_view_mode == "actions"
+    assert replay.board._cursor_square == original_cursor
+    replay.board._on_key_down(ArrowEvent(wx.WXK_UP, control=True))
+    assert replay._game_view_mode == "board"
+
+    assert replay._moves[0]["san"] == "e4"
+    replay.board._on_key_down(ArrowEvent(wx.WXK_RIGHT, shift=True))
+    assert replay._moves[0]["san"] == "d4"
+    replay._held_dialog_keys.clear()
+    replay.board._on_key_down(ArrowEvent(wx.WXK_LEFT, shift=True))
+    assert replay._moves[0]["san"] == "e4"
+
+    replay.Destroy()
+    frame.Destroy()
+    wx.App.GetInstance().ProcessPendingEvents()
+    database.close()
+
+
 def test_chessboard_scales_squares_to_fit_small_windows():
     _app = wx.App.GetInstance() or wx.App(False)
     frame = wx.Frame(None)
