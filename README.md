@@ -13,7 +13,7 @@
 
 Visit the [Chess Assistant website](https://chesssk.site/) for the latest downloads, project overview, complete user guide, and changelog.
 
-Chess Assistant is designed for blind and low-vision players. Chess squares and standard controls expose accessible names and roles through Windows accessibility APIs. When NVDA is running, move announcements use NVDA's configured voice; AI commentary uses the bundled Piper voice.
+Chess Assistant is designed for blind and low-vision players. Chess squares and standard controls expose accessible names and roles through Windows accessibility APIs. Choose Piper (the fresh-install default), NVDA's configured voice, or the Windows system SAPI voice for app interface, board, and action announcements. AI commentary always uses the bundled Piper voice.
 
 ## Get the app
 
@@ -37,7 +37,7 @@ The application targets 64-bit Windows 10 and 11. It is not currently packaged f
 | **Learn chess** | Follow 31 detailed lessons covering board coordinates, rules, opening main lines, middlegame plans, tactics, and endgames. Retry accessible board challenges and save lesson progress locally; finishing a lecture unlocks the next in its subject. |
 | **Tournament desk** | Create events, plan rounds and opponents, import CSV/XLSX pairing exports (including Chess-Results Excel exports), safely link unique imported games by player/opponent/date/color/result, track review status, open linked game reviews, and prepare from saved opponent games. |
 | **Personal coaching** | Save position-linked notes and measurable improvement goals, compare reviewed-game progress, choose response style and detail, and set custom instructions. |
-| **Speech** | Use NVDA's voice for chess and interface announcements when available, Piper HFC Female English (US) for AI commentary, and offline speech recognition for local push-to-talk moves. |
+| **Speech** | Choose Piper (default), NVDA, or Windows SAPI for app interface, board, and action announcements. AI commentary always uses Piper HFC Female English (US); local push-to-talk moves use offline speech recognition. |
 
 ## First launch
 

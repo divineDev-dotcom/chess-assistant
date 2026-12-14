@@ -33,17 +33,20 @@ def bundled_voice_asset(name: str, *, directory: bool = False) -> Path:
 
 
 class WindowsAccessibilityOutput:
-    """Send speech to running NVDA, otherwise speak with the bundled Piper voice."""
+    """Speak app announcements with NVDA, SAPI, or Piper on a worker thread."""
 
     def __init__(self) -> None:
-        self._nvda_process_root = self._running_nvda_directory()
-        self._nvda_running = self._nvda_process_root is not None
+        # Defer process enumeration and DLL loading until speech is requested;
+        # application startup must not wait on accessibility discovery.
+        self._nvda_process_root = None
         self._nvda_probe_at = 0.0
-        self._client = self._load_controller_client(self._nvda_process_root)
-        self._speech_queue: queue.Queue[tuple[str, str, str, str | None] | None] = queue.Queue()
+        self._client = None
+        self._speech_queue: queue.Queue[tuple[str, str, str, str | None, str] | None] = queue.Queue()
         self._speech_thread: threading.Thread | None = None
         self.on_speech_error: Callable[[str, str, str], None] | None = None
         self._latest_piper_text: str | None = None
+        self._sapi_voice = None
+        self._pythoncom = None
 
     @staticmethod
     def _load_controller_client(process_root: Path | None = None):
@@ -125,48 +128,26 @@ class WindowsAccessibilityOutput:
         text = str(text or "").strip()
         if not text or mode == "none":
             return False
-        if self._client is not None and self._client.nvdaController_testIfRunning() == 0:
-            if priority == "now":
-                self._client.nvdaController_cancelSpeech()
-            delivered = False
-            if mode in {"speech", "both"}:
-                delivered = self._client.nvdaController_speakText(text) == 0 or delivered
-            if mode in {"braille", "both"}:
-                delivered = self._client.nvdaController_brailleMessage(text) == 0 or delivered
-            return delivered
-        if self._client is None and time.monotonic() >= self._nvda_probe_at:
-            self._nvda_process_root = self._running_nvda_directory()
-            self._nvda_probe_at = time.monotonic() + 2.0
-            self._nvda_running = self._nvda_process_root is not None
-            if self._nvda_running:
-                self._client = self._load_controller_client(self._nvda_process_root)
-                if self._client is not None and self._client.nvdaController_testIfRunning() == 0:
-                    return self.announce(text, mode=mode, priority=priority, engine=engine,
-                                         voice_model=voice_model)
-        elif self._client is not None:
-            self._nvda_running = self._client.nvdaController_testIfRunning() == 0
-        if getattr(self, "_nvda_running", False):
-            # Avoid Piper speaking over NVDA if its controller DLL is unavailable.
+        selected = engine if engine in {"nvda", "sapi", "piper"} else "piper"
+        if os.name != "nt":
             return False
-        if mode in {"speech", "both"} and os.name == "nt":
-            self._enqueue_speech(text, priority, engine, voice_model)
-            return True
-        return False
+        self._enqueue_speech(text, priority, selected, voice_model, mode)
+        return True
 
     def announce_with_piper(self, text: str, *, priority: str = "normal",
                             voice_model: str | None = None) -> bool:
         """Speak an explicitly requested utterance with the bundled Piper voice.
 
-        AI commentary uses this path even when NVDA is active; ordinary board
-        announcements continue to use NVDA's configured voice in that case.
+        AI commentary remains on Piper regardless of the selected app voice.
         """
         text = str(text or "").strip()
         if not text or os.name != "nt" or not voice_model or not Path(voice_model).is_file():
             return False
-        self._enqueue_speech(text, priority, "piper", voice_model)
+        self._enqueue_speech(text, priority, "piper", voice_model, "speech")
         return True
 
-    def _enqueue_speech(self, text: str, priority: str, engine: str, voice_model: str | None) -> None:
+    def _enqueue_speech(self, text: str, priority: str, engine: str,
+                        voice_model: str | None, mode: str) -> None:
         if engine == "piper" and priority == "now":
             self._latest_piper_text = text
             # Keep move commentary current when the provider is faster than TTS.
@@ -187,53 +168,118 @@ class WindowsAccessibilityOutput:
                 target=self._speech_worker, name="chess-assistant-speech-output", daemon=True
             )
             self._speech_thread.start()
-        self._speech_queue.put((text, priority, engine, voice_model))
+        self._speech_queue.put((text, priority, engine, voice_model, mode))
+
+    def _speak_piper(self, text: str, priority: str, voice_model: str | None) -> bool:
+        if not voice_model or not Path(voice_model).is_file():
+            raise RuntimeError("The bundled Piper voice model is missing.")
+        try:
+            from piper_tts.voice import PiperVoice
+            from piper_tts.config import SynthesisConfig
+        except ImportError:
+            from piper.voice import PiperVoice
+            from piper.config import SynthesisConfig
+        # The worker owns the cached voice and therefore performs model load
+        # and synthesis outside wx's UI thread.
+        if getattr(self, "_piper_voice", None) is None:
+            self._piper_voice = PiperVoice.load(voice_model)
+            self._piper_synthesis_config = SynthesisConfig()
+        import winsound
+        with tempfile.NamedTemporaryFile(prefix="chess-voice-", suffix=".wav", delete=False) as temp:
+            wav_path = temp.name
+        try:
+            with wave.open(wav_path, "wb") as wav_file:
+                self._piper_voice.synthesize_wav(
+                    text, wav_file, syn_config=self._piper_synthesis_config,
+                )
+            if priority == "now" and text != self._latest_piper_text:
+                return True
+            winsound.PlaySound(wav_path, winsound.SND_FILENAME)
+        finally:
+            Path(wav_path).unlink(missing_ok=True)
+        return True
+
+    def _speak_sapi(self, text: str, priority: str) -> bool:
+        if self._sapi_voice is None:
+            import pythoncom
+            import win32com.client
+            if self._pythoncom is None:
+                pythoncom.CoInitialize()
+                self._pythoncom = pythoncom
+            self._sapi_voice = win32com.client.Dispatch("SAPI.SpVoice")
+        if priority == "now":
+            # SVSFPurgeBeforeSpeak (2) cancels any speech still queued in SAPI.
+            self._sapi_voice.Speak(text, 2)
+        else:
+            # SAPI runs synchronously here, but this method is called only on
+            # the dedicated speech worker, never the wx event thread.
+            self._sapi_voice.Speak(text, 0)
+        return True
+
+    def _speak_nvda(self, text: str, priority: str) -> bool:
+        client = self._ensure_nvda_client()
+        if client is not None and client.nvdaController_testIfRunning() == 0:
+            if priority == "now":
+                client.nvdaController_cancelSpeech()
+            return client.nvdaController_speakText(text) == 0
+        return False
+
+    def _ensure_nvda_client(self):
+        if self._client is None and time.monotonic() >= self._nvda_probe_at:
+            self._nvda_process_root = self._running_nvda_directory()
+            self._nvda_probe_at = time.monotonic() + 2.0
+            if self._nvda_process_root is not None:
+                self._client = self._load_controller_client(self._nvda_process_root)
+        return self._client
 
     def _speech_worker(self) -> None:
         try:
-            piper_voice = None
-            piper_synthesis_config = None
             while True:
                 item = self._speech_queue.get()
                 if item is None:
                     return
-                text, priority, engine, voice_model = item
-                if engine == "piper" and voice_model and Path(voice_model).is_file():
-                    try:
-                        if piper_voice is None:
+                text, priority, engine, voice_model, mode = item
+                try:
+                    if mode in {"speech", "both"}:
+                        if engine == "nvda":
+                            delivered = self._speak_nvda(text, priority)
+                            if not delivered:
+                                log.warning("NVDA was selected for speech but is unavailable; falling back to SAPI, then Piper.")
+                                try:
+                                    delivered = self._speak_sapi(text, priority)
+                                except Exception:
+                                    delivered = self._speak_piper(text, priority, voice_model)
+                        elif engine == "sapi":
                             try:
-                                from piper_tts.voice import PiperVoice
-                                from piper_tts.config import SynthesisConfig
-                            except ImportError:
-                                # Compatibility with earlier piper-tts releases that
-                                # exposed the implementation under the old package name.
-                                from piper.voice import PiperVoice
-                                from piper.config import SynthesisConfig
-                            piper_voice = PiperVoice.load(voice_model)
-                            piper_synthesis_config = SynthesisConfig()
-                        import winsound
-                        with tempfile.NamedTemporaryFile(prefix="chess-voice-", suffix=".wav", delete=False) as temp:
-                            wav_path = temp.name
-                        try:
-                            with wave.open(wav_path, "wb") as wav_file:
-                                piper_voice.synthesize_wav(
-                                    text, wav_file, syn_config=piper_synthesis_config,
-                                )
-                            if priority == "now" and text != self._latest_piper_text:
-                                continue
-                            # winsound is synchronous by default. There is no
-                            # SND_SYNC constant in Python's winsound module.
-                            winsound.PlaySound(wav_path, winsound.SND_FILENAME)
-                        finally:
-                            Path(wav_path).unlink(missing_ok=True)
-                        continue
-                    except Exception as exc:
-                        log.warning("Piper speech synthesis failed", exc_info=True)
-                        callback = self.on_speech_error
-                        if callback is not None:
-                            try:
-                                callback(engine, text, str(exc))
+                                delivered = self._speak_sapi(text, priority)
                             except Exception:
-                                log.debug("Piper speech error callback failed", exc_info=True)
+                                log.warning("SAPI speech failed; falling back to the bundled Piper voice.", exc_info=True)
+                                try:
+                                    delivered = self._speak_piper(text, priority, voice_model)
+                                except Exception:
+                                    delivered = self._speak_nvda(text, priority)
+                        else:
+                            try:
+                                delivered = self._speak_piper(text, priority, voice_model)
+                            except Exception:
+                                log.warning("Piper speech failed; falling back to SAPI, then NVDA.", exc_info=True)
+                                try:
+                                    delivered = self._speak_sapi(text, priority)
+                                except Exception:
+                                    delivered = self._speak_nvda(text, priority)
+                        if not delivered:
+                            raise RuntimeError(f"The selected {engine.upper()} speech engine did not accept the announcement.")
+                    if mode in {"braille", "both"}:
+                        client = self._ensure_nvda_client()
+                        if client is not None and client.nvdaController_testIfRunning() == 0:
+                            client.nvdaController_brailleMessage(text)
+                except Exception as exc:
+                    log.warning("Speech output failed using %s", engine, exc_info=True)
+                    callback = self.on_speech_error
+                    if callback is not None:
+                        try:
+                            callback(engine, text, str(exc))
+                        except Exception:
+                            log.debug("Speech error callback failed", exc_info=True)
         except Exception:
             log.debug("Piper speech output is unavailable", exc_info=True)

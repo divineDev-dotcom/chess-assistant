@@ -17,7 +17,7 @@
 
 ## Migration decisions
 
-The standalone application uses standard Windows-accessible controls and native NVDA speech routing for chess and interface announcements. AI move commentary uses the bundled Piper voice. Browser extension, native messaging, browser-page imports, and background window monitoring are outside the standalone architecture. Lichess data comes from direct official API calls.
+The standalone application uses standard Windows-accessible controls and lets users choose Piper, NVDA, or Windows SAPI for app-generated announcements. Fresh installs default to Piper; AI move commentary always uses the bundled Piper voice. Native screen-reader focus announcements remain controlled by the active screen reader. Browser extension, native messaging, browser-page imports, and background window monitoring are outside the standalone architecture. Lichess data comes from direct official API calls.
 
 ## Follow-up work
 

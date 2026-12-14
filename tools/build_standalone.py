@@ -299,6 +299,7 @@ def main() -> None:
             "--workpath", str(temp / "work"), "--specpath", str(temp),
             "--paths", str(ROOT / "src"), "--collect-data", "chess_assistant",
             "--collect-submodules", "openai", "--collect-all", "pydantic", "--collect-all", "pydantic_core",
+            "--collect-submodules", "win32com", "--hidden-import", "pythoncom", "--hidden-import", "pywintypes",
             "--hidden-import", "pydantic_core._pydantic_core", "--collect-all", "tzdata",
             "--hidden-import", piper_voice_module, "--collect-data", piper_package,
             "--collect-all", "vosk", "--collect-all", "sounddevice",

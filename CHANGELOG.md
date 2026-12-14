@@ -4,6 +4,11 @@ Notable changes to Chess Assistant are recorded here.
 
 ## Unreleased
 
+## 0.4.11 - 2026-12-14
+
+- Add a saved app announcement voice choice: Piper by default, NVDA's configured voice, or Windows SAPI; route speech through a background worker and keep AI commentary on Piper.
+- Bundle the Windows COM speech dependency in standalone builds and document voice selection, fallbacks, and screen-reader focus behavior.
+- Keep board navigation concise by default with an option to speak legal destinations; avoid redundant square-control updates and full layouts on ordinary moves.
 - Release the shared Lichess HTTP request lock while live game and broadcast streams wait for updates, so other Lichess integrations remain responsive; add concurrent-request regression coverage.
 - Add the integrations and reliability audit with live-service, packaged-runtime, and large-library verification results and remaining validation limits.
 

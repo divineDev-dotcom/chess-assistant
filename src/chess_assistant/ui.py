@@ -969,6 +969,7 @@ SOUND_THEME_CHOICES = (
     ("Retro Arcade", "retro_arcade"),
 )
 _ACTIVE_SOUND_THEME = "lichess"
+_SPEAK_LEGAL_MOVES_ON_FOCUS = False
 _SOUND_THEME_FILES = {
     "lichess": {"Move": "Move.wav", "Capture": "Capture.wav", "Check": "Check.wav",
                 "Victory": "Victory.wav", "Error": "Error.wav", "GenericNotify": "GenericNotify.wav"},
@@ -2975,11 +2976,14 @@ class ChessFrame(AccessibleFrame):
             log.debug("Could not determine main-window display work area", exc_info=True)
         super().__init__(None, title="Chess Assistant — Chess Library", size=initial_size)
         self.database = database
-        global _ACTIVE_SOUND_THEME
+        global _ACTIVE_SOUND_THEME, _SPEAK_LEGAL_MOVES_ON_FOCUS
         saved_sound_theme = database.get_setting("sound.theme", "lichess")
         _ACTIVE_SOUND_THEME = saved_sound_theme if saved_sound_theme in _SOUND_THEME_FILES else "lichess"
+        _SPEAK_LEGAL_MOVES_ON_FOCUS = (
+            database.get_setting("chess.speak_legal_moves_on_focus", "false").casefold() == "true"
+        )
         self._accessibility_output = WindowsAccessibilityOutput()
-        self._accessibility_output.on_speech_error = self._on_piper_speech_error
+        self._accessibility_output.on_speech_error = self._on_speech_error
         self._registered_windows_hotkeys = []
         if not database.get_setting("engine.path", ""):
             bundled_engine = bundled_stockfish_path()
@@ -3957,28 +3961,20 @@ class ChessFrame(AccessibleFrame):
             self.status.SetLabel("AI commentary was generated, but the bundled Piper voice model is missing.")
             return False
         queued = self._accessibility_output.announce_with_piper(
-            text, priority=priority, voice_model=str(voice_model) if voice_model.is_file() else None,
+            text, priority=priority, voice_model=str(voice_model),
         )
         if not queued:
             self.status.SetLabel("AI commentary was generated, but Piper speech could not be queued.")
         return queued
 
-    def _on_piper_speech_error(self, engine, text, error):
-        wx.CallAfter(self._finish_piper_speech_error, engine, text, error)
+    def _on_speech_error(self, engine, text, error):
+        wx.CallAfter(self._finish_speech_error, engine, text, error)
 
-    def _finish_piper_speech_error(self, engine, text, error):
+    def _finish_speech_error(self, engine, text, error):
         if self._closing or self.IsBeingDeleted():
             return
-        # AI commentary is explicitly assigned to Piper. Do not silently route
-        # it through NVDA, which masks Piper failures and defeats that setting.
-        failure = f"Piper speech failed ({engine}): {error}"
+        failure = f"{engine.upper()} speech failed: {error}"
         self.status.SetLabel(failure)
-        local_frame = self._stockfish_game_frame
-        if local_frame is not None and not local_frame._closing:
-            local_frame.commentary_output.ChangeValue(f"{failure}. Commentary: {text}")
-        viewer = getattr(self, "_active_game_viewer", None)
-        if viewer is not None and not viewer._closing:
-            viewer.ai_commentary_output.ChangeValue(f"{failure}. Commentary: {text}")
 
     def announce_to_screen_reader(self, text, *, force=False):
         """Send a non-blocking announcement through Windows accessibility output."""
@@ -4000,7 +3996,7 @@ class ChessFrame(AccessibleFrame):
             return True
         from .accessibility import bundled_voice_asset
         model_path = bundled_voice_asset("en_US-hfc_female-medium.onnx")
-        tts_engine = "piper"
+        tts_engine = self.database.get_setting("accessibility.tts_engine", "piper")
         return self._accessibility_output.announce(
             text, mode=mode, priority=priority, engine=tts_engine,
             voice_model=str(model_path) if model_path.is_file() else None,
@@ -6613,6 +6609,7 @@ class ChessBoardPanel(wx.Panel):
     def set_position(self, fen, last_move=None):
         previous_board = self._board
         previous_fen = previous_board.fen()
+        layout_needed = self._last_layout_flipped != self._flipped
         self._board = chess.Board(fen)
         legal_destinations = {}
         for move in self._board.legal_moves:
@@ -6642,14 +6639,23 @@ class ChessBoardPanel(wx.Panel):
                 arrow_glyph = self._annotation_arrow_glyph(square)
                 square_mark = self._annotation_square_glyph(square)
                 accessible_name = self._square_accessible_name(square)
-                button.SetName(accessible_name)
-                button.SetLabel(label + arrow_glyph + square_mark)
-                button.SetBackgroundColour(self._square_background(square))
+                if button.GetName() != accessible_name:
+                    button.SetName(accessible_name)
+                rendered_label = label + arrow_glyph + square_mark
+                if button.GetLabel() != rendered_label:
+                    button.SetLabel(rendered_label)
+                background = self._square_background(square)
                 annotation_color = self._annotation_color(square)
                 if annotation_color:
-                    button.SetBackgroundColour(annotation_color)
-                button.SetForegroundColour("#202020")
-        self.Layout()
+                    background = annotation_color
+                if button.GetBackgroundColour().GetAsString(wx.C2S_HTML_SYNTAX).casefold() != background.casefold():
+                    button.SetBackgroundColour(background)
+                if button.GetForegroundColour().GetAsString(wx.C2S_HTML_SYNTAX).casefold() != "#202020":
+                    button.SetForegroundColour("#202020")
+        # Moves do not change the board's geometry. Running a full layout after
+        # every position update needlessly adds work to the UI event handler.
+        if layout_needed:
+            self.Layout()
 
     def _update_coordinates(self):
         files = [chess.FILE_NAMES[7 - index if self._flipped else index] for index in range(8)]
@@ -6799,7 +6805,7 @@ class ChessBoardPanel(wx.Panel):
             return square_name
         parts = [square_name, f"{'White' if piece.color == chess.WHITE else 'Black'} {chess.piece_name(piece.piece_type)}"]
         destinations = self._legal_destinations_by_square.get(square, ())
-        if destinations:
+        if destinations and _SPEAK_LEGAL_MOVES_ON_FOCUS:
             parts.append("legal moves " + ", ".join(destinations))
         return ", ".join(parts)
 
@@ -13776,7 +13782,7 @@ class GeneralSettingsDialog(AccessibleDialog):
     """Persist startup destination and commonly used announcement preferences."""
 
     def __init__(self, parent, database):
-        super().__init__(parent, title="General settings", size=(620, 450))
+        super().__init__(parent, title="General settings", size=(620, 500))
         panel = wx.Panel(self)
         root = wx.BoxSizer(wx.VERTICAL)
         grid = wx.FlexGridSizer(cols=2, vgap=10, hgap=12)
@@ -13817,6 +13823,15 @@ class GeneralSettingsDialog(AccessibleDialog):
         style_row.Add(self.position_style, 2)
         root.Add(style_row, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 12)
 
+        self.speak_legal_moves = wx.CheckBox(panel, label="Speak legal moves when navigating to a piece")
+        self.speak_legal_moves.SetName(
+            "Speak each piece's legal destination squares when its board square receives focus"
+        )
+        self.speak_legal_moves.SetValue(
+            database.get_setting("chess.speak_legal_moves_on_focus", "false").casefold() == "true"
+        )
+        root.Add(self.speak_legal_moves, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 12)
+
         self.announcement_priority = wx.Choice(panel, choices=[
             "Normal", "Next (after the current utterance)", "Now (interrupt low-priority speech)",
         ])
@@ -13841,7 +13856,7 @@ class GeneralSettingsDialog(AccessibleDialog):
         panel.SetSizer(root)
 
     def save(self, database):
-        global _ACTIVE_SOUND_THEME
+        global _ACTIVE_SOUND_THEME, _SPEAK_LEGAL_MOVES_ON_FOCUS
         theme_values = [value for _label, value in SOUND_THEME_CHOICES]
         selected = self.sound_theme.GetSelection()
         _ACTIVE_SOUND_THEME = theme_values[selected] if 0 <= selected < len(theme_values) else "lichess"
@@ -13851,6 +13866,8 @@ class GeneralSettingsDialog(AccessibleDialog):
         styles = ("full", "summary", "ranks", "files", "threats")
         selection = self.position_style.GetSelection()
         database.set_setting("chess.position_announcement_style", styles[selection] if 0 <= selection < len(styles) else "full")
+        _SPEAK_LEGAL_MOVES_ON_FOCUS = self.speak_legal_moves.GetValue()
+        database.set_setting("chess.speak_legal_moves_on_focus", str(_SPEAK_LEGAL_MOVES_ON_FOCUS).lower())
         priorities = ("normal", "next", "now")
         selection = self.announcement_priority.GetSelection()
         database.set_setting("accessibility.announcement_priority", priorities[selection] if 0 <= selection < len(priorities) else "normal")
@@ -13860,7 +13877,7 @@ class SpeechSettingsDialog(AccessibleDialog):
     """Choose whether Chess Assistant messages use speech, Braille, both, or neither."""
 
     def __init__(self, parent, database):
-        super().__init__(parent, title="Speech and accessibility settings", size=(560, 300))
+        super().__init__(parent, title="Speech and accessibility settings", size=(560, 400))
         panel = wx.Panel(self)
         root = wx.BoxSizer(wx.VERTICAL)
         self.output_mode = wx.Choice(panel, choices=[
@@ -13874,14 +13891,20 @@ class SpeechSettingsDialog(AccessibleDialog):
             current_mode = "both" if (legacy_enabled or "true").casefold() == "true" else "none"
         self.output_mode.SetSelection(mode_values.index(current_mode))
         root.Add(self.output_mode, 0, wx.ALL | wx.EXPAND, 12)
-        root.Add(wx.StaticText(panel, label="Speech voice"), 0, wx.LEFT | wx.RIGHT | wx.TOP, 12)
-        self.tts_engine = wx.Choice(panel, choices=["Piper HFC Female English (United States), offline"])
-        self.tts_engine.SetName("Speech voice engine")
-        self.tts_engine.SetSelection(0)
+        root.Add(wx.StaticText(panel, label="App speech voice"), 0, wx.LEFT | wx.RIGHT | wx.TOP, 12)
+        self.tts_engine = wx.Choice(panel, choices=[
+            "Piper HFC Female English (United States), offline",
+            "NVDA configured voice",
+            "System default voice (SAPI)",
+        ])
+        self.tts_engine.SetName("Voice used for Chess Assistant interface, board, and action announcements")
+        tts_values = ("piper", "nvda", "sapi")
+        saved_tts = database.get_setting("accessibility.tts_engine", "piper")
+        self.tts_engine.SetSelection(tts_values.index(saved_tts) if saved_tts in tts_values else 0)
         root.Add(self.tts_engine, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 12)
         root.Add(wx.StaticText(
             panel,
-            label="Chess move and interface announcements use NVDA's configured voice while NVDA is running. AI move commentary uses the bundled Piper HFC Female English (United States) voice. Turn speech off here to mute both. Chessboard squares expose names and roles through Windows accessibility APIs.",
+            label="Chess Assistant interface, board, and action announcements use the selected app voice. AI commentary always uses the bundled Piper HFC Female English (United States) voice. Piper works offline. NVDA uses its configured voice. System default uses Windows SAPI. If the selected app voice is unavailable, the app falls back to another available voice. Native screen-reader focus speech remains controlled by your screen reader. App speech runs in the background. Turn speech off here to mute app announcements. Chessboard squares remain available through Windows accessibility APIs.",
         ), 0, wx.ALL | wx.EXPAND, 12)
         buttons = wx.StdDialogButtonSizer()
         save = wx.Button(panel, wx.ID_OK, "Save")
@@ -13896,7 +13919,12 @@ class SpeechSettingsDialog(AccessibleDialog):
         mode = ("both", "speech", "none")[self.output_mode.GetSelection()]
         database.set_setting("accessibility.output_mode", mode)
         database.set_setting("accessibility.speech_enabled", str(mode in {"both", "speech"}).lower())
-        database.set_setting("accessibility.tts_engine", "piper")
+        tts_values = ("piper", "nvda", "sapi")
+        selection = self.tts_engine.GetSelection()
+        database.set_setting(
+            "accessibility.tts_engine",
+            tts_values[selection] if 0 <= selection < len(tts_values) else "piper",
+        )
 
 
 class LichessAccountSettingsDialog(AccessibleDialog):

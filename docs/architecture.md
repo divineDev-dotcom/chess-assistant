@@ -11,7 +11,7 @@ Chess Assistant is a standalone Windows desktop application. `application` creat
 - `game_analysis`: fixed-depth White-perspective Stockfish reviews, centipawn-loss classification, mate and automatic-draw handling, phase heuristics, and evaluation timelines. These values are estimates at the requested search depth; the phase accuracy index is not a rating or win-probability measure.
 - `lichess`: direct official API game, study, broadcast, account-history, and live-feed clients. URL validation and legal PGN parsing precede persistence.
 - `ai_coach`: OpenAI-compatible Chat Completions client, prompt presets, and verified chess context. `credentials` stores secrets in Windows Credential Manager and can read credentials saved under the previous profile service name.
-- `accessibility`: sends chess and interface announcements directly to the NVDA Controller Client when NVDA is running. AI move commentary is routed to the bundled Piper HFC Female English (United States) voice on its own asynchronous speech queue. Standard wx controls expose accessibility roles and names through Windows APIs.
+- `accessibility`: routes app-generated interface, board, and action speech through a saved Piper (default), NVDA, or Windows SAPI choice. Speech, including SAPI COM calls and Piper synthesis, runs on a dedicated worker queue. AI commentary always uses the bundled Piper HFC Female English (United States) voice. Standard wx controls expose accessibility roles and names through Windows APIs; native screen-reader focus announcements remain controlled by the screen reader.
 - `voice_moves`: offline Vosk microphone recognition, restricted to legal moves from the current local board position.
 - `sound`: bundled and attributed chess/UI sound effects.
 
