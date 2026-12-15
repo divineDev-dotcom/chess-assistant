@@ -13,6 +13,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from dataclasses import asdict, dataclass
 from io import StringIO
 from pathlib import Path
@@ -26,6 +27,7 @@ import wx
 from .accessibility import WindowsAccessibilityOutput
 from .ai_coach import score_for_coach
 from .application import save_database_path
+from .board_editor import editor_child, editor_comment, editor_draft, editor_export, editor_marks
 from .chess_data import (
     ChessDataError,
     describe_position,
@@ -141,7 +143,7 @@ def _saved_review_covers_game(reviews, move_count: int, minimum_depth: int) -> b
         return False
 
 
-def _configured_analysis_engine(database, executable, *, threads=1, hash_mb=128, options=None):
+def _configured_analysis_engine(database, executable, *, threads=1, hash_mb=128, options=None, background=False):
     """Build the configured local or remote analysis provider; local UCI remains separately saved."""
     if database.get_setting("engine.analysis_backend", "local") == "lichess_external":
         engine_id = (database.get_setting("engine.cloud.id", "") or "").strip()
@@ -153,7 +155,8 @@ def _configured_analysis_engine(database, executable, *, threads=1, hash_mb=128,
         return LichessExternalEngine(engine_id, secret, threads=threads, hash_mb=hash_mb)
     if not executable:
         raise RuntimeError("Select a local UCI engine or connect a Lichess cloud engine in Settings → Engine & analysis.")
-    return Stockfish(executable, threads=threads, hash_mb=hash_mb, options=options)
+    kwargs = {"background": True} if background else {}
+    return Stockfish(executable, threads=threads, hash_mb=hash_mb, options=options, **kwargs)
 
 
 def _configured_engine_name(database, default: str = "Stockfish") -> str:
@@ -199,8 +202,23 @@ def _iter_pgn_batches(games, *, max_games=100, max_bytes=8 * 1024 * 1024):
         yield batch
 
 
+def _ui_setting(database, key, default=None):
+    """Avoid waiting on the database lock for repeated UI preference reads."""
+    revision = getattr(database, "settings_revision", None)
+    if revision is None:
+        return database.get_setting(key, default)
+    cached = getattr(database, "_ui_setting_cache", None)
+    if cached is None or cached[0] != revision:
+        cached = database._ui_setting_cache = (revision, {})
+    values = cached[1]
+    cache_key = (key, default)
+    if cache_key not in values:
+        values[cache_key] = database.get_setting(key, default)
+    return values[cache_key]
+
+
 def _spoken_move(database, san):
-    style = database.get_setting("chess.move_announcement_style", "spoken")
+    style = _ui_setting(database, "chess.move_announcement_style", "spoken")
     return format_move_announcement(san, style)
 
 
@@ -1186,6 +1204,26 @@ def _practice_board_shortcut(dialog, event) -> bool:
     return False
 
 
+_BOARD_BINDING_GENERATION = 0
+
+
+def _cached_board_bindings(owner, database):
+    """Load shortcut settings once per window, refreshing after settings are saved."""
+    revision = (_BOARD_BINDING_GENERATION, getattr(database, "settings_revision", None))
+    cached = getattr(owner, "_cached_board_bindings", None)
+    if cached is not None and cached[0] == revision:
+        return cached[1]
+    settings = database.get_settings_with_prefix("keyboard.board.")
+    bindings = {}
+    for action, default in BOARD_SHORTCUT_DEFAULTS.items():
+        try:
+            bindings[action] = _normalize_shortcut(settings.get(f"keyboard.board.{action}", default))
+        except (TypeError, ValueError):
+            bindings[action] = default
+    owner._cached_board_bindings = (revision, bindings)
+    return bindings
+
+
 def _board_shortcut_matches(database, action, shortcut):
     binding = database.get_setting(f"keyboard.board.{action}", BOARD_SHORTCUT_DEFAULTS[action])
     try:
@@ -1426,6 +1464,8 @@ def _board_palette_commands(owner, *, coach_setup=None):
             ("Speak evaluation", "evaluation", "Calculate and announce the current numeric evaluation."),
             ("Play best move", "best_play", "Play Stockfish's best move when it is your turn."),
         ):
+            if action == "best_play" and getattr(owner, "_position_editor_mode", False):
+                continue
             shortcut_action = {"analysis": "analyze", "best_play": "play_best"}.get(action, action)
             try:
                 shortcut = _normalize_shortcut(shortcut_database.get_setting(
@@ -1437,6 +1477,15 @@ def _board_palette_commands(owner, *, coach_setup=None):
                 "Current board", label, f"board:play-analysis:{action}", "Board and analysis",
                 description, lambda action=action: request_play_analysis(action), True,
                 shortcut=shortcut,
+            ))
+    if getattr(owner, "_position_editor_mode", False):
+        for action, label in (("previous", "Previous editor move"), ("next", "Next editor move"),
+                              ("first", "First editor position"), ("last", "Last editor position")):
+            shortcut = _cached_board_bindings(owner, owner.database)[action]
+            entries.append(CommandPaletteEntry(
+                "Current board", label, f"board:editor-navigation:{action}", "Board navigation",
+                "Navigate the current study line.",
+                lambda direction=action: owner._editor_navigate(direction), True, shortcut=shortcut,
             ))
     added = set()
     board_shortcut_actions = {
@@ -3852,6 +3901,11 @@ class ChessFrame(AccessibleFrame):
             payload = self._live_commentary_queue.get()
             if payload is None:
                 return
+            review_frame = payload.get("review_frame")
+            if review_frame is not None and (
+                    getattr(review_frame, "_closing", False)
+                    or getattr(review_frame, "_review_selection_generation", None) != payload.get("review_request_id")):
+                continue
             try:
                 from .ai_coach import AICoach, CoachContext
                 model = (self.database.get_setting("ai.model", "") or "").strip()
@@ -3947,7 +4001,21 @@ class ChessFrame(AccessibleFrame):
     def _queue_ai_commentary(self, payload):
         enabled = payload.get("review_frame") is not None or self._live_commentary_item.IsChecked()
         if enabled and not self._live_commentary_stop.is_set():
-            if payload.get("review_frame") is None:
+            review_frame = payload.get("review_frame")
+            if review_frame is not None:
+                # Keep only the newest request for this review window. Other
+                # windows and the shutdown sentinel must remain in the queue.
+                preserved = []
+                while True:
+                    try:
+                        queued = self._live_commentary_queue.get_nowait()
+                    except queue.Empty:
+                        break
+                    if queued is None or queued.get("review_frame") is not review_frame:
+                        preserved.append(queued)
+                for queued in preserved:
+                    self._live_commentary_queue.put_nowait(queued)
+            else:
                 # Keep live commentary current instead of building a backlog.
                 preserved = []
                 while True:
@@ -3994,25 +4062,27 @@ class ChessFrame(AccessibleFrame):
         live_monitoring = self._lichess_monitor_stop is not None
         if live_monitoring and not _live_announcements_enabled(self.database) and not force:
             return False
-        mode = self.database.get_setting("accessibility.output_mode")
+        mode = _ui_setting(self.database, "accessibility.output_mode")
         if mode not in {"both", "speech", "none"}:
-            legacy_enabled = self.database.get_setting("accessibility.speech_enabled", "true")
+            legacy_enabled = _ui_setting(self.database, "accessibility.speech_enabled", "true")
             mode = "both" if (legacy_enabled or "true").casefold() == "true" else "none"
         if mode == "none":
             return False
-        priority = self.database.get_setting("accessibility.announcement_priority", "normal")
+        priority = _ui_setting(self.database, "accessibility.announcement_priority", "normal")
         if priority not in {"normal", "next", "now"}:
             priority = "normal"
         external_announce = getattr(self, "nvda_announce", None)
         if callable(external_announce):
             external_announce(text, priority=priority)
             return True
-        from .accessibility import bundled_voice_asset
-        model_path = bundled_voice_asset("en_US-hfc_female-medium.onnx")
-        tts_engine = self.database.get_setting("accessibility.tts_engine", "piper")
+        if not hasattr(self, "_speech_model_path"):
+            from .accessibility import bundled_voice_asset
+            model_path = bundled_voice_asset("en_US-hfc_female-medium.onnx")
+            self._speech_model_path = str(model_path) if model_path.is_file() else None
+        tts_engine = _ui_setting(self.database, "accessibility.tts_engine", "piper")
         return self._accessibility_output.announce(
             text, mode=mode, priority=priority, engine=tts_engine,
-            voice_model=str(model_path) if model_path.is_file() else None,
+            voice_model=self._speech_model_path,
         )
 
     def _refresh_games(self, _event=None):
@@ -4550,18 +4620,15 @@ class ChessFrame(AccessibleFrame):
 
     def _open_board_editor(self, _event=None, *, initial_fen=None, initial_moves_san=()):
         """Open the shared editable engine board from a legal FEN or one PGN game."""
+        initial_pgn = None
         engine_path = self.database.get_setting("engine.path", "") or ""
-        if not _analysis_engine_configured(self.database):
-            message = "Select a local UCI engine or connect a cloud engine in Settings → Engine & analysis before opening the position board."
-            self.status.SetLabel(message)
-            self.announce_to_screen_reader(message)
-            return
         if initial_fen is None:
             dialog = PositionBoardSetupDialog(self, self.database)
             try:
                 if dialog.ShowModal() != wx.ID_OK:
                     return
                 initial_fen, initial_moves_san = dialog.get_position()
+                initial_pgn = dialog.loaded_pgn
             except (ValueError, TypeError) as exc:
                 wx.MessageBox(str(exc), "Invalid board position", wx.OK | wx.ICON_ERROR, self)
                 return
@@ -4578,7 +4645,7 @@ class ChessFrame(AccessibleFrame):
             wx.MessageBox("The board editor requires a legal standard-chess position with both kings.",
                           "Invalid board position", wx.OK | wx.ICON_ERROR, self)
             return
-        opponent_name = self.database.get_setting("engine.opponent_profile", "") or None
+        opponent_name = None
         try:
             clock_seconds = max(60, int(self.database.get_setting("engine.clock_minutes", "5")) * 60)
             clock_increment = max(0, int(self.database.get_setting("engine.clock_increment", "0")))
@@ -4591,7 +4658,7 @@ class ChessFrame(AccessibleFrame):
             clock_seconds=clock_seconds, clock_increment=clock_increment,
             opponent_name=opponent_name, style_safety_cp=style_safety,
             initial_fen=initial_fen, initial_moves_san=initial_moves_san,
-            position_editor=True,
+            position_editor=True, initial_pgn=initial_pgn,
         )
         if not hasattr(self, "_board_editor_frames"):
             self._board_editor_frames = []
@@ -6621,17 +6688,21 @@ class ChessBoardPanel(wx.Panel):
         file_index = 7 - column if self._flipped else column
         return chess.square(file_index, rank)
 
-    def set_position(self, fen, last_move=None):
+    def set_position(self, fen, last_move=None, *, redraw=False):
+        # Updating the same position is common when only an annotation changes.
+        if not redraw and self._position_initialized and fen == self._board.fen() and last_move == self._last_move and self._last_layout_flipped == self._flipped:
+            return
         previous_board = self._board
         previous_fen = previous_board.fen()
         layout_needed = self._last_layout_flipped != self._flipped
         self._board = chess.Board(fen)
-        legal_destinations = {}
-        for move in self._board.legal_moves:
-            legal_destinations.setdefault(move.from_square, []).append(chess.square_name(move.to_square))
-        self._legal_destinations_by_square = {
-            square: tuple(destinations) for square, destinations in legal_destinations.items()
-        }
+        if fen != previous_fen or not self._position_initialized:
+            legal_destinations = {}
+            for move in self._board.legal_moves:
+                legal_destinations.setdefault(move.from_square, []).append(chess.square_name(move.to_square))
+            self._legal_destinations_by_square = {
+                square: tuple(destinations) for square, destinations in legal_destinations.items()
+            }
         if (self._position_initialized and fen != previous_fen and last_move is not None
                 and last_move in previous_board.legal_moves):
             _play_chess_move_sound(
@@ -6654,25 +6725,31 @@ class ChessBoardPanel(wx.Panel):
                 arrow_glyph = self._annotation_arrow_glyph(square)
                 square_mark = self._annotation_square_glyph(square)
                 accessible_name = self._square_accessible_name(square)
-                if button.GetName() != accessible_name:
-                    button.SetName(accessible_name)
+                if not hasattr(self, "_rendered_squares"):
+                    self._rendered_squares = {}
                 rendered_label = label + arrow_glyph + square_mark
-                if button.GetLabel() != rendered_label:
-                    button.SetLabel(rendered_label)
                 background = self._square_background(square)
                 annotation_color = self._annotation_color(square)
                 if annotation_color:
                     background = annotation_color
-                if button.GetBackgroundColour().GetAsString(wx.C2S_HTML_SYNTAX).casefold() != background.casefold():
+                old = self._rendered_squares.get(square)
+                if old is None or old[0] != accessible_name:
+                    button.SetName(accessible_name)
+                if old is None or old[1] != rendered_label:
+                    button.SetLabel(rendered_label)
+                if old is None or old[2] != background:
                     button.SetBackgroundColour(background)
-                if button.GetForegroundColour().GetAsString(wx.C2S_HTML_SYNTAX).casefold() != "#202020":
+                if old is None:
                     button.SetForegroundColour("#202020")
+                self._rendered_squares[square] = (accessible_name, rendered_label, background)
         # Moves do not change the board's geometry. Running a full layout after
         # every position update needlessly adds work to the UI event handler.
         if layout_needed:
             self.Layout()
 
     def _update_coordinates(self):
+        if self._last_layout_flipped == self._flipped:
+            return
         files = [chess.FILE_NAMES[7 - index if self._flipped else index] for index in range(8)]
         ranks = [str(index + 1 if self._flipped else 8 - index) for index in range(8)]
         if self._last_layout_flipped != self._flipped:
@@ -6744,12 +6821,15 @@ class ChessBoardPanel(wx.Panel):
         self._engine_hint_move = move
         self._engine_hint_line = line
         self._engine_hint_visible = True
-        self.set_position(self._board.fen(), self._last_move)
+        self.set_position(self._board.fen(), self._last_move, redraw=True)
 
     def set_annotation_marks(self, arrows=(), squares=()):
-        self._annotation_arrows = list(arrows)
-        self._annotation_squares = list(squares)
-        self.set_position(self._board.fen(), self._last_move)
+        arrows, squares = list(arrows), list(squares)
+        if arrows == self._annotation_arrows and squares == self._annotation_squares:
+            return
+        self._annotation_arrows = arrows
+        self._annotation_squares = squares
+        self.set_position(self._board.fen(), self._last_move, redraw=True)
 
     def _annotation_description(self, square):
         pieces = []
@@ -6793,7 +6873,11 @@ class ChessBoardPanel(wx.Panel):
         self._engine_hint_visible = not self._engine_hint_visible
         for square in {self._engine_hint_move.from_square, self._engine_hint_move.to_square}:
             button = self.squares[square]
-            button.SetBackgroundColour(self._square_background(square))
+            background = self._square_background(square)
+            button.SetBackgroundColour(background)
+            if square in getattr(self, "_rendered_squares", {}):
+                name, label, _ = self._rendered_squares[square]
+                self._rendered_squares[square] = (name, label, background)
             button.Refresh()
 
     def clear_engine_hint(self):
@@ -6802,7 +6886,7 @@ class ChessBoardPanel(wx.Panel):
         self._engine_hint_move = None
         self._engine_hint_line = ""
         self._engine_hint_visible = False
-        self.set_position(self._board.fen(), self._last_move)
+        self.set_position(self._board.fen(), self._last_move, redraw=True)
 
     def _announce_square(self, square, *, activate=False):
         description = self._square_accessible_name(square)
@@ -6838,6 +6922,9 @@ class ChessBoardPanel(wx.Panel):
         for square in set(item for item in squares if item is not None):
             button = self.squares[square]
             button.SetBackgroundColour(self._square_background(square))
+            if square in getattr(self, "_rendered_squares", {}):
+                name, label, _ = self._rendered_squares[square]
+                self._rendered_squares[square] = (name, label, self._square_background(square))
             button.Refresh()
 
     def _on_square_button(self, square):
@@ -6927,13 +7014,7 @@ class ChessBoardPanel(wx.Panel):
             seen.add(id(owner))
             database = getattr(owner, "database", None)
             if database is not None:
-                configured = database.get_setting(
-                    f"keyboard.board.{action}", BOARD_SHORTCUT_DEFAULTS[action]
-                )
-                try:
-                    return _normalize_shortcut(configured) == shortcut
-                except ValueError:
-                    return shortcut == BOARD_SHORTCUT_DEFAULTS[action]
+                return _cached_board_bindings(owner, database)[action] == shortcut
             try:
                 owner = owner.GetParent()
             except (AttributeError, RuntimeError):
@@ -7253,6 +7334,7 @@ class GameViewerDialog(AccessibleDialog):
         self._last_candidates = []
         self._auto_position_analysis_cancel = None
         self._auto_position_analysis_key = None
+        self._position_engine_lock = threading.Lock()
         self._analysis_on_mainline = False
         self._auto_analysis_started = False
         self._live_analysis_cancel = None
@@ -7498,6 +7580,9 @@ class GameViewerDialog(AccessibleDialog):
             return
         show_actions = view == "actions"
         self._game_view_mode = view
+        if show_actions:
+            index = max(0, self.move_list.GetSelection())
+            self.position.ChangeValue(describe_position(self._positions[index], style=self._position_description_style))
         # The left move list, analysis tabs, and action groups are useful on
         # demand; hiding them gives the visual board more room during replay.
         self._body_sizer.Show(0, show_actions)
@@ -7694,6 +7779,9 @@ class GameViewerDialog(AccessibleDialog):
 
     def _mark_closing(self, event):
         self._closing = True
+        timer = getattr(self, "_position_work_timer", None)
+        if timer is not None:
+            timer.Stop()
         _close_board_ml_predictor(self)
         self._request_live_analysis_stop()
         if self._auto_position_analysis_cancel is not None:
@@ -8050,6 +8138,10 @@ class GameViewerDialog(AccessibleDialog):
 
         cancel = threading.Event()
         self._game_analysis_cancel = cancel
+        if self._auto_position_analysis_cancel is not None:
+            self._auto_position_analysis_cancel.set()
+            self._auto_position_analysis_cancel = None
+            self._auto_position_analysis_key = None
         self.whole_game_button.Disable()
         self.analyze_button.Disable()
         self.live_analysis_button.Disable()
@@ -8060,7 +8152,8 @@ class GameViewerDialog(AccessibleDialog):
         def work():
             try:
                 with _configured_analysis_engine(self.database, engine_path, threads=threads, hash_mb=hash_mb,
-                                                 options=_configured_engine_options(self.database)) as engine:
+                                                 options=_configured_engine_options(self.database),
+                                                 background=True) as engine:
                     reviews = analyze_game(
                         engine,
                         self._game["initial_fen"],
@@ -8545,8 +8638,10 @@ class GameViewerDialog(AccessibleDialog):
         if self._review_commentary_requested and self._review_commentary_requested != (
                 index, self._positions[index]):
             self._review_commentary_requested = None
-        style = self.database.get_setting("chess.position_announcement_style", "full")
-        self.position.SetValue(describe_position(self._positions[index], style=style))
+        if not hasattr(self, "_position_description_style"):
+            self._position_description_style = _ui_setting(self.database, "chess.position_announcement_style", "full")
+        if index == 0 or getattr(self, "_game_view_mode", None) == "actions":
+            self.position.ChangeValue(describe_position(self._positions[index], style=self._position_description_style))
         current_board = chess.Board(self._positions[index])
         side = "White" if current_board.turn == chess.WHITE else "Black"
         if index == 0:
@@ -8570,6 +8665,26 @@ class GameViewerDialog(AccessibleDialog):
         last_move = self._current_node.move if index > 0 else None
         self.board.set_position(self._positions[index], last_move)
         self._show_position_annotations()
+        # Rapid replay must never start a new engine or model for every ply.
+        # Keep the board responsive and process the position after navigation stops.
+        timer = getattr(self, "_position_work_timer", None)
+        if timer is not None:
+            timer.Stop()
+        cancel = self._auto_position_analysis_cancel
+        if cancel is not None and self._auto_position_analysis_key != (index, self._positions[index]):
+            cancel.set()
+            self._auto_position_analysis_cancel = None
+            self._auto_position_analysis_key = None
+        generation = self._review_selection_generation
+        self._position_work_timer = wx.CallLater(250, self._settle_position, index, generation)
+
+    def _settle_position(self, index, generation):
+        if (self._closing or self.IsBeingDeleted() or generation != self._review_selection_generation
+                or not 0 <= index < len(self._positions)):
+            return
+        self.position.ChangeValue(describe_position(self._positions[index], style=self._position_description_style))
+        if getattr(self, "_game_analysis_cancel", None) is not None:
+            return
         self._ensure_auto_stockfish_analysis(index)
         self._queue_review_commentary(index)
         _maybe_auto_board_maia(self)
@@ -8653,6 +8768,8 @@ class GameViewerDialog(AccessibleDialog):
     def _ensure_auto_stockfish_analysis(self, ply):
         if self._closing or not getattr(self, "_auto_analysis_started", False):
             return
+        if getattr(self, "_game_analysis_cancel", None) is not None:
+            return
         if not 0 <= ply < len(self._positions):
             return
         fen = self._positions[ply]
@@ -8703,28 +8820,33 @@ class GameViewerDialog(AccessibleDialog):
 
         def work():
             try:
-                with _configured_analysis_engine(self.database, engine_path, threads=threads, hash_mb=hash_mb,
-                                                 options=_configured_engine_options(self.database)) as engine:
-                    candidates = engine.analyse(
-                        fen, depth=depth, time_limit=time_limit, multipv=multipv,
-                        perspective=chess.WHITE, cancel=cancel,
-                    )
+                with self._position_engine_lock:
+                    if cancel.is_set():
+                        return
+                    with _configured_analysis_engine(self.database, engine_path, threads=threads, hash_mb=hash_mb,
+                                                     options=_configured_engine_options(self.database), background=True) as engine:
+                        candidates = engine.analyse(
+                            fen, depth=depth, time_limit=time_limit, multipv=multipv,
+                            perspective=chess.WHITE, cancel=cancel,
+                        )
                 error = "cancelled" if cancel.is_set() else None
             except Exception as exc:
                 candidates, error = [], str(exc)
                 log.exception("Automatic selected-position analysis failed")
-            if candidates and save_to_mainline:
+            if candidates and save_to_mainline and not cancel.is_set():
                 try:
                     actual_depth = candidates[0].depth or depth or 1
                     self.database.save_analysis(self._game["id"], ply, actual_depth, candidates)
                 except Exception:
                     log.exception("Could not cache automatic selected-position analysis")
-            wx.CallAfter(self._finish_auto_stockfish_analysis, key, candidates, error, depth)
+            wx.CallAfter(self._finish_auto_stockfish_analysis, key, candidates, error, depth, cancel)
 
         threading.Thread(target=work, name="automatic-review-position-analysis", daemon=True).start()
 
-    def _finish_auto_stockfish_analysis(self, key, candidates, error, depth):
+    def _finish_auto_stockfish_analysis(self, key, candidates, error, depth, cancel=None):
         if self._closing or self.IsBeingDeleted():
+            return
+        if cancel is not None and cancel.is_set():
             return
         if self._auto_position_analysis_key == key:
             self._auto_position_analysis_key = None
@@ -9059,23 +9181,14 @@ class GameViewerDialog(AccessibleDialog):
                 self, self.database, self._positions[max(0, self.move_list.GetSelection())]
             ),
         }
+        shortcuts = _cached_board_bindings(self, self.database)
         for action, callback in bindings.items():
-            saved = self.database.get_setting(f"keyboard.board.{action}", BOARD_SHORTCUT_DEFAULTS[action])
-            try:
-                saved = _normalize_shortcut(saved)
-            except ValueError:
-                saved = BOARD_SHORTCUT_DEFAULTS[action]
-            if key and key == saved:
+            if key and key == shortcuts[action]:
                 held.add(key_code)
                 callback()
                 return True
         for action in BOARD_ML_SHORTCUTS:
-            saved = self.database.get_setting(f"keyboard.board.{action}", BOARD_SHORTCUT_DEFAULTS[action])
-            try:
-                saved = _normalize_shortcut(saved)
-            except ValueError:
-                saved = BOARD_SHORTCUT_DEFAULTS[action]
-            if key and key == saved:
+            if key and key == shortcuts[action]:
                 held.add(key_code)
                 return _board_ml_action(self, action)
         return False
@@ -9089,14 +9202,8 @@ class GameViewerDialog(AccessibleDialog):
         self._speak_gesture_text(text)
 
     def _show_position_annotations(self):
-        comment = self._current_node.comment or ""
-        color_names = {"G": "green", "R": "red", "B": "blue", "Y": "yellow"}
-        arrows = [(chess.parse_square(source), chess.parse_square(target), color_names[color])
-                  for color, source, target in re.findall(r"\[%cal\s+([GRBY])([a-h][1-8])([a-h][1-8])\]", comment)]
-        squares = [(chess.parse_square(square), color_names[color])
-                   for color, square in re.findall(r"\[%csl\s+([GRBY])([a-h][1-8])\]", comment)]
+        spoken_comment, arrows, squares = editor_marks(self._current_node.comment)
         self.board.set_annotation_marks(arrows, squares)
-        spoken_comment = re.sub(r"\[%c(?:al|sl)\s+[^\]]+\]", "", comment).strip()
         notes = []
         if spoken_comment:
             notes.append("Move comment: " + spoken_comment)
@@ -9410,6 +9517,7 @@ class PositionBoardSetupDialog(AccessibleDialog):
     def get_position(self):
         """Return the root FEN and main-line SAN moves from the pasted input."""
         raw = self.fen.GetValue().strip()
+        self.loaded_pgn = None
         if not raw:
             return chess.STARTING_FEN, ()
         if raw.casefold() == "startpos":
@@ -9440,6 +9548,7 @@ class PositionBoardSetupDialog(AccessibleDialog):
         if not initial_board.is_valid():
             raise ValueError("The PGN starting position is not a legal standard-chess position.")
         self.status.SetLabel(f"PGN ready: {len(game.sans)} main-line move(s). The board will open at its final position.")
+        self.loaded_pgn = raw
         return initial_board.fen(), game.sans
 
     def get_fen(self):
@@ -9463,7 +9572,7 @@ class PlayStockfishFrame(AccessibleFrame):
     def __init__(self, parent, database, engine_path, *, human_color=chess.WHITE,
                  clock_enabled=False, clock_seconds=300, clock_increment=0, opponent_name=None,
                  style_safety_cp=150, initial_fen=chess.STARTING_FEN,
-                 initial_moves_san=(), position_editor=False):
+                 initial_moves_san=(), position_editor=False, initial_pgn=None):
         try:
             display_index = wx.Display.GetFromWindow(parent)
             display_area = wx.Display(display_index).GetClientArea()
@@ -9493,6 +9602,13 @@ class PlayStockfishFrame(AccessibleFrame):
         except (ValueError, TypeError) as exc:
             raise ValueError("The board editor opening line contains an invalid move.") from exc
         self._position_editor_mode = bool(position_editor)
+        self._editor_pgn = initial_pgn
+        if self._position_editor_mode:
+            self._editor_study_key = "editor:" + uuid.uuid4().hex
+            self._editor_forward = []
+            self._editor_game, self._editor_node = editor_draft(
+                self._starting_board, self._initial_moves, initial_pgn
+            )
         self.human_color = human_color
         self.opponent_name = opponent_name
         self._maia_predictor = None
@@ -9505,10 +9621,11 @@ class PlayStockfishFrame(AccessibleFrame):
         self._closing = False
         self._voice_listening = False
         self._local_position_analysis_cancel = None
+        self._local_analysis_lock = threading.Lock()
         self._local_position_analysis_fen = None
         self._local_position_eval = None
         self._local_position_candidates = []
-        self._clock_enabled = bool(clock_enabled)
+        self._clock_enabled = bool(clock_enabled) and not self._position_editor_mode
         self._clock_initial_seconds = max(60, int(clock_seconds))
         self._clock_increment_seconds = max(0, int(clock_increment))
         self._clock_remaining = {chess.WHITE: float(self._clock_initial_seconds),
@@ -9540,6 +9657,18 @@ class PlayStockfishFrame(AccessibleFrame):
         self.board.SetName(f"Board for local {self.engine_name} game. Use arrows to explore squares; Enter selects squares.")
         self.board.set_orientation(self.human_color == chess.BLACK)
         root.Add(self.board, 0, wx.ALIGN_CENTER | wx.ALL, 8)
+        if self._position_editor_mode:
+            editor_actions = wx.BoxSizer(wx.HORIZONTAL)
+            for label, help_text, handler in (
+                ("Annotate", "Edit the current position comment and board marks", self._annotate_position),
+                ("Save to library", "Save the annotated study to the game library", self._save_game),
+                ("Export PGN", "Export the annotated study and variations to a PGN file", self._export_editor_pgn),
+            ):
+                control = wx.Button(panel, label=label)
+                control.SetName(help_text)
+                control.Bind(wx.EVT_BUTTON, handler)
+                editor_actions.Add(control, 0, wx.ALL, 3)
+            root.Add(editor_actions, 0, wx.ALIGN_CENTER | wx.BOTTOM, 4)
         self.evaluation_label = wx.StaticText(panel, label=f"{self.engine_name} evaluation: waiting for the first position check")
         self.evaluation_label.SetName(f"Live {self.engine_name} evaluation for the current local-game position")
         root.Add(self.evaluation_label, 0, wx.LEFT | wx.RIGHT | wx.TOP | wx.EXPAND, 8)
@@ -9619,6 +9748,8 @@ class PlayStockfishFrame(AccessibleFrame):
             ("Evaluation", "Announce evaluation from both sides", "evaluation"),
             ("Candidates", f"Announce {self.engine_name} candidate lines", "candidates"),
         ):
+            if self._position_editor_mode and action == "best_play":
+                continue
             button = wx.Button(panel, label=label)
             button.SetName(name)
             button.Bind(wx.EVT_BUTTON, lambda _event, selected=action: self._request_play_analysis(selected))
@@ -9687,8 +9818,9 @@ class PlayStockfishFrame(AccessibleFrame):
             self._voice_release_event.set()
             self._announce("Voice capture stopped. Checking the move.")
             return
-        if (self._thinking or self.board_state.turn != self.human_color
-                or self.board_state.is_game_over(claim_draw=True)):
+        if (self._thinking or (not self._position_editor_mode and self.board_state.turn != self.human_color)
+                or (not any(self.board_state.legal_moves) if self._position_editor_mode
+                    else self.board_state.is_game_over(claim_draw=True))):
             self._announce(f"Voice move input is unavailable while {self.engine_name} is moving or the game has ended.")
             return
         try:
@@ -9778,10 +9910,15 @@ class PlayStockfishFrame(AccessibleFrame):
         san = current_board.san(move)
         self.board_state.push(move)
         self.moves.append(move)
+        if self._position_editor_mode:
+            self._editor_forward.clear()
         self.board._cursor_square = move.to_square
         self._refresh(f"Voice move confirmed: {_spoken_move(self.database, san)}.")
         self.board.squares[move.to_square].SetFocus()
         self._start_clock_for_turn()
+        if self._position_editor_mode:
+            self._schedule_editor_analysis()
+            return
         if self.board_state.is_game_over(claim_draw=True):
             self._queue_ai_commentary_for_local_move(san)
             self._announce("Game over. " + self.board_state.result(claim_draw=True))
@@ -9796,6 +9933,13 @@ class PlayStockfishFrame(AccessibleFrame):
         self._selected_square = None
         last_move = self.board_state.peek() if self.board_state.move_stack else None
         self.board.set_position(self.board_state.fen(), last_move)
+        if self._position_editor_mode:
+            self._sync_editor_node()
+            self._show_editor_annotation()
+            self.status.SetLabel(f"{message} Move {self.board_state.fullmove_number}, "
+                                 f"{'White' if self.board_state.turn else 'Black'} to move.")
+            self._announce(message)
+            return
         annotation = _read_board_annotation(self.database, _local_annotation_key(self.board_state.fen()))
         if annotation:
             arrows = ([(chess.parse_square(annotation["arrow_from"]),
@@ -9819,6 +9963,32 @@ class PlayStockfishFrame(AccessibleFrame):
         self._refresh_clock_label()
         self._announce(message)
         _maybe_auto_board_maia(self)
+
+    def _sync_editor_node(self):
+        node = self._editor_game
+        for move in self.moves:
+            if not node.has_variation(move):
+                self._editor_dirty = True
+            node = editor_child(node, move)
+        self._editor_node = node
+
+    def _show_editor_annotation(self):
+        generation = _BOARD_ANNOTATION_GENERATION
+        if getattr(self, "_legacy_annotation_generation", None) != generation:
+            try:
+                records = json.loads(self.database.get_setting("board.position_annotations", "{}") or "{}")
+            except (TypeError, json.JSONDecodeError):
+                records = {}
+            self._legacy_annotations = records if isinstance(records, dict) else {}
+            self._legacy_annotation_generation = generation
+        if not self._editor_node.comment and id(self._editor_node) not in getattr(self, "_editor_edited_nodes", set()):
+            legacy = self._legacy_annotations.get(_local_annotation_key(self.board_state.fen()))
+            if isinstance(legacy, dict):
+                self._editor_node.comment = _annotation_as_pgn_comment(legacy)
+        comment, arrows, squares = editor_marks(self._editor_node.comment)
+        self.board.set_annotation_marks(arrows, squares)
+        self.annotation_output.ChangeValue(comment or ("Board marks on this position." if arrows or squares
+                                                      else "No annotation on this position."))
 
     @staticmethod
     def _clock_text(seconds):
@@ -9937,7 +10107,20 @@ class PlayStockfishFrame(AccessibleFrame):
             self.status.SetLabel(message)
             self._announce(message)
             return
-        self.config_summary.SetLabel(self._game_configuration())
+        if self._position_editor_mode:
+            self._editor_forward.clear()
+            if getattr(self, "_editor_initialized", False) and getattr(self, "_editor_dirty", False):
+                if wx.MessageBox("Reset the editor to its original position and line? Unsaved changes will be lost.",
+                                 "Reset Board Editor", wx.YES_NO | wx.NO_DEFAULT | wx.ICON_QUESTION, self) != wx.YES:
+                    return
+                self._editor_game, self._editor_node = editor_draft(
+                    self._starting_board, self._initial_moves, self._editor_pgn
+                )
+                self._editor_study_key = "editor:" + uuid.uuid4().hex
+            self._editor_initialized = True
+            self._editor_dirty = False
+        self.config_summary.SetLabel("Board Editor. Both sides are controlled manually." if self._position_editor_mode
+                                     else self._game_configuration())
         self.board_state = self._starting_board.copy(stack=True)
         for move in self._initial_moves:
             self.board_state.push(move)
@@ -9957,7 +10140,9 @@ class PlayStockfishFrame(AccessibleFrame):
         }
         self._start_clock_for_turn()
         self._refresh("New game. You are " + ("White." if self.human_color else "Black."))
-        if self.board_state.turn != self.human_color:
+        if self._position_editor_mode:
+            self._schedule_editor_analysis()
+        elif self.board_state.turn != self.human_color:
             self._request_engine_move()
         else:
             self._start_local_position_analysis()
@@ -9977,6 +10162,7 @@ class PlayStockfishFrame(AccessibleFrame):
             if dialog.ShowModal() != wx.ID_OK:
                 return
             initial_fen, initial_moves_san = dialog.get_position()
+            initial_pgn = dialog.loaded_pgn
         except (ValueError, TypeError) as exc:
             self._announce(str(exc))
             return
@@ -10001,13 +10187,19 @@ class PlayStockfishFrame(AccessibleFrame):
             return
         self._starting_board = chess.Board(initial_fen)
         self._initial_moves = imported_moves
+        self._editor_pgn = initial_pgn
+        self._editor_study_key = "editor:" + uuid.uuid4().hex
+        self._editor_game, self._editor_node = editor_draft(self._starting_board, imported_moves, initial_pgn)
+        self._editor_initialized = False
         self.human_color = starting_board.turn
         self.board.set_orientation(self.human_color == chess.BLACK)
         self._new_game(None)
 
     def _start_local_position_analysis(self, *, before_score=None, last_san=None,
                                        mover_color=None, commentary_move=None):
-        if self._closing or self.board_state.is_game_over(claim_draw=True):
+        if (self._closing or (not any(self.board_state.legal_moves) if self._position_editor_mode
+                              else self.board_state.is_game_over(claim_draw=True))
+                or not _analysis_engine_configured(self.database)):
             return
         fen = self.board_state.fen()
         if self._local_position_analysis_cancel is not None:
@@ -10030,12 +10222,16 @@ class PlayStockfishFrame(AccessibleFrame):
 
         def work():
             try:
-                with _configured_analysis_engine(self.database, engine_path, threads=threads, hash_mb=hash_mb,
-                                                 options=_configured_engine_options(self.database)) as engine:
-                    candidates = engine.analyse(
-                        fen, depth=None, time_limit=seconds, multipv=multipv,
-                        perspective=chess.WHITE, cancel=cancel,
-                    )
+                with self._local_analysis_lock:
+                    if cancel.is_set():
+                        return
+                    with _configured_analysis_engine(self.database, engine_path, threads=threads, hash_mb=hash_mb,
+                                                     options=_configured_engine_options(self.database),
+                                                     background=True) as engine:
+                        candidates = engine.analyse(
+                            fen, depth=None, time_limit=seconds, multipv=multipv,
+                            perspective=chess.WHITE, cancel=cancel,
+                        )
                 result = (candidates, None)
             except Exception as exc:
                 log.exception("Automatic %s game-position analysis failed", self.engine_name)
@@ -10094,7 +10290,8 @@ class PlayStockfishFrame(AccessibleFrame):
             quality = "blunder" if loss >= blunder else "mistake" if loss >= mistake else "inaccuracy" if loss >= inaccuracy else "good"
             summary = f"{('White' if mover_color else 'Black')} {last_san}: {quality}. " + summary
         self.engine_output.ChangeValue(summary)
-        self._announce(summary)
+        if not self._position_editor_mode:
+            self._announce(summary)
         if commentary_move:
             engine_summary = _stockfish_context(candidates, fen, depth=candidates[0].depth, perspective="White")
             self._queue_ai_commentary_for_local_move(
@@ -10102,15 +10299,18 @@ class PlayStockfishFrame(AccessibleFrame):
             )
 
     def _select_square(self, square, description):
-        if self._thinking or self._clock_expired_color is not None or self.board_state.is_game_over(claim_draw=True):
+        if (self._thinking or self._clock_expired_color is not None
+                or (not any(self.board_state.legal_moves) if self._position_editor_mode
+                    else self.board_state.is_game_over(claim_draw=True))):
             self._announce(f"The game is over or {self.engine_name} is moving.")
             return
-        if self.board_state.turn != self.human_color:
+        if not self._position_editor_mode and self.board_state.turn != self.human_color:
             self._announce(f"Wait for {self.engine_name} to move.")
             return
         piece = self.board_state.piece_at(square)
+        moving_color = self.board_state.turn if self._position_editor_mode else self.human_color
         if self._selected_square is None:
-            if piece is None or piece.color != self.human_color:
+            if piece is None or piece.color != moving_color:
                 self._announce("No movable piece on this square.")
                 return
             self._selected_square = square
@@ -10118,7 +10318,7 @@ class PlayStockfishFrame(AccessibleFrame):
         candidates = [move for move in self.board_state.legal_moves
                       if move.from_square == self._selected_square and move.to_square == square]
         if not candidates:
-            if piece is not None and piece.color == self.human_color:
+            if piece is not None and piece.color == moving_color:
                 self._selected_square = square
             else:
                 self._announce("Illegal destination. Selection cleared.")
@@ -10136,10 +10336,15 @@ class PlayStockfishFrame(AccessibleFrame):
         spoken_move = _spoken_move(self.database, san)
         self.board_state.push(move)
         self.moves.append(move)
+        if self._position_editor_mode:
+            self._editor_forward.clear()
         self.board._cursor_square = move.to_square
         self._refresh(f"You played {spoken_move}.")
         self.board.squares[move.to_square].SetFocus()
         self._start_clock_for_turn()
+        if self._position_editor_mode:
+            self._schedule_editor_analysis()
+            return
         if self.board_state.is_game_over(claim_draw=True):
             self._queue_ai_commentary_for_local_move(san)
             self._announce("Game over. " + self.board_state.result(claim_draw=True))
@@ -10149,7 +10354,7 @@ class PlayStockfishFrame(AccessibleFrame):
             self._request_engine_move()
 
     def _request_engine_move(self):
-        if self._closing or self._clock_expired_color is not None or self.board_state.is_game_over(claim_draw=True):
+        if self._position_editor_mode or self._closing or self._clock_expired_color is not None or self.board_state.is_game_over(claim_draw=True):
             return
         self._thinking = True
         if self.opponent_name == "__maia3__":
@@ -10431,13 +10636,16 @@ class PlayStockfishFrame(AccessibleFrame):
             )
 
     def _undo(self, _event):
+        if self._position_editor_mode:
+            self._editor_navigate("previous")
+            return
         if self._thinking:
             self._announce(f"Wait until {self.engine_name} finishes before undoing.")
             return
         if not self.moves:
             self._announce("There are no moves to undo.")
             return
-        count = 1 if self.board_state.turn != self.human_color else min(2, len(self.moves))
+        count = 1 if self._position_editor_mode or self.board_state.turn != self.human_color else min(2, len(self.moves))
         for _ in range(count):
             self.board_state.pop()
             self.moves.pop()
@@ -10446,9 +10654,72 @@ class PlayStockfishFrame(AccessibleFrame):
         self.evaluation_bar.set_score(None)
         self._refresh("Last turn undone. Your move.")
         self._start_clock_for_turn()
-        self._start_local_position_analysis()
+        if self._position_editor_mode:
+            self._schedule_editor_analysis()
+        else:
+            self._start_local_position_analysis()
+
+    def _editor_navigate(self, action):
+        """Replay the selected draft line without asking an engine to move."""
+        if not self._position_editor_mode:
+            return
+        self._selected_square = None
+        changed = False
+        if action in {"previous", "first"}:
+            while self.moves:
+                self._editor_forward.append(self.board_state.pop())
+                self.moves.pop()
+                changed = True
+                if action == "previous":
+                    break
+        elif action in {"next", "last"}:
+            self._sync_editor_node()
+            node = self._editor_node
+            while True:
+                move = self._editor_forward[-1] if self._editor_forward else (
+                    node.variations[0].move if node.variations else None
+                )
+                if move is None or move not in self.board_state.legal_moves:
+                    break
+                if self._editor_forward:
+                    self._editor_forward.pop()
+                self.board_state.push(move)
+                self.moves.append(move)
+                node = editor_child(node, move)
+                changed = True
+                if action == "next":
+                    break
+        if not changed:
+            self._announce("Start of line." if action in {"previous", "first"} else "End of line.")
+            return
+        message = "Starting position." if not self.moves else f"Position after move {len(self.moves)}."
+        self._refresh(message)
+        self._schedule_editor_analysis()
+
+    def _schedule_editor_analysis(self):
+        """Only analyze the final position after a short pause in editor input."""
+        previous = getattr(self, "_editor_analysis_timer", None)
+        if previous is not None:
+            previous.Stop()
+        if self._local_position_analysis_cancel is not None:
+            self._local_position_analysis_cancel.set()
+        def start():
+            if not self._closing and not self.IsBeingDeleted():
+                self._start_local_position_analysis()
+                _maybe_auto_board_maia(self)
+        self._editor_analysis_timer = wx.CallLater(250, start)
 
     def _save_game(self, _event):
+        if self._position_editor_mode:
+            try:
+                parsed = parse_pgn(editor_export(self._editor_game, self.moves))
+                self.database.save_editor_study(parsed, self._editor_study_key)
+            except (ChessDataError, ValueError, sqlite3.Error) as exc:
+                self._announce(f"Could not save the study: {exc}")
+                return
+            self._announce("Annotated study saved to the game library.")
+            _play_ui_sound("GenericNotify")
+            return
         game = chess.pgn.Game()
         if self._starting_board.fen() != chess.STARTING_FEN:
             game.setup(self._starting_board)
@@ -10488,6 +10759,22 @@ class PlayStockfishFrame(AccessibleFrame):
         self._announce(f"{self.engine_name} game saved to the game library.")
         _play_ui_sound("GenericNotify")
 
+    def _export_editor_pgn(self, _event=None):
+        if not self._position_editor_mode:
+            return
+        dialog = wx.FileDialog(self, "Export annotated study", wildcard="PGN files (*.pgn)|*.pgn",
+                               style=wx.FD_SAVE | wx.FD_OVERWRITE_PROMPT)
+        try:
+            if dialog.ShowModal() != wx.ID_OK:
+                return
+            Path(dialog.GetPath()).write_text(editor_export(self._editor_game, self.moves) + "\n", encoding="utf-8")
+            self._announce("Annotated PGN exported.")
+        except (OSError, ValueError) as exc:
+            self._announce(f"Could not export PGN: {exc}")
+            wx.MessageBox(str(exc), "PGN export failed", wx.OK | wx.ICON_ERROR, self)
+        finally:
+            dialog.Destroy()
+
     def _on_key(self, event):
         if event.GetKeyCode() == wx.WXK_ESCAPE:
             self._close(None)
@@ -10502,11 +10789,12 @@ class PlayStockfishFrame(AccessibleFrame):
         key = event.GetKeyCode()
         if key in held:
             return True
-        held.add(key)
         if shortcut == "ctrl+up":
+            held.add(key)
             self._set_game_view("board")
             return True
         if shortcut == "ctrl+down":
+            held.add(key)
             self._set_game_view("actions")
             return True
         actions = {
@@ -10533,22 +10821,18 @@ class PlayStockfishFrame(AccessibleFrame):
                 until_key_release=True, release_key_code=ord("V")
             ),
         }
+        if self._position_editor_mode:
+            actions.update({name: (lambda _event, direction=name: self._editor_navigate(direction))
+                            for name in ("previous", "next", "first", "last")})
+        shortcuts = _cached_board_bindings(self, self.database)
         for action, callback in actions.items():
-            saved = self.database.get_setting(f"keyboard.board.{action}", BOARD_SHORTCUT_DEFAULTS[action])
-            try:
-                saved = _normalize_shortcut(saved)
-            except ValueError:
-                saved = BOARD_SHORTCUT_DEFAULTS[action]
-            if shortcut == saved:
+            if shortcut == shortcuts[action]:
+                held.add(key)
                 callback(None)
                 return True
         for action in BOARD_ML_SHORTCUTS:
-            saved = self.database.get_setting(f"keyboard.board.{action}", BOARD_SHORTCUT_DEFAULTS[action])
-            try:
-                saved = _normalize_shortcut(saved)
-            except ValueError:
-                saved = BOARD_SHORTCUT_DEFAULTS[action]
-            if shortcut == saved:
+            if shortcut == shortcuts[action]:
+                held.add(key)
                 return _board_ml_action(self, action)
         return False
 
@@ -10724,6 +11008,37 @@ class PlayStockfishFrame(AccessibleFrame):
         dialog.Destroy()
 
     def _annotate_position(self, _event=None):
+        if self._position_editor_mode:
+            comment, arrows, squares = editor_marks(self._editor_node.comment)
+            arrow = arrows[0] if arrows else None
+            square = squares[0] if squares else None
+            dialog = MoveAnnotationDialog(
+                self, comment, arrow_from=chess.square_name(arrow[0]) if arrow else "",
+                arrow_to=chess.square_name(arrow[1]) if arrow else "",
+                mark_square=chess.square_name(square[0]) if square else "",
+                color=(arrow[2] if arrow else square[1] if square else "green").title(),
+            )
+            try:
+                if dialog.ShowModal() != wx.ID_OK:
+                    return
+                values = dialog.get_values()
+                extra_squares = squares[1:]
+                if (arrow and square and square[1] != arrow[2] and values["color"] == arrow[2]
+                        and values["mark_square"] == chess.square_name(square[0])):
+                    values["mark_square"] = ""
+                    extra_squares = [square, *extra_squares]
+                self._editor_node.comment = editor_comment(values, arrows[1:], extra_squares)
+                if not hasattr(self, "_editor_edited_nodes"):
+                    self._editor_edited_nodes = set()
+                self._editor_edited_nodes.add(id(self._editor_node))
+                self._editor_dirty = True
+                self._show_editor_annotation()
+                self._announce("Position annotation updated. Save to library or export PGN to keep the study.")
+            except ValueError as exc:
+                self._announce(f"Invalid annotation: {exc}")
+            finally:
+                dialog.Destroy()
+            return
         return _apply_position_annotation(
             self, database=self.database, board_panel=self.board,
             fen=self.board_state.fen(), key=_local_annotation_key(self.board_state.fen()),
@@ -10800,6 +11115,9 @@ class PlayStockfishFrame(AccessibleFrame):
             self.commentary_output.ChangeValue(f"Generating AI commentary with Stockfish context for move {payload['move_count']}.")
 
     def _request_play_analysis(self, action):
+        if self._position_editor_mode and action == "best_play":
+            self._announce("Board Editor is in manual play mode. Use Best move to hear the suggestion.")
+            return
         if self._thinking:
             self._announce("Wait for Stockfish to finish its move before analyzing.")
             return
@@ -10892,6 +11210,9 @@ class PlayStockfishFrame(AccessibleFrame):
     def _mark_closing(self, event):
         self._closing = True
         _close_board_ml_predictor(self)
+        timer = getattr(self, "_editor_analysis_timer", None)
+        if timer is not None:
+            timer.Stop()
         self._thinking_flash_timer.Stop()
         self._clock_timer.Stop()
         if self._local_position_analysis_cancel is not None:
@@ -13968,12 +14289,14 @@ class BoardShortcutsDialog(AccessibleDialog):
             self.controls[action].SetValue(value)
 
     def save(self, database):
+        global _BOARD_BINDING_GENERATION
         normalized = {action: _normalize_shortcut(control.GetValue())
                       for action, control in self.controls.items()}
         if len(set(normalized.values())) != len(normalized):
             raise ValueError("Each board command must have a different shortcut.")
         for action, value in normalized.items():
             database.set_setting(f"keyboard.board.{action}", value)
+        _BOARD_BINDING_GENERATION += 1
 
 
 class GeneralSettingsDialog(AccessibleDialog):
@@ -16436,6 +16759,9 @@ class MoveAnnotationDialog(AccessibleDialog):
                 "mark_square": marked, "color": self.color.GetStringSelection().casefold()}
 
 
+_BOARD_ANNOTATION_GENERATION = 0
+
+
 def _read_board_annotation(database, key):
     try:
         records = json.loads(database.get_setting("board.position_annotations", "{}") or "{}")
@@ -16446,6 +16772,7 @@ def _read_board_annotation(database, key):
 
 
 def _write_board_annotation(database, key, record):
+    global _BOARD_ANNOTATION_GENERATION
     try:
         records = json.loads(database.get_setting("board.position_annotations", "{}") or "{}")
     except (TypeError, json.JSONDecodeError):
@@ -16458,6 +16785,7 @@ def _write_board_annotation(database, key, record):
     else:
         records.pop(key, None)
     database.set_setting("board.position_annotations", json.dumps(records, ensure_ascii=False))
+    _BOARD_ANNOTATION_GENERATION += 1
 
 
 def _local_annotation_key(fen):

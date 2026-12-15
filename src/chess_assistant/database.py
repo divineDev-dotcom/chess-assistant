@@ -101,6 +101,7 @@ def _database_locked(method: Callable[..., _T]) -> Callable[..., _T]:
 class GameDatabase:
     def __init__(self, path: str | Path):
         self._lock = threading.RLock()
+        self.settings_revision = 0
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         # Background engine, AI, Lichess, and UIA workers share this repository.
@@ -575,7 +576,8 @@ class GameDatabase:
                 self._import_game_in_transaction(game, source, None)
         return len(games)
 
-    def _import_game_in_transaction(self, game: ParsedGame, source: str, game_url: str | None) -> int:
+    def _import_game_in_transaction(self, game: ParsedGame, source: str, game_url: str | None,
+                                    identity_override: str | None = None) -> int:
         h = game.headers
         rated_header = (h.get("Rated") or h.get("EventType") or h.get("Event") or "").strip().casefold()
         rated = 0 if "unrated" in rated_header else 1 if "rated" in rated_header else None
@@ -586,7 +588,10 @@ class GameDatabase:
             candidates = re.findall(r"(?<![A-Za-z0-9])[A-Za-z0-9]{8}(?:[A-Za-z0-9]{4})?(?![A-Za-z0-9])", game_url)
             if candidates:
                 remote_id = candidates[-1][:8]
-        identity = f"remote:{remote_id}" if remote_id else f"sha256:{hashlib.sha256(game.pgn.encode('utf-8')).hexdigest()}"
+        if identity_override:
+            remote_id = ""
+        identity = identity_override or (f"remote:{remote_id}" if remote_id else
+                                        f"sha256:{hashlib.sha256(game.pgn.encode('utf-8')).hexdigest()}")
         cur = self.connection.execute("""
                 INSERT INTO games(game_key, game_id, game_url, white, black, white_elo, black_elo,
                     date, result, time_control, opening, eco, pgn, initial_fen, final_fen, move_count, recording_source, rated)
@@ -606,6 +611,26 @@ class GameDatabase:
         self.connection.executemany("INSERT INTO moves(game_id, ply, san, fen) VALUES (?, ?, ?, ?)",
             ((game_id, ply, game.sans[ply - 1], fen) for ply, fen in enumerate(game.positions[1:], 1)))
         return game_id
+
+    @_database_locked
+    def save_editor_study(self, game: ParsedGame, study_key: str) -> int:
+        """Save a private editor draft without overwriting an imported remote game."""
+        if not study_key.startswith("editor:"):
+            raise ValueError("Invalid editor study key.")
+        with self.connection:
+            existing = self.connection.execute("SELECT id, initial_fen FROM games WHERE game_key=?",
+                                               (study_key,)).fetchone()
+            if existing:
+                positions = [row[0] for row in self.connection.execute(
+                    "SELECT fen FROM moves WHERE game_id=? ORDER BY ply", (existing["id"],)
+                )]
+                if existing["initial_fen"] != game.positions[0] or positions != list(game.positions[1:]):
+                    for table in ("analysis", "analysis_candidates", "move_reviews"):
+                        self.connection.execute(f"DELETE FROM {table} WHERE game_id=?", (existing["id"],))
+                    self.connection.execute("UPDATE games SET analysis_status='not_analyzed' WHERE id=?", (existing["id"],))
+            game_id = self._import_game_in_transaction(game, "board_editor", None, study_key)
+            self.connection.execute("UPDATE games SET result=? WHERE id=?", (game.headers.get("Result", "*"), game_id))
+            return game_id
 
     @_database_locked
     def search_games(
@@ -2773,6 +2798,13 @@ class GameDatabase:
         return deleted
 
     @_database_locked
+    def get_settings_with_prefix(self, prefix: str) -> dict[str, str]:
+        """Read related settings in one query."""
+        return dict(self.connection.execute(
+            "SELECT key, value FROM settings WHERE substr(key, 1, ?) = ?", (len(prefix), prefix)
+        ).fetchall())
+
+    @_database_locked
     def get_setting(self, key: str, default: str | None = None) -> str | None:
         row = self.connection.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
         return row[0] if row else default
@@ -2940,6 +2972,7 @@ class GameDatabase:
         else:
             with self.connection:
                 self.connection.execute(statement, (key, value))
+        self.settings_revision += 1
 
     @contextmanager
     def settings_transaction(self) -> Iterator[None]:
@@ -2954,6 +2987,7 @@ class GameDatabase:
             except BaseException:
                 self.connection.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
                 self.connection.execute(f"RELEASE SAVEPOINT {savepoint}")
+                self.settings_revision += 1
                 raise
             else:
                 self.connection.execute(f"RELEASE SAVEPOINT {savepoint}")

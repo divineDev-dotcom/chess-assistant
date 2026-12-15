@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import subprocess
 import sys
+import os
 import json
 import uuid
 from collections.abc import Callable, Mapping
@@ -302,12 +303,13 @@ def probe_uci_engine(executable: str | Path, *, timeout: float = 10.0) -> dict:
 
 class Stockfish:
     def __init__(self, executable: str | Path, threads: int = 1, hash_mb: int = 128,
-                 options: Mapping[str, object] | None = None):
+                 options: Mapping[str, object] | None = None, *, background: bool = False):
         self.executable = Path(executable)
         self.threads = max(1, threads)
         self.hash_mb = max(16, hash_mb)
         self._engine: chess.engine.SimpleEngine | None = None
         self.custom_options = dict(options or {})
+        self.background = background
         self.identity: dict[str, str] = {}
         self.supported_options: frozenset[str] = frozenset()
 
@@ -374,6 +376,8 @@ class Stockfish:
         popen_args = {}
         if hasattr(subprocess, "CREATE_NO_WINDOW"):
             popen_args["creationflags"] = subprocess.CREATE_NO_WINDOW
+            if self.background:
+                popen_args["creationflags"] |= getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0)
         self._engine = chess.engine.SimpleEngine.popen_uci(
             str(self.executable), timeout=10, **popen_args
         )
@@ -599,6 +603,11 @@ class Maia3Predictor:
         popen_args: dict[str, object] = {}
         if hasattr(subprocess, "CREATE_NO_WINDOW"):
             popen_args["creationflags"] = subprocess.CREATE_NO_WINDOW
+            popen_args["creationflags"] |= getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0)
+        # Numerical runtimes otherwise may consume every CPU core while loading
+        # or predicting, starving the desktop UI and the screen reader.
+        popen_args["env"] = {**os.environ, "OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1",
+                             "OPENBLAS_NUM_THREADS": "1", "NUMEXPR_NUM_THREADS": "1"}
         engine = chess.engine.SimpleEngine.popen_uci(command, timeout=180, **popen_args)
         try:
             options = {key: self.elo for key in ("Elo", "SelfElo", "OppoElo") if key in engine.options}

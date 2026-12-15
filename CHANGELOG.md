@@ -17,7 +17,13 @@ Notable changes to Chess Assistant are recorded here.
 - Automatically review and save every move when opening games with missing, incomplete, or lower-depth reviews; reuse complete reviews at the configured depth.
 - Weight player progress reports by reviewed moves and exclude mate-only evaluations from centipawn averages.
 
-## Unreleased
+## 0.4.15 - 2026-12-15
+
+- Restore configurable previous and next move shortcuts in Board Editor, including navigation through alternate study branches and command palette actions.
+
+- Keep saved-game navigation responsive by delaying automatic position work until navigation pauses and avoiding competing position analysis during whole-game reviews.
+- Make Board Editor a manual two-color study board. Engines analyze without making replies, and annotated PGN studies can be saved repeatedly or exported with their variations.
+- Reduce redundant native square updates and cache board shortcut bindings between settings changes.
 
 ## 0.4.12 - 2026-12-14
 
