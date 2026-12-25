@@ -2,6 +2,21 @@
 
 Notable changes to Chess Assistant are recorded here.
 
+## 0.4.16 - 2026-12-25
+
+- Add proof-game training generated from critical positions in reviewed standard-start games. Practice both sides from the initial board and reach the saved target in the exact number of individual moves.
+- Add Ctrl+Left and Ctrl+Right to switch between the read-only target position and the playable reconstruction board; keep Shift+Left and Shift+Right for PGN variations.
+- Add proof-game move-count hints, progressive recorded-line clues, solution reading, restart, and saved success/failure history. Other legal move orders count when they reach the same target position in the required number of moves.
+- Skip reviewed source lines that require underpromotion because the training board promotes to a queen, and validate proof attempts before saving them.
+- Show proof-game instructions in the training workspace, command palette, keyboard guide, and user manual.
+
+## 0.4.15 - 2026-12-15
+
+- Restore configurable previous and next move shortcuts in Board Editor, including navigation through alternate study branches and command palette actions.
+- Keep saved-game navigation responsive by delaying automatic position work until navigation pauses and avoiding competing position analysis during whole-game reviews.
+- Make Board Editor a manual two-color study board. Engines analyze without making replies, and annotated PGN studies can be saved repeatedly or exported with their variations.
+- Reduce redundant native square updates and cache board shortcut bindings between settings changes.
+
 ## 0.4.14 - 2026-12-15
 
 - Keep Shift+V voice capture active through key-repeat events and process moves on release; add correctly spaced spoken square phrases, piece names, source-square disambiguation, promotions, captures, and castling.
@@ -16,14 +31,6 @@ Notable changes to Chess Assistant are recorded here.
 - Route Ctrl+Up/Down view switching through the focused chessboard and fix arrow-key navigation between PGN branches.
 - Automatically review and save every move when opening games with missing, incomplete, or lower-depth reviews; reuse complete reviews at the configured depth.
 - Weight player progress reports by reviewed moves and exclude mate-only evaluations from centipawn averages.
-
-## 0.4.15 - 2026-12-15
-
-- Restore configurable previous and next move shortcuts in Board Editor, including navigation through alternate study branches and command palette actions.
-
-- Keep saved-game navigation responsive by delaying automatic position work until navigation pauses and avoiding competing position analysis during whole-game reviews.
-- Make Board Editor a manual two-color study board. Engines analyze without making replies, and annotated PGN studies can be saved repeatedly or exported with their variations.
-- Reduce redundant native square updates and cache board shortcut bindings between settings changes.
 
 ## 0.4.12 - 2026-12-14
 
