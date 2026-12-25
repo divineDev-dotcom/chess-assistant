@@ -92,6 +92,7 @@ from .postgame_report import (
     build_game_report,
     player_color_for_game,
 )
+from .proof_games import moves_remaining_text, replay_proof_line, same_proof_position
 from .study_resources import fetch_masters_position, fetch_puzzle, read_chess_book
 from .time_management import summarize_clock_usage
 from .tournament_data import TournamentImportError, read_round_sheet
@@ -1706,6 +1707,19 @@ def _board_palette_commands(owner, *, coach_setup=None):
                 "Current board", label, f"board:practice:{label.casefold()}", "Board and analysis",
                 description, action, True,
             ))
+        if getattr(owner, "proof_game", False):
+            for label, method, shortcut, description in (
+                ("View proof-game target board", lambda: owner._switch_proof_view("target"), "ctrl+left",
+                 "Show the final target position on the read-only board."),
+                ("Return to proof-game playable board", lambda: owner._switch_proof_view("play"), "ctrl+right",
+                 "Return to the board where you enter the reconstruction."),
+                ("Restart proof game", owner._restart_proof_game, "shift+s",
+                 "Reset the playable board to the standard starting position."),
+            ):
+                entries.append(CommandPaletteEntry(
+                    "Proof-game practice", label, f"board:proof:{label.casefold()}", "Board and navigation",
+                    description + f" Shortcut: {shortcut}.", method, True, shortcut=shortcut,
+                ))
         if hasattr(owner, "lesson"):
             for label, method_name in (("Repeat lesson task", "_announce_lesson_task"),
                                        ("Give a lesson hint", "_announce_lesson_hint")):
@@ -8213,10 +8227,18 @@ class GameViewerDialog(AccessibleDialog):
                 game_id=self._game["id"],limit=25,
             )
         except (sqlite3.Error,ValueError):
-            log.exception("Could not create training exercises from the completed game review")
+            log.exception("Could not create move-review exercises from the completed game review")
             created = 0
-        if created:
-            notice = f"\n\nTraining workspace: {created} new exercise(s) created from this engine review."
+        try:
+            proof_created = self.database.generate_proof_game_exercises_from_reviews(
+                game_id=self._game["id"], limit=1,
+            )
+        except (sqlite3.Error,ValueError):
+            log.exception("Could not create proof-game exercise from the completed game review")
+            proof_created = 0
+        if created or proof_created:
+            notice = (f"\n\nTraining workspace: {created} move-review exercise(s) and "
+                      f"{proof_created} proof-game exercise(s) created from this review.")
             self.live_analysis_output.AppendText(notice)
             self.live_analysis_output.SetInsertionPoint(0)
         self._ensure_auto_stockfish_analysis(max(0, self.move_list.GetSelection()))
@@ -17387,11 +17409,11 @@ class TrainingWorkspaceDialog(AccessibleDialog):
         self.list = wx.ListCtrl(panel, style=wx.LC_REPORT | wx.LC_SINGLE_SEL)
         self.list.SetName("Saved chess training exercises and practice results")
         filter_row = wx.BoxSizer(wx.HORIZONTAL)
-        player_label = wx.StaticText(panel, label="Player to move")
+        player_label = wx.StaticText(panel, label="Player focus")
         player_label.SetName("Label for training exercise player filter")
         filter_row.Add(player_label, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6)
         self.player_filter = wx.Choice(panel, choices=self._player_filter_names)
-        self.player_filter.SetName("Filter exercises by player to move")
+        self.player_filter.SetName("Filter exercises by player focus")
         self.player_filter.SetSelection(
             next((index for index, name in enumerate(self._player_filter_names)
                   if player and name.casefold() == player.casefold()), 0)
@@ -17401,7 +17423,7 @@ class TrainingWorkspaceDialog(AccessibleDialog):
         theme_label = wx.StaticText(panel, label="Theme")
         theme_label.SetName("Label for training exercise theme filter")
         filter_row.Add(theme_label, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6)
-        self.theme_filter = wx.Choice(panel, choices=["All themes", "Tactics", "Endgame", "Strategy", "Defense", "Calculation", "Other"])
+        self.theme_filter = wx.Choice(panel, choices=["All themes", "Tactics", "Endgame", "Strategy", "Defense", "Calculation", "Proof Game", "Other"])
         self.theme_filter.SetName("Filter training exercises by theme")
         self.theme_filter.SetSelection(0)
         self.theme_filter.Bind(wx.EVT_CHOICE,lambda _event:self._refresh())
@@ -17467,11 +17489,17 @@ class TrainingWorkspaceDialog(AccessibleDialog):
                 log.error("Hiding invalid training exercise %r (position or solution is illegal)", item.get("id"))
                 continue
             if selected_player:
-                if not item.get("source_game_id"):
-                    continue
-                mover_name = item.get("white") if exercise_color == chess.WHITE else item.get("black")
-                if not mover_name or mover_name.casefold() != selected_player.casefold():
-                    continue
+                if item["theme"] == "Proof Game":
+                    game_players = (item.get("white"), item.get("black"))
+                    if not any(name and name.casefold() == selected_player.casefold()
+                               for name in game_players):
+                        continue
+                else:
+                    if not item.get("source_game_id"):
+                        continue
+                    mover_name = item.get("white") if exercise_color == chess.WHITE else item.get("black")
+                    if not mover_name or mover_name.casefold() != selected_player.casefold():
+                        continue
             self.items.append(item)
         attempts_total = sum(item["attempts"] for item in self.items)
         successes_total = sum(item["successes"] for item in self.items)
@@ -17496,6 +17524,8 @@ class TrainingWorkspaceDialog(AccessibleDialog):
             hidden = (f" {self._invalid_exercise_count} invalid saved exercise(s) were hidden."
                       if self._invalid_exercise_count else "")
             filtered_by = f" for {selected_player} to move" if selected_player else ""
+            if selected_player and any(item["theme"] == "Proof Game" for item in self.items):
+                filtered_by = f" for games involving {selected_player}"
             self.details.SetValue(
                 f"{len(self.items)} exercise(s){filtered_by} in this view.{hidden} "
                 "Select one and press Practice selected."
@@ -17537,7 +17567,12 @@ class TrainingWorkspaceDialog(AccessibleDialog):
 
         def work():
             try:
-                created=self.database.generate_training_exercises_from_reviews(player=selected_player, limit=250)
+                created = self.database.generate_training_exercises_from_reviews(
+                    player=selected_player, limit=250
+                )
+                created += self.database.generate_proof_game_exercises_from_reviews(
+                    player=selected_player, limit=250
+                )
                 error=None
             except Exception as exc:
                 log.exception("Could not generate training exercises from saved reviews")
@@ -17591,7 +17626,14 @@ class TrainingWorkspaceDialog(AccessibleDialog):
         history = self.database.get_training_attempt_history(item["id"], 5)
         recent = "; ".join(f"{row['attempted_san']} — {'solved' if row['solved'] else 'try again'}"
                             for row in history) or "none yet"
-        self.details.SetValue(f"{item['theme']} exercise: {item['prompt']}\nPosition: {item['fen']}\nSolution: {' '.join(item['solution_san'])}\n"
+        if item["theme"] == "Proof Game":
+            position_detail = "Starting position: standard chess board."
+            solution_detail = (f"Target after {len(item['solution_san'])} individual moves. "
+                               "The recorded solution stays hidden until practice.")
+        else:
+            position_detail = f"Position: {item['fen']}"
+            solution_detail = f"Solution: {' '.join(item['solution_san'])}"
+        self.details.SetValue(f"{item['theme']} exercise: {item['prompt']}\n{position_detail}\n{solution_detail}\n"
                               f"Attempts: {attempts}; solved: {item['successes']}; success rate: {rate}.\n"
                               f"Recent attempts: {recent}.")
 
@@ -17653,8 +17695,18 @@ class TrainingExerciseDialog(AccessibleDialog):
         self.solution_san = list(item.get("solution_san", []))
         self.database = database
         self.lichess_puzzle = bool(lichess_puzzle)
+        self.proof_game = item.get("theme") == "Proof Game"
+        self._proof_view = "play"
+        self._proof_attempt_sans = []
+        self._proof_attempt_ended = False
         try:
-            self.position = chess.Board(item["fen"])
+            if self.proof_game:
+                if item["fen"] != chess.STARTING_FEN:
+                    raise ValueError("Proof-game exercises must start from the standard position.")
+                self.position = chess.Board()
+                self._proof_target = replay_proof_line(self.solution_san)
+            else:
+                self.position = chess.Board(item["fen"])
         except (ValueError, TypeError) as exc:
             raise ValueError("The saved FEN cannot be parsed.") from exc
         if not self.position.is_valid():
@@ -17678,17 +17730,29 @@ class TrainingExerciseDialog(AccessibleDialog):
         self.move_progress_label = wx.StaticText(panel, label="Your answer: move 0 of 1")
         self.move_progress_label.SetName("Training answer move counter")
         progress_row.Add(self.move_progress_label, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 10)
-        self.move_progress = wx.Gauge(panel, range=1, style=wx.GA_HORIZONTAL)
+        progress_range = len(self.solution_san) if self.proof_game else 1
+        self.move_progress = wx.Gauge(panel, range=max(1, progress_range), style=wx.GA_HORIZONTAL)
         self.move_progress.SetName("Training exercise completion bar")
         progress_row.Add(self.move_progress, 1, wx.ALIGN_CENTER_VERTICAL)
+        if self.proof_game:
+            self.move_progress_label.SetLabel(
+                f"Proof game: 0 of {progress_range} individual moves"
+            )
         root.Add(progress_row, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
         self.board = ChessBoardPanel(
             panel, announce=self._announce, square_selected=self._square_selected,
             shortcut_pressed=self._handle_board_shortcut,
         )
-        self.board.set_position(item["fen"])
+        self.board.set_position(self.position.fen())
         root.Add(self.board, 1, wx.ALL | wx.ALIGN_CENTER, 10)
         command_row = wx.BoxSizer(wx.HORIZONTAL)
+        if self.proof_game:
+            self.start_proof_button = wx.Button(panel, label="Start / restart proof game")
+            self.start_proof_button.SetName(
+                "Reset the proof-game practice board to the standard starting position"
+            )
+            self.start_proof_button.Bind(wx.EVT_BUTTON, self._restart_proof_game)
+            command_row.Add(self.start_proof_button, 0, wx.RIGHT, 8)
         self.command_finder_button = _add_board_command_finder(panel, self, command_row)
         root.Add(command_row, 0, wx.ALIGN_CENTER | wx.LEFT | wx.RIGHT | wx.BOTTOM, 4)
         self.status = wx.TextCtrl(panel, style=wx.TE_MULTILINE | wx.TE_READONLY)
@@ -17699,9 +17763,24 @@ class TrainingExerciseDialog(AccessibleDialog):
         root.Add(close, 0, wx.ALIGN_RIGHT | wx.ALL, 8)
         panel.SetSizer(root)
         self.board.squares[self.board._cursor_square].SetFocus()
+        if self.proof_game:
+            self._announce(
+                f"Proof game. Reconstruct the target in {len(self.solution_san)} individual moves. "
+                "The playable board starts from the standard position. Press Control+Left to inspect "
+                "the read-only target and Control+Right to return. Press Shift+S to restart."
+            )
 
     def _handle_board_shortcut(self, event):
         shortcut = _event_shortcut(event)
+        if self.proof_game and shortcut == "ctrl+left":
+            self._switch_proof_view("target")
+            return True
+        if self.proof_game and shortcut == "ctrl+right":
+            self._switch_proof_view("play")
+            return True
+        if self.proof_game and shortcut == "shift+s":
+            self._restart_proof_game()
+            return True
         if shortcut == "h":
             self._give_puzzle_hint()
             return True
@@ -17711,6 +17790,35 @@ class TrainingExerciseDialog(AccessibleDialog):
         return _practice_board_shortcut(self, event)
 
     def _give_puzzle_hint(self):
+        if self.proof_game:
+            if self.finished:
+                self._announce("This proof game is solved. Press Shift+S to try it again.")
+                return
+            if self._proof_attempt_ended:
+                self._announce("This attempt has ended. Press Shift+S to restart the proof game.")
+                return
+            remaining = len(self.solution_san) - len(self._proof_attempt_sans)
+            if self._hint_level == 0:
+                message = "Hint 1: " + moves_remaining_text(remaining, self.position.turn)
+            else:
+                source = chess.Board()
+                try:
+                    for san in self.solution_san[:len(self._proof_attempt_sans)]:
+                        source.push_san(san)
+                    move = source.parse_san(self.solution_san[len(self._proof_attempt_sans)])
+                except (ValueError, IndexError, TypeError):
+                    self._announce("The recorded game line is unavailable for a hint.")
+                    return
+                if self._hint_level == 1:
+                    message = f"Hint 2: In the recorded game, the next move was {source.san(move)}."
+                else:
+                    piece = source.piece_at(move.from_square)
+                    piece_name = chess.piece_name(piece.piece_type) if piece else "piece"
+                    message = (f"Hint 3: The recorded game moves its {piece_name} from "
+                               f"{chess.square_name(move.from_square)} to {chess.square_name(move.to_square)}.")
+            self._announce(message)
+            self._hint_level = min(self._hint_level + 1, 2)
+            return
         if self.finished:
             self._announce("This puzzle is complete. Review the solution with Shift+H.")
             return
@@ -17731,16 +17839,72 @@ class TrainingExerciseDialog(AccessibleDialog):
 
     def _reveal_puzzle_solution(self):
         try:
-            board = self.position.copy()
             san_line = list(self.item["solution_san"])
+            board = chess.Board() if self.proof_game else self.position.copy()
             first_move = board.parse_san(san_line[0])
             for san in san_line:
                 board.push_san(san)
         except (ValueError, IndexError, KeyError, TypeError):
             self._announce("The saved puzzle solution is invalid and cannot be shown.")
             return
-        self.board.set_annotation_marks(arrows=[(first_move.from_square, first_move.to_square, "green")])
-        self._announce("Solution: " + ", then ".join(san_line) + ". The first move is marked on the board.")
+        qualifier = "One recorded-game solution" if self.proof_game else "Solution"
+        if not self.proof_game or self._proof_view == "play":
+            self.board.set_annotation_marks(arrows=[(first_move.from_square, first_move.to_square, "green")])
+            board_note = " The first move is marked on the board."
+        else:
+            board_note = " Return to the playable board to inspect the recorded first move."
+        self._announce(qualifier + ": " + ", then ".join(san_line) + "." + board_note)
+
+    def _switch_proof_view(self, view):
+        if not self.proof_game:
+            return
+        if view == self._proof_view:
+            self._announce("Target board is already selected." if view == "target"
+                           else "Playable board is already selected.")
+            return
+        cursor_square = self.board._cursor_square
+        self._proof_view = view
+        if view == "target":
+            self.board.set_selected_square(None)
+            self.source_square = None
+            self.board.set_position(self._proof_target.fen())
+            self.board._focus_square(cursor_square)
+            self._announce(
+                "Read-only target board. Explore the final position with the arrow keys. "
+                "Press Control+Right to return to your playable board."
+            )
+        else:
+            self.board.set_position(self.position.fen())
+            self.board._focus_square(cursor_square)
+            self._announce(
+                "Playable board. " + moves_remaining_text(
+                    len(self.solution_san) - len(self._proof_attempt_sans), self.position.turn
+                )
+            )
+
+    def _restart_proof_game(self, _event=None):
+        if not self.proof_game:
+            return
+        self._proof_view = "play"
+        self.position = chess.Board()
+        self._proof_attempt_sans = []
+        self._proof_attempt_ended = False
+        self.source_square = None
+        self.finished = False
+        self._hint_level = 0
+        self.started = time.monotonic()
+        self.board.set_selected_square(None)
+        self.board.set_annotation_marks([], [])
+        self.board.set_position(self.position.fen())
+        self.board._focus_square(chess.E2)
+        self.move_progress.SetValue(0)
+        self.move_progress_label.SetLabel(
+            f"Proof game: 0 of {len(self.solution_san)} individual moves"
+        )
+        self._announce(
+            f"Proof game restarted from the standard position. Reach the target in "
+            f"{len(self.solution_san)} individual moves. Use Control+Left to inspect the target."
+        )
 
     def _announce(self, text):
         self.status.SetValue(text)
@@ -17750,6 +17914,12 @@ class TrainingExerciseDialog(AccessibleDialog):
         if window: window.announce_to_screen_reader(text)
 
     def _square_selected(self, square, description):
+        if self.proof_game and self._proof_view == "target":
+            self._announce("The target board is read-only. Press Control+Right to return to the playable board.")
+            return
+        if self.proof_game and self._proof_attempt_ended:
+            self._announce("This attempt has ended. Press Shift+S to restart the proof game.")
+            return
         if self.finished:
             self._announce("This exercise is complete. Close it or return to training.")
             return
@@ -17771,6 +17941,55 @@ class TrainingExerciseDialog(AccessibleDialog):
             return
         move = next((move for move in candidates if move.promotion == chess.QUEEN), candidates[0])
         san = self.position.san(move)
+        if self.proof_game:
+            self.position.push(move)
+            self._proof_attempt_sans.append(san)
+            self._last_move_san = san
+            self.board.set_position(self.position.fen(), move)
+            move_count = len(self._proof_attempt_sans)
+            self.move_progress.SetValue(move_count)
+            self.move_progress_label.SetLabel(
+                f"Proof game: {move_count} of {len(self.solution_san)} individual moves"
+            )
+            if move_count < len(self.solution_san):
+                self._announce(
+                    f"Recorded {san}. " + moves_remaining_text(
+                        len(self.solution_san) - move_count, self.position.turn
+                    )
+                )
+                return
+            solved = same_proof_position(self.position, self._proof_target)
+            elapsed = int((time.monotonic() - self.started) * 1000)
+            saved = True
+            try:
+                self.database.record_proof_game_attempt(
+                    self.item["id"], self._proof_attempt_sans, solved, elapsed
+                )
+            except (KeyError, ValueError, sqlite3.Error):
+                log.exception("Could not save proof-game practice result")
+                saved = False
+            self._proof_attempt_ended = True
+            if solved:
+                self.finished = True
+                self.move_progress_label.SetLabel(
+                    f"Proof game: {move_count} of {len(self.solution_san)} individual moves · solved"
+                )
+                _play_ui_sound("Victory")
+                self._announce(
+                    "Correct. You reached the target position in exactly "
+                    f"{move_count} individual moves. "
+                    + ("Your result is saved." if saved else "The result could not be saved to your training history.")
+                )
+            else:
+                self.move_progress_label.SetLabel(
+                    f"Proof game: {move_count} of {len(self.solution_san)} individual moves · target not reached"
+                )
+                self._announce(
+                    f"Your {move_count}-move sequence is legal, but it did not reach the target position. "
+                    + ("Your attempt is saved. " if saved else "The attempt could not be saved. ")
+                    + "Press Shift+S to restart and try another sequence."
+                )
+            return
         expected = self.item["solution_san"][0]
         elapsed = int((time.monotonic() - self.started) * 1000)
         correct = san == expected

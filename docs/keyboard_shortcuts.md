@@ -42,6 +42,18 @@ On every chessboard, use **Alt+K/Q/R/B/N/P** to jump to a king, queen, rook, bis
 
 **Alt+Shift+X** opens Training workspace filtered to exercises where the side-to-move player is the current player. From the Chess intelligence workspace, **Practice player's exercises** opens the same filtered view.
 
+In a **Proof Game** exercise, reconstruct a position taken from a reviewed game by playing both sides from the standard starting position. The target board is read-only and does not replace your current playable position.
+
+| Shortcut | Action |
+| --- | --- |
+| Ctrl+Left | Show the proof-game target board |
+| Ctrl+Right | Return to the playable proof-game board |
+| Shift+S | Restart the attempt from the standard position |
+| H | Hear the remaining move count, then progressive clues |
+| Shift+H | Hear one recorded-game solution |
+
+Use the arrow keys and Enter on the playable board to make each side's move. The exercise succeeds when the exact target position is reached after the specified number of individual moves. Other legal move orders are accepted when they reach the same position. Ctrl+K also lists the target, playable-board, and restart actions.
+
 These chess-intelligence shortcuts work directly from saved-game review, local Stockfish game, and live-board views. Results are announced and shown in that board's analysis output. The board's **Ctrl+K** command center provides the same intelligence actions by name, shows the configured shortcut, and explains when a player model or Maia executable is missing; the board stays open when an action runs. Player-model training becomes available on the board and in the Chess intelligence workspace when at least 50 imported games with moves are available; the learner then checks which games contain usable legal decisions. Configure Maia-3 first in **Settings → Settings center → On-device intelligence**; its automatic toggle is saved and follows the board as positions update. Player-specific commands use the player whose turn it is and the imported games/reviews in your local library. Automatic learning defaults on and incrementally refreshes models you have already trained after imports; it processes small batches in the background. **Settings → Settings center → On-device intelligence** or **Ctrl+Alt+L** turns it on or off. Use **Settings → Settings center → General & access tab → Chessboard keyboard shortcuts** to view and customize board actions. Conflicting assignments are rejected.
 
 The local position Board editor's **Ctrl+K** also links its current FEN and move history to Chess intelligence and Study tools, and can save the current position as a training exercise or coach note. From the standard starting position, **Save opening line** adds the played sequence to My study lines. These actions keep the board open; the full command list is available from the palette.

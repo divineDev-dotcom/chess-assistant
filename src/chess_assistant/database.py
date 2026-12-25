@@ -20,6 +20,7 @@ import chess
 
 from .chess_data import ParsedGame
 from .player_style import validate_player_style_model
+from .proof_games import replay_proof_line, same_proof_position
 
 # Keep the persisted marker compatible with the last shipped schema. Schema 15
 # only introduced optional tables that older clients can safely ignore, so do
@@ -1966,7 +1967,7 @@ class GameDatabase:
         prompt = prompt.strip()
         if not prompt or len(prompt) > 500:
             raise ValueError("Exercise prompt must contain 1 to 500 characters.")
-        if theme not in {"Tactics", "Endgame", "Strategy", "Defense", "Calculation", "Other"}:
+        if theme not in {"Tactics", "Endgame", "Strategy", "Defense", "Calculation", "Proof Game", "Other"}:
             raise ValueError("Choose a supported training theme.")
         if not solution_san or len(solution_san) > 40:
             raise ValueError("Provide a solution line of 1 to 40 legal moves.")
@@ -2022,6 +2023,41 @@ class GameDatabase:
             self.connection.execute("""
                 INSERT INTO training_attempts(position_id,attempted_san,solved,duration_ms) VALUES (?,?,?,?)
             """, (position_id, canonical, int(bool(solved)), duration_ms))
+
+    @_database_locked
+    def record_proof_game_attempt(self, position_id: int, attempted_line: list[str],
+                                  solved: bool, duration_ms: int) -> None:
+        """Save a completed proof-game attempt after validating both legal lines."""
+        if duration_ms < 0:
+            raise ValueError("Attempt duration cannot be negative.")
+        position = self.connection.execute(
+            "SELECT fen,solution_san,theme FROM training_positions WHERE id=?", (position_id,)
+        ).fetchone()
+        if position is None:
+            raise KeyError(f"No training exercise has ID {position_id}.")
+        if position["theme"] != "Proof Game":
+            raise ValueError("This exercise is not a proof-game reconstruction.")
+        if position["fen"] != chess.STARTING_FEN:
+            raise ValueError("Proof-game exercises must begin from the standard position.")
+        expected_line = json.loads(position["solution_san"])
+        expected = replay_proof_line(expected_line)
+        actual = replay_proof_line(attempted_line)
+        if len(attempted_line) != len(expected_line):
+            raise ValueError("A proof-game attempt must use the exercise's exact number of individual moves.")
+        matches = same_proof_position(actual, expected)
+        if bool(solved) != matches:
+            raise ValueError("The proof-game result does not match the final board position.")
+        canonical_line = []
+        board = chess.Board()
+        for san in attempted_line:
+            move = board.parse_san(san)
+            canonical_line.append(board.san(move))
+            board.push(move)
+        with self.connection:
+            self.connection.execute("""
+                INSERT INTO training_attempts(position_id,attempted_san,solved,duration_ms)
+                VALUES (?,?,?,?)
+            """, (position_id, " ".join(canonical_line), int(matches), duration_ms))
 
     @_database_locked
     def get_training_attempt_history(self, position_id: int, limit: int = 20) -> list[dict[str, Any]]:
@@ -2109,6 +2145,78 @@ class GameDatabase:
                     # being made from other valid, saved review positions.
                     continue
                 created += 1
+        return created
+
+    @_database_locked
+    def generate_proof_game_exercises_from_reviews(self, *, game_id: int | None = None,
+                                                    player: str | None = None, limit: int = 100) -> int:
+        """Create one standard-start reconstruction exercise per reviewed game."""
+        if not 1 <= limit <= 1000:
+            raise ValueError("Generate between 1 and 1,000 proof-game exercises at a time.")
+        params: list[Any] = []
+        game_filter = ""
+        player_filter = ""
+        if game_id is not None:
+            game_filter = "AND g.id=?"
+            params.append(int(game_id))
+        if player and player.strip():
+            player_filter = "AND ((g.white=? COLLATE NOCASE AND r.mover='White') OR " \
+                            "(g.black=? COLLATE NOCASE AND r.mover='Black'))"
+            params.extend((player.strip(), player.strip()))
+        params.append(limit)
+        rows = self.connection.execute(f"""
+            WITH critical_reviews AS (
+                SELECT g.id AS game_id,r.ply,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY g.id
+                           ORDER BY CASE r.classification
+                               WHEN 'Blunder threshold' THEN 0
+                               WHEN 'Missed winning opportunity' THEN 1
+                               WHEN 'Mate evaluation worsened' THEN 2
+                               WHEN 'Mistake threshold' THEN 3 ELSE 4 END,
+                               COALESCE(r.loss_cp,0) DESC,r.ply
+                       ) AS priority
+                FROM games g JOIN move_reviews r ON r.game_id=g.id
+                WHERE g.initial_fen=? AND r.ply BETWEEN 4 AND 40
+                  AND r.depth=(SELECT MAX(r2.depth) FROM move_reviews r2
+                               WHERE r2.game_id=r.game_id AND r2.ply=r.ply)
+                  AND r.classification IN ('Inaccuracy threshold','Mistake threshold',
+                                           'Blunder threshold','Missed winning opportunity',
+                                           'Mate evaluation worsened')
+                  AND NOT EXISTS (SELECT 1 FROM training_positions p
+                                  WHERE p.source_game_id=g.id AND p.theme='Proof Game')
+                  {game_filter}
+                  {player_filter}
+            )
+            SELECT game_id,ply FROM critical_reviews WHERE priority=1
+            ORDER BY game_id DESC LIMIT ?
+        """, [chess.STARTING_FEN, *params]).fetchall()
+        created = 0
+        for row in rows:
+            game_id_value = int(row["game_id"])
+            target_ply = int(row["ply"])
+            moves = self.get_game_moves(game_id_value)
+            if target_ply > len(moves):
+                continue
+            line = [move["san"] for move in moves[:target_ply]]
+            try:
+                replay_proof_line(line)
+                # The accessible two-square practice board promotes to a queen.
+                # Do not create source targets that require an underpromotion.
+                if any(re.search(r"=[RBN](?:[+#]?)$", san) for san in line):
+                    continue
+                turns, extra = divmod(target_ply, 2)
+                count = (f"after {turns} full moves" if not extra else
+                         f"after {turns} full moves and White's next move")
+                prompt = f"Reconstruct this recorded position from the starting board {count}."
+                self.save_training_position(
+                    chess.STARTING_FEN, prompt, line,
+                    source_game_id=game_id_value, source_ply=target_ply, theme="Proof Game",
+                )
+            except (ValueError, sqlite3.Error):
+                # A malformed game or review must not prevent other exercises.
+                continue
+            created += 1
         return created
 
     @_database_locked
